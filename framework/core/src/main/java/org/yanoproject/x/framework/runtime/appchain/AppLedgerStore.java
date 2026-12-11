@@ -1232,6 +1232,37 @@ public final class AppLedgerStore implements AutoCloseable {
         }
     }
 
+    /** ADR-070 D10: the full canonical bytes of the block a compact vote lock names, kept until the height commits. */
+    static final String LOCKED_VALUE_PREFIX = "consensus_locked_value_";
+
+    static String lockedValueKey(long height) {
+        return LOCKED_VALUE_PREFIX + height;
+    }
+
+    /**
+     * ADR-070 D10: the vote lock, the locked envelope (a member's; null for a leader, whose envelope is written after
+     * its broadcast as today) and the full block bytes, in one synced batch. With no envelope, the batch deletes the
+     * envelope key: a full envelope locked in an earlier view must never describe this lock (need-full answers).
+     */
+    void putVoteLockWithValue(long height, long view, byte[] blockHash, byte[] envelopeCbor, byte[] lockedValue) {
+        Objects.requireNonNull(lockedValue, "lockedValue");
+        Set<String> keys = new LinkedHashSet<>(List.of(lockedValueKey(height)));
+        checkMetaKeysWriteFault(keys);
+        try (WriteBatch batch = new WriteBatch(); WriteOptions options = new WriteOptions().setSync(true)) {
+            batch.put(metaCf, voteLockKey(height), blockHash);
+            batch.put(metaCf, voteLockViewKey(height), ByteBuffer.allocate(Long.BYTES).putLong(view).array());
+            if (envelopeCbor != null) {
+                batch.put(metaCf, voteLockEnvelopeKey(height), envelopeCbor);
+            } else {
+                batch.delete(metaCf, voteLockEnvelopeKey(height));
+            }
+            batch.put(metaCf, lockedValueKey(height).getBytes(StandardCharsets.UTF_8), lockedValue);
+            db.write(options, batch);
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to persist vote lock and locked value at height " + height, e);
+        }
+    }
+
     /**
      * The original proposer-signed proposal ENVELOPE this member voted for
      * (ADR 008.2 §2.3) — re-gossiped to finish partial rounds after timeouts
@@ -3170,6 +3201,15 @@ public final class AppLedgerStore implements AutoCloseable {
             db.write(options, batch);
         } catch (RocksDBException e) {
             throw new RuntimeException("Failed to durably write app ledger metadata", e);
+        }
+    }
+
+    /** Deletes a meta entry without forcing it to disk (cleanup a crash may lose harmlessly). */
+    void metaDelete(String key) {
+        try {
+            db.delete(metaCf, key.getBytes(StandardCharsets.UTF_8));
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to delete app ledger meta " + key, e);
         }
     }
 

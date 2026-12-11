@@ -174,6 +174,26 @@ class ConsensusRecordRetentionTest {
         }
     }
 
+    /**
+     * ADR-070 D10: the engine removes a compact vote lock's full bytes outside the commit batch, so a crash can leave
+     * them alone at a committed height; the sweep removes them there and keeps the open height's.
+     */
+    @Test
+    void sweepRemovesAStrayLockedValueAndKeepsTheOpenHeights(@TempDir Path directory) {
+        try (AppLedgerStore ledger = ledger(directory.resolve("ledger"))) {
+            for (long height = 1; height <= 6; height++) {
+                commit(ledger, height);
+            }
+            ledger.metaPutBytesSync("consensus_locked_value_3", repeated(0x4c, 1_024));
+            ledger.metaPutBytesSync("consensus_locked_value_7", repeated(0x4c, 1_024)); // the open height
+            while (ledger.sweepConsensusRecords(1_000, 1_000)) {
+                // drain
+            }
+            assertThat(ledger.metaBytes("consensus_locked_value_3")).isNull();
+            assertThat(ledger.metaBytes("consensus_locked_value_7")).isNotNull();
+        }
+    }
+
     @Test
     void sweepStepsAreBoundedByKeysVisitedAsWellAsByHeights(@TempDir Path directory) {
         try (AppLedgerStore ledger = ledger(directory.resolve("ledger"))) {
@@ -242,7 +262,7 @@ class ConsensusRecordRetentionTest {
 
     /**
      * The records the engine writes for one height: lock, envelope, prepared QC and value, votes, timeouts, and the
-     * ADR-068 timeout high-water mark.
+     * ADR-068 timeout high-water mark and the ADR-070 compact locked value.
      */
     private static void writeRecords(AppLedgerStore ledger, long height) {
         ledger.putVoteLock(height, height, repeated((int) height, 32));
@@ -255,6 +275,7 @@ class ConsensusRecordRetentionTest {
         ledger.metaPutBytesSync("consensus_timeout_" + height + "_1_" + SIGNER, repeated(0x54, 120));
         ledger.metaPutBytesSync("consensus_timeout_" + height + "_12_" + SIGNER, repeated(0x54, 120));
         ledger.metaPutBytesSync("consensus_timeout_" + height + "_high_" + SIGNER, longBytes(12));
+        ledger.metaPutBytesSync("consensus_locked_value_" + height, repeated(0x4c, 16 * 1024));
     }
 
     /** Every key {@link #writeRecords} leaves for one height, spelled out independently of the code under test. */
@@ -263,7 +284,7 @@ class ConsensusRecordRetentionTest {
                 "consensus_highest_prepared_" + height, "consensus_prepared_value_" + height,
                 "consensus_commit_vote_" + height + "_0", "consensus_commit_vote_" + height + "_1",
                 "consensus_timeout_" + height + "_1_" + SIGNER, "consensus_timeout_" + height + "_12_" + SIGNER,
-                "consensus_timeout_" + height + "_high_" + SIGNER);
+                "consensus_timeout_" + height + "_high_" + SIGNER, "consensus_locked_value_" + height);
     }
 
     private static void assertRecords(AppLedgerStore ledger, long height, boolean present) {

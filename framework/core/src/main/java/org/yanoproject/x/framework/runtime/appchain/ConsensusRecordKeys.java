@@ -5,20 +5,22 @@ import java.util.List;
 
 /**
  * Metadata keys of the per-height consensus records a member keeps in {@code app_meta} while a height is open
- * (ADR 008.2, ADR-036, ADR-068): the prepare-vote lock and its view, the locked proposal or re-proposal envelope, the
- * highest prepared certificate and its prepared value, this member's own commit votes (per round view) and timeouts,
- * and the per-height timeout high-water mark ({@code consensus_timeout_<h>_high_<signer>}, under the timeout family).
+ * (ADR 008.2, ADR-036, ADR-068, ADR-070): the prepare-vote lock and its view, the locked proposal or re-proposal
+ * envelope, the highest prepared certificate and its prepared value, this member's own commit votes (per round view)
+ * and timeouts, the per-height timeout high-water mark ({@code consensus_timeout_<h>_high_<signer>}, under the
+ * timeout family) and the full bytes of a compact vote lock's block ({@code consensus_locked_value_<h>}, ADR-070
+ * D10).
  *
- * <p>What is kept and what is deleted, and when (#137 reconciled with ADR-068):</p>
+ * <p>What is kept and what is deleted, and when (#137 reconciled with ADR-068 and ADR-070):</p>
  * <ul>
  *   <li>Deleted: every record of height {@code h - RETAINED_HEIGHTS}, in the batch that commits {@code h} (live
  *   rounds and certified catch-up alike); and, by the background sweep at each start, every record of a height at
  *   most {@code tip - RETAINED_HEIGHTS} that a ledger still holds.</li>
  *   <li>Kept: every record at and above the open height {@code tip + 1} (the vote-lock check, re-gossip, prepared
- *   value recovery and re-proposal, the timeout evidence and the open height's high-water mark, the cutover report
- *   and plan and a resync sidecar export, which all read above the tip), the records of the two newest committed
- *   heights, and every record that is not per height ({@code consensus_current_height/view/justification},
- *   {@code own_seq_mark_*}).</li>
+ *   value recovery and re-proposal, need-full answers, the timeout evidence and the open height's high-water mark,
+ *   the cutover report and plan and a resync sidecar export, which all read above the tip), the records of the two
+ *   newest committed heights, and every record that is not per height
+ *   ({@code consensus_current_height/view/justification}, {@code own_seq_mark_*}).</li>
  * </ul>
  *
  * <p>Every reader of these records asks about the open height (committed tip + 1) only: the vote-lock check and
@@ -47,11 +49,18 @@ final class ConsensusRecordKeys {
     static final String PREPARED_VALUE = "consensus_prepared_value_";
     static final String COMMIT_VOTE = "consensus_commit_vote_";
     static final String TIMEOUT = "consensus_timeout_";
+    /**
+     * ADR-070 D10: written with the vote lock in one batch and read only at the open height. The engine also removes
+     * it when the height commits, but outside the commit batch, so a crash there leaves it for this deletion.
+     */
+    static final String LOCKED_VALUE = AppLedgerStore.LOCKED_VALUE_PREFIX;
 
     /**
-     * Families the background sweep scans to find heights that still hold records. They hold small values only;
-     * the large ones (the locked envelope and the prepared value) are always written after a small record of the
-     * same height (the vote lock and the prepared certificate) and are removed by exact key with it.
+     * Families the background sweep scans to find heights that still hold records. They hold small values, except
+     * the compact locked value (a block), scanned on its own because a store an earlier build kept may hold it after
+     * that build removed the vote lock beside it. The other large ones (the locked envelope and the prepared value)
+     * are always written after a small record of the same height (the vote lock and the prepared certificate) and are
+     * removed by exact key with it.
      */
     static final List<Family> SWEEP_FAMILIES = List.of(
             // "vote_lock_<digits>" only: ':' follows '9', so the range stops before "vote_lock_env_"/"_view_".
@@ -59,7 +68,8 @@ final class ConsensusRecordKeys {
             new Family(VOTE_LOCK_VIEW, utf8(VOTE_LOCK_VIEW), upperBound(VOTE_LOCK_VIEW), false),
             new Family(HIGHEST_PREPARED, utf8(HIGHEST_PREPARED), upperBound(HIGHEST_PREPARED), false),
             new Family(COMMIT_VOTE, utf8(COMMIT_VOTE), upperBound(COMMIT_VOTE), true),
-            new Family(TIMEOUT, utf8(TIMEOUT), upperBound(TIMEOUT), true));
+            new Family(TIMEOUT, utf8(TIMEOUT), upperBound(TIMEOUT), true),
+            new Family(LOCKED_VALUE, utf8(LOCKED_VALUE), upperBound(LOCKED_VALUE), false));
 
     private ConsensusRecordKeys() {
     }
@@ -95,7 +105,8 @@ final class ConsensusRecordKeys {
     /** Every exact (suffix-free) record key of one height. */
     static List<byte[]> exactKeys(long height) {
         return List.of(voteLock(height), voteLockView(height), voteLockEnvelope(height),
-                utf8(highestPrepared(height)), utf8(preparedValue(height)));
+                utf8(highestPrepared(height)), utf8(preparedValue(height)),
+                utf8(AppLedgerStore.lockedValueKey(height)));
     }
 
     /** Prefixes that hold exactly one height's suffixed records (commit votes per view, timeouts per view). */

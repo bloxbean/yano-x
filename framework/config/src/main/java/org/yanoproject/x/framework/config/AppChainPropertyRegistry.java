@@ -276,6 +276,10 @@ public final class AppChainPropertyRegistry {
                 ChangePolicy.RESTART_REQUIRED,
                 "Messages this node selects as proposer for one block (unset: block.max-messages, no cap); "
                         + "refused above block.max-messages, which stays the validity bound"));
+        definitions.add(bounded(AppChainPropertyKeys.BLOCK_COMPACT_GOSSIP_WAIT_PERCENT, PropertyType.INTEGER,
+                "25", 0L, 100L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                "How long a member rebuilding a compact proposal waits for gossip before it asks the proposer for "
+                        + "the full proposal, in percent of the round timeout (ADR-070 D8)"));
         definitions.add(bounded(AppChainPropertyKeys.BLOCK_MAX_MESSAGES,
                 PropertyType.INTEGER, Integer.toString(AppChainConfig.DEFAULT_MAX_BLOCK_MESSAGES),
                 null, (long) AppChainConfig.MAX_BLOCK_MESSAGES,

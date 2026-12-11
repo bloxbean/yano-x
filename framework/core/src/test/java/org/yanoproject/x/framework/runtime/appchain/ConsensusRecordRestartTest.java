@@ -14,6 +14,7 @@ import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
+import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
@@ -92,7 +93,9 @@ class ConsensusRecordRestartTest {
         assertThat(nodeA.ledger.prepareVoteLock(7)).isPresent();
 
         // Before it ticks, the restarted A is offered a valid competing value for its locked height and view.
-        AppBlock locked = AppBlockCodec.deserialize(
+        // ADR-070 D10: a compact vote lock keeps the full block beside it; a full lock carries it in the envelope.
+        byte[] lockedValue = nodeA.ledger.metaBytes(AppLedgerStore.lockedValueKey(7));
+        AppBlock locked = lockedValue != null ? AppBlockCodec.deserialize(lockedValue) : AppBlockCodec.deserialize(
                 ConsensusCodec.decodeEnvelope(nodeA.ledger.voteLockEnvelope(7).orElseThrow()).getBody());
         AppBlock competing = new AppBlock(locked.version(), locked.chainId(), locked.height(),
                 locked.consensusContextDigest(), locked.view(), locked.prevHash(), locked.l1Slot(),
@@ -110,13 +113,13 @@ class ConsensusRecordRestartTest {
         // Old proposals, and a competing value for a height whose records are gone, reach both members again.
         int preparesBeforeReplay = prepares.size();
         List<AppMessage> replay = new ArrayList<>(proposals);
-        AppBlock old = AppBlockCodec.deserialize(replay.get(2).getBody());
+        AppBlock old = nodeA.ledger.block(3).orElseThrow(); // the committed block of the third proposal
         assertThat(old.height()).isEqualTo(3);
         assertNoRecords(nodeA.ledger, 3);
         replay.add(envelope(nodeA, ConsensusCodec.TOPIC_PROPOSE, AppBlockCodec.serialize(new AppBlock(
                 old.version(), old.chainId(), old.height(), old.consensusContextDigest(), old.view(),
                 old.prevHash(), old.l1Slot(), old.l1BlockHash(), old.timestamp() + 1, old.messagesRoot(),
-                old.stateRoot(), old.messages(), old.proposer(), old.justification(), old.cert()))));
+                old.stateRoot(), old.messages(), old.proposer(), old.justification(), FinalityCert.empty()))));
         for (AppMessage proposal : replay) {
             nodeA.engine.onConsensusMessage(proposal);
             nodeB.engine.onConsensusMessage(proposal);
@@ -158,11 +161,17 @@ class ConsensusRecordRestartTest {
         byte[] body = ("m-" + height).getBytes(StandardCharsets.UTF_8);
         long expiresAt = System.currentTimeMillis() / 1000 + 600;
         byte[] signed = AppMessage.signedBodyBytes(CHAIN, "t", nodeA.signer.publicKey(), seq, expiresAt, body);
-        assertThat(nodeA.pool.add(AppMessage.builder()
+        AppMessage message = AppMessage.builder()
                 .messageId(AppMessage.computeMessageId(CHAIN, "t", nodeA.signer.publicKey(), seq, expiresAt, body))
                 .chainId(CHAIN).topic("t").sender(nodeA.signer.publicKey()).senderSeq(seq).expiresAt(expiresAt)
                 .body(body).authScheme(AuthScheme.ED25519.getValue()).authProof(nodeA.signer.sign(signed))
-                .build())).isEqualTo(AppMsgPool.AddResult.ADDED);
+                .build();
+        assertThat(nodeA.pool.add(message)).isEqualTo(AppMsgPool.AddResult.ADDED);
+        if (linked) {
+            // Gossip: B holds the body too, so it rebuilds A's compact proposal at once (ADR-070) instead of
+            // waiting for the need-full fallback.
+            nodeB.pool.add(message);
+        }
     }
 
     private void start(Node self, Node peer) {
@@ -210,7 +219,7 @@ class ConsensusRecordRestartTest {
             CertifiedConsensusCodec.Vote vote = CertifiedConsensusCodec.decodeVote(body);
             prepares.add(new String[]{self.name, Long.toString(vote.height()), Long.toString(vote.view()),
                     HexUtil.encodeHexString(vote.blockHash())});
-        } else if (ConsensusCodec.TOPIC_PROPOSE.equals(topic)) {
+        } else if (ConsensusCodec.TOPIC_PROPOSE.equals(topic) || ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(topic)) {
             proposals.add(message);
         }
         deliver(peer, message);

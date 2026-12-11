@@ -72,6 +72,7 @@ class ProposerSelectionLimitTest {
                         }
                         return signed(self, topic, body, sequence.incrementAndGet());
                     }, mock(Logger.class));
+            engine.forceFullFallbackForTesting(true); // the proposals are decoded as full blocks
             try {
                 assertThat(engine.proposerMaxMessages()).isEqualTo(2_000);
                 engine.proposeTick();

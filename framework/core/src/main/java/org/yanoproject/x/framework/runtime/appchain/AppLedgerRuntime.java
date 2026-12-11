@@ -279,6 +279,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private final ReentrantLock[] inboundSenderOrder = newStripes(64);
     /** Test seam: runs on an inbound thread after first sighting, under the sender stripe. */
     volatile Consumer<AppMessage> afterInboundSightingForTesting = ignored -> { };
+    /** Tests only (ADR-070): inbound ordinary messages this selects never reach this node's pool or its relay. */
+    private volatile java.util.function.Predicate<AppMessage> droppedInboundForTesting = ignored -> false;
+    /** Tests only (ADR-070): inbound consensus messages this selects are kept back from the engine (never released). */
+    private volatile java.util.function.Predicate<AppMessage> withheldConsensusForTesting = ignored -> false;
     protected volatile AppLedgerStore ledger;
     protected volatile AppChainEngine engine;
     private final AppStateMachine stateMachine;
@@ -1348,7 +1352,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
         }
         long bodyLimit = switch (topic == null ? "" : topic) {
-            case ConsensusCodec.TOPIC_PROPOSE -> config.proposalMaxBytes();
+            // ADR-070 D2: a compact proposal is never larger than its block; a need-full request is three fields.
+            case ConsensusCodec.TOPIC_PROPOSE, ConsensusCodec.TOPIC_PROPOSE_COMPACT -> config.proposalMaxBytes();
+            case ConsensusCodec.TOPIC_NEED_FULL -> CompactProposalCodec.MAX_NEED_FULL_BYTES;
             // ADR-068 D11: a re-proposal is the origin block (at most P) plus its NewView and framing, within P + 64
             // because fresh blocks leave the NewView reserve.
             case ConsensusCodec.TOPIC_REPROPOSE -> Math.max(
@@ -1429,6 +1435,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
     /** Test seam for retention policy without leaking a ledger past its generation lease. */
+    /** Tests only (ADR-070): inbound ordinary messages {@code which} selects are dropped before the pool. */
+    protected final void dropInboundForTesting(java.util.function.Predicate<AppMessage> which) {
+        droppedInboundForTesting = which;
+    }
+
+    /** Tests only (ADR-070): inbound consensus messages on {@code topics} no longer reach this node's engine. */
+    protected final void withholdConsensusForTesting(Set<String> topics) {
+        Set<String> withheld = Set.copyOf(topics);
+        withheldConsensusForTesting = message -> withheld.contains(message.getTopic());
+    }
+
     int pruneBodiesBelowForTesting(long horizon) {
         return requireGenerationUse(() -> {
             AppLedgerStore currentLedger = ledger;
@@ -1673,8 +1690,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
     /**
-     * Whether {@code message} is a {@code ~consensus/propose} or {@code ~consensus/repropose} the engine would discard
-     * anyway, judged from its header against the engine's published snapshot (ProposalEcho); counted by kind.
+     * Whether {@code message} is a {@code ~consensus/propose}, {@code ~consensus/repropose} or
+     * {@code ~consensus/propose-compact} the engine would discard anyway, judged from its header against the engine's
+     * published snapshot (ProposalEcho); counted by kind.
      */
     boolean echoedProposal(AppMessage message) {
         AppChainEngine currentEngine = engine;
@@ -1706,6 +1724,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * released.
      */
     private void onInboundPooledMessage(AppMessage message) {
+        if (droppedInboundForTesting.test(message)) {
+            return;
+        }
         String messageIdHex = message.getMessageIdHex();
         if (seenMessageIds.contains(messageIdHex)) {
             duplicateCount.incrementAndGet();
@@ -1836,6 +1857,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private void route(AppMessage message, ReceivedAppMessage.Source source) {
         String topic = message.getTopic() != null ? message.getTopic() : "";
         if (topic.startsWith(AppChainSystemTopics.CONSENSUS_DIFFUSION_PREFIX)) {
+            if (withheldConsensusForTesting.test(message)) {
+                return;
+            }
             AppChainEngine currentEngine = engine;
             if (currentEngine != null) {
                 currentEngine.onConsensusMessage(message);
