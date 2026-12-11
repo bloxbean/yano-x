@@ -6,6 +6,7 @@ import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import org.rocksdb.WriteBatch;
 import org.slf4j.Logger;
 import org.yanoproject.runtime.util.LifecycleFailures;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
@@ -28,6 +29,7 @@ import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotPage;
 import org.yanoproject.x.framework.api.appchain.snapshot.SnapshotDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
@@ -59,6 +61,7 @@ import java.util.function.Consumer;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 /**
  * ADR-036 two-phase app-chain consensus engine. Members independently execute
@@ -90,8 +93,24 @@ public final class AppChainEngine implements AutoCloseable {
     private static final int TIMEOUT_SCAN_PAGE_SIZE = 1_024;
     /** ADR app-layer/039 D12: how far a fresh proposal's timestamp may lead the voter's clock. */
     private final long maxForwardSkewMs;
+    /** ADR-059 framework addition 8: how far a fresh proposal's timestamp may trail the clock; 0 = off. */
+    private final long maxBackwardSkewMs;
     /** Wall clock for block timestamps and the D12 forward bound (replaceable in tests). */
     private volatile LongSupplier wallClock = System::currentTimeMillis;
+    /** Node-local: start the next block as soon as one commits while messages wait in the pool. */
+    static final String PROPOSE_ON_COMMIT_SETTING = "block.propose-on-commit";
+    /**
+     * Node-local: earliest a block proposed on commit may follow its parent's timestamp. Unset means
+     * {@code block.interval-ms}; 0 proposes at once. The fixed tick does not read it.
+     */
+    static final String MIN_INTERVAL_SETTING = "block.min-interval-ms";
+    static final long MAX_MIN_INTERVAL_MS = 600_000;
+    /** Proposals for the height after the round in flight that one member holds at most. */
+    private static final int MAX_NEXT_HEIGHT_PROPOSALS = 8;
+    private final boolean proposeOnCommit;
+    private final long minIntervalMs;
+    /** Height at which this proposer last logged that its own clock trails a fresh block's stamp; -1 = none. */
+    private long clockBehindLoggedHeight = -1;
     /** Partial rounds observed competing with our lock (008.2 §0 residual case). */
     private final java.util.concurrent.atomic.AtomicLong splitVotesObserved =
             new java.util.concurrent.atomic.AtomicLong();
@@ -156,6 +175,10 @@ public final class AppChainEngine implements AutoCloseable {
     private long currentView;
     private byte[] currentJustification = new byte[0];
     private long heightStartedAt = System.currentTimeMillis();
+    /** When this non-leader first saw non-pool work (a lock, a peer's timeout, system inputs); -1 while none. */
+    private long otherWorkObservedAt = -1;
+    /** When this non-leader first saw pooled messages; -1 while its pool is empty. */
+    private long poolWorkObservedAt = -1;
     /** When this member last sent its own timeout vote, for re-gossip until the view installs. */
     private long ownTimeoutSentAt;
     /** When this member last re-sent its installed NewView in reply to a stale timeout. */
@@ -176,6 +199,7 @@ public final class AppChainEngine implements AutoCloseable {
      * It trails the durable tip only when a commit failed after its durable write; see reconcileWithDurableTip.
      */
     private long viewHeight;
+    private boolean ownTimeoutVoteRestoreChecked;
     private final Map<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> timeoutVotes =
             new HashMap<>();
     private final Set<String> finalityResponses = new HashSet<>();
@@ -198,8 +222,21 @@ public final class AppChainEngine implements AutoCloseable {
     private boolean cutoverGateOpen = true;
     /** Engine thread: why the gate stays closed at or above T, logged once; null while it can still open. */
     private String cutoverHalt;
+    /**
+     * True while ready system inputs (stable L1 observations, certified observation results) await a block. Reads
+     * only: it must never build, sign or sequence an input. Consulted by a non-leader's round timer.
+     */
+    private volatile BooleanSupplier systemWorkProbe = () -> false;
     /** Proposals deferred because their l1-ref is ahead of the local L1 view: id → first deferral time. */
     private final Map<String, Long> deferredProposals = new HashMap<>();
+    /**
+     * Proposals for the height after the one this member has not committed yet, handled again as soon as it commits
+     * (the bounded deferral retry stays the fallback). Holds at most {@link #MAX_NEXT_HEIGHT_PROPOSALS}.
+     */
+    private final Map<String, HeldProposal> nextHeightProposals = new LinkedHashMap<>();
+
+    private record HeldProposal(long height, AppMessage envelope) {
+    }
 
     public record L1Ref(long slot, byte[] blockHash) {
     }
@@ -369,6 +406,9 @@ public final class AppChainEngine implements AutoCloseable {
                     + " is not the one the cutover checked";
         } else {
             halt = floorViolationFrom(config, group, tip + 1);
+            if (halt == null) {
+                halt = pendingHandoffFloorViolation(config, governance);
+            }
         }
         if (halt != null) {
             cutoverHalt = halt;
@@ -379,6 +419,27 @@ public final class AppChainEngine implements AutoCloseable {
         log.info("App-chain '{}': reached the cutover target height {}; voting enabled", config.chainId(),
                 cutoverTargetHeight);
         return true;
+    }
+
+    /**
+     * ADR-068 D11 floor for the membership of a pending anchor handoff (ADR-059 D8b), or null when it holds or none is
+     * pending. A handoff committed before the cutover activates later without a floor check, so the cutover plan
+     * halts on it and the voting gate stays closed: the operator withdraws it with a governed handoff cancel first.
+     */
+    static String pendingHandoffFloorViolation(AppChainConfig config, GovernedMembership governance) {
+        MembershipHandoff handoff = governance != null ? governance.pendingHandoff().orElse(null) : null;
+        if (handoff == null) {
+            return null;
+        }
+        String violation = reserveFloorViolation(config, handoff.members().size());
+        return violation == null ? null : pendingHandoffHalt(violation, handoff.committedHeight());
+    }
+
+    /** The halt for a pending anchor handoff whose membership breaks the D11 floor. */
+    static String pendingHandoffHalt(String violation, long committedHeight) {
+        return violation + " (the membership of the anchor handoff committed at height " + committedHeight
+                + " and still pending, which would activate without a floor check): withdraw it with a governed "
+                + "handoff cancel before the cutover";
     }
 
     /**
@@ -396,6 +457,10 @@ public final class AppChainEngine implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    public void setSystemWorkProbe(BooleanSupplier probe) {
+        this.systemWorkProbe = Objects.requireNonNull(probe, "probe");
     }
 
     public void setBlockCommitHook(BiConsumer<AppBlock, WriteBatch> hook) {
@@ -599,6 +664,16 @@ public final class AppChainEngine implements AutoCloseable {
                 || maxFutureViewLead < 1 || maxFutureViewLead > 64) {
             throw new IllegalArgumentException("Invalid certified-consensus timeout bounds");
         }
+        this.proposeOnCommit = parseBooleanSetting(config, PROPOSE_ON_COMMIT_SETTING, true);
+        String minInterval = config.pluginSettings().get(MIN_INTERVAL_SETTING);
+        if (minInterval == null || minInterval.isBlank()) {
+            this.minIntervalMs = config.blockIntervalMs(); // the derived default follows the interval, however long
+        } else {
+            this.minIntervalMs = Long.parseLong(minInterval.trim());
+            if (minIntervalMs < 0 || minIntervalMs > MAX_MIN_INTERVAL_MS) {
+                throw new IllegalArgumentException(MIN_INTERVAL_SETTING + " must be 0.." + MAX_MIN_INTERVAL_MS);
+            }
+        }
         this.maxBlockMessages = maxBlockMessages;
         this.maxBlockBytes = maxBlockBytes;
         this.proposalMaxBytes = maxBlockBytes - config.finalityCertHeadroomBytes();
@@ -610,6 +685,7 @@ public final class AppChainEngine implements AutoCloseable {
         this.writeBatchFactory = Objects.requireNonNull(writeBatchFactory, "writeBatchFactory");
         this.effectsSettings = resolvedConsensus.settings();
         this.maxForwardSkewMs = resolvedConsensus.profile().blockMaxForwardSkewMs();
+        this.maxBackwardSkewMs = resolvedConsensus.profile().blockMaxBackwardSkewMs();
         this.consensusProfileGuard = new ConsensusProfileGuard(
                 resolvedConsensus.profile());
         this.consensusProfileGuard.verifyRetained(ledger, config.chainId());
@@ -837,11 +913,12 @@ public final class AppChainEngine implements AutoCloseable {
         if (executionContext == null || !verifyCatchUpObservations(executionContext)) {
             return false;
         }
+        Set<AppMessage> signed = signedEnvelopes(block.messages());
         for (AppMessage message : block.messages()) {
             // No TTL check here: these messages were finalized before expiry
             if (!validFinalizedMessageProfile(message)
                     || !message.hasValidMessageId()
-                    || !verifyMemberSignature(message, block.height())
+                    || !verifyMemberSignature(message, block.height(), signed.contains(message))
                     || !authorizedResultMessage(message)) {
                 log.warn("Catch-up block contains an invalid message at height {} — rejecting",
                         block.height());
@@ -869,6 +946,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             ledger.stageFx(applied.batch, block.height(), applied.systemInputs.effects());
             ledger.stageObservations(applied.batch, block.height(), applied.systemInputs.observations());
+            ledger.stageOutcomes(applied.batch, block.height(), applied.systemInputs.outcomes());
             blockCommitHook.accept(block, applied.batch);
             ledger.commitBlock(block, blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(block));
@@ -888,7 +966,11 @@ public final class AppChainEngine implements AutoCloseable {
     private void doProposeTick() {
         try {
             reconcileWithDurableTip();
-            if (!votingAllowed() || !votingHealthy()) {
+            if (!votingAllowed()) {
+                return;
+            }
+            restoreOwnTimeoutVoteOnce();
+            if (!votingHealthy()) {
                 return;
             }
             if (pendingRound != null) {
@@ -951,9 +1033,9 @@ public final class AppChainEngine implements AutoCloseable {
                 }
             }
             if (!localLeader) {
-                if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
-                    broadcastTimeout(height, currentView + 1);
-                }
+                // A leader whose view requires a prepared value it does not hold has work: a quorum prepared that
+                // value, so the height is not idle; it times out like a follower and never builds a fresh value.
+                followerTimeoutTick(height, existingLock.isPresent() || requiredValue != null);
                 return;
             }
             if (reproposal != null) {
@@ -976,6 +1058,14 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
             byte[] prevHash = ledger.tipHash();
+            // The voters' fresh-value forward-skew rule, against this proposer's own clock: a clock that
+            // stepped back after stamping the parent must not sign a block its own vote rule would refuse.
+            // Checked first, before any input is gathered; the next tick or commit tries again.
+            // The parent's timestamp is read once, from ledger metadata, and reused below.
+            long parentTimestamp = ledger.tipTimestamp();
+            if (parentAheadOfOwnClock(height, wallClock.getAsLong(), parentTimestamp)) {
+                return;
+            }
             List<AppMessage> mandatoryInputs = List.copyOf(mandatoryInputProvider.inputs(l1Ref));
             int available = Math.max(0, maxBlockMessages - mandatoryInputs.size());
             List<AppMessage> observationResults = List.copyOf(
@@ -986,32 +1076,25 @@ public final class AppChainEngine implements AutoCloseable {
                         "Observation result provider returned invalid system inputs");
             }
             // D12: never stamp below the parent, or a proposer whose clock
-            // trails the parent's would build an invalid block. Stamped before
-            // selection so topic admission judges with the block's own time.
-            long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
-            List<AppMessage> candidates = selectMessages(height, timestamp, mandatoryInputs, observationResults,
-                    freshProposalMaxBytes(height));
+            // trails the parent's would build an invalid block. Stamped after the
+            // inputs are gathered (time spent there must not age the block against
+            // the voters' backward-skew bound) and before selection, so topic
+            // admission judges with the block's own time. The forward rule is
+            // checked again with the same sample.
+            long now = wallClock.getAsLong();
+            if (parentAheadOfOwnClock(height, now, parentTimestamp)) {
+                return;
+            }
+            long timestamp = Math.max(now, parentTimestamp);
+            L1Ref ref = l1Ref;
+            List<AppMessage> candidates = withoutFloorBreakingApprovals(height,
+                    selectMessages(height, timestamp, mandatoryInputs, observationResults,
+                            freshProposalMaxBytes(height)),
+                    messages -> buildCandidateBlock(height, prevHash, ref, timestamp, messages));
             if (candidates.isEmpty()) {
                 return;
             }
             AppBlock candidate = buildCandidateBlock(height, prevHash, l1Ref, timestamp, candidates);
-            // Every follower refuses a block activating a governed change that breaks the reserve floor, so leave out
-            // the approvals of exactly that command; other governance commands stay.
-            for (Set<String> breakingNow = floorBreakingCommands(candidate); !breakingNow.isEmpty();
-                 breakingNow = floorBreakingCommands(candidate)) {
-                Set<String> breaking = breakingNow;
-                List<AppMessage> dropped = candidates.stream().filter(message ->
-                        GovernedMembership.TOPIC.equals(message.getTopic())
-                                && breaking.contains(HexUtil.encodeHexString(message.getBody()))).toList();
-                pool.remove(dropped);
-                log.warn("Dropping {} approval(s) of {} governed membership command(s) at height {}: the change "
-                        + "would break the reserve floor", dropped.size(), breaking.size(), height);
-                candidates = candidates.stream().filter(message -> !dropped.contains(message)).toList();
-                if (candidates.isEmpty()) {
-                    return;
-                }
-                candidate = buildCandidateBlock(height, prevHash, l1Ref, timestamp, candidates);
-            }
             // Trim so the serialized block fits the fresh-value limit P - R(n) (ADR-068 D11): its re-proposal,
             // with a NewView of up to R(n) bytes, must still fit the transport. Deferred messages stay pooled for
             // the next block (block-bytes fix).
@@ -1069,6 +1152,280 @@ public final class AppChainEngine implements AutoCloseable {
         }
     }
 
+    /**
+     * True when a fresh block at {@code height}, stamped at least at its parent's time, would lead {@code now} by
+     * more than the forward-skew bound; logged once per height.
+     */
+    private boolean parentAheadOfOwnClock(long height, long now, long parentTimestamp) {
+        if (parentTimestamp <= now + maxForwardSkewMs) {
+            return false;
+        }
+        if (clockBehindLoggedHeight != height) {
+            clockBehindLoggedHeight = height;
+            log.warn("Not proposing height {}: the parent's timestamp is more than {} ms ahead of this node's clock",
+                    height, maxForwardSkewMs);
+        }
+        return true;
+    }
+
+    /** True when this member proposes at {@code height} in the current view (the proposer tick's rule). */
+    private boolean localLeader(long height) {
+        return currentView == 0 && usesCustomSequencerMode()
+                ? sequencerMode.shouldProposeNow(height)
+                : signer.publicKeyHex().equalsIgnoreCase(leaderFor(height, currentView));
+    }
+
+    /**
+     * Backlog path of the proposer cadence. When a block commits while messages wait in the pool, the view-0 leader
+     * of the next height starts it {@code block.min-interval-ms} after the committed block's timestamp (by default
+     * {@code block.interval-ms}; 0 = at once), or at once if that time has passed, instead of at the next fixed
+     * tick. The delay never exceeds {@code block.interval-ms}: the parent's timestamp may come from another member's
+     * clock and run ahead of this one. The fixed tick stays the idle path and the safety net and does not read the
+     * minimum, and an empty pool schedules nothing. Block size still self-limits through {@code block.max-messages}
+     * and the byte cap. Timing is node-local: members judge the proposal by the same rules whenever it arrives.
+     */
+    private void scheduleProposalAfterCommit(AppBlock committed) {
+        if (!proposeOnCommit || pool.size() == 0) {
+            return;
+        }
+        long height = committed.height() + 1;
+        long delayMs = minIntervalMs == 0 ? 0 : Math.clamp(
+                committed.timestamp() + minIntervalMs - wallClock.getAsLong(), 0, config.blockIntervalMs());
+        Runnable task = () -> proposeAfterCommit(height);
+        try {
+            if (delayMs == 0) {
+                executor.execute(task);
+            } else {
+                executor.schedule(task, delayMs, TimeUnit.MILLISECONDS);
+            }
+        } catch (java.util.concurrent.RejectedExecutionException closing) {
+            // The engine is stopping; nothing to propose.
+        }
+    }
+
+    /** Runs the proposer tick for {@code height} if nothing has moved since the commit and this member leads. */
+    private void proposeAfterCommit(long height) {
+        try {
+            if (ledger.tipHeight() + 1 != height || pendingRound != null || currentView != 0
+                    || pool.size() == 0 || !localLeader(height)) {
+                return; // another path already moved on, or this member is not the next leader
+            }
+        } catch (Throwable failure) {
+            log.warn("Proposal after commit at height {} skipped (errorType={})", height,
+                    callbackFailureType(failure));
+            rethrowIfJvmFatal(failure);
+            return;
+        }
+        doProposeTick();
+    }
+
+    /**
+     * Pacemaker of a member that is not the current leader. The round timer runs only while this member knows of
+     * work the leader has not finalized: a prepare lock at this height (any view), a prepared value its view
+     * requires (passed as {@code lockedAtHeight}), a peer's timeout for a higher view, ready system inputs, or
+     * pooled messages. Pooled and non-pool work each start their own timer when first
+     * seen (never before the round began), so an idle chain never times out its view and the first block after an
+     * idle gap comes from the configured leader. Once this member has voted, it re-sends that vote every round
+     * timeout until the view installs, whether or not its own work has drained since.
+     *
+     * <p>With pooled messages as the only work, an expired timer is not yet a vote: on every tick the member runs
+     * the leader's own selection (which drops what no leader would propose) and votes only once the oldest
+     * proposable message has been pooled for a full round timeout. Messages the leader rightly refuses never
+     * delay a vote on valid work for long, and a message that only just arrived never counts against a live
+     * leader. A selection that fails leaves the pool as unresolved work, and the expired timer votes.
+     */
+    private void followerTimeoutTick(long height, boolean lockedAtHeight) {
+        long now = System.currentTimeMillis();
+        boolean otherWork = lockedAtHeight || peerTimeoutAboveCurrentView() || systemWorkPending();
+        otherWorkObservedAt = otherWork ? (otherWorkObservedAt < 0 ? now : otherWorkObservedAt) : -1;
+        boolean poolWork = pool.size() > 0;
+        poolWorkObservedAt = poolWork ? (poolWorkObservedAt < 0 ? now : poolWorkObservedAt) : -1;
+        if (timeoutVotes.getOrDefault(currentView + 1, Map.of()).containsKey(signer.publicKeyHex())) {
+            // Already voted at this height: keep re-sending the same vote until the view installs, even if the
+            // work that prompted it has drained from this member since.
+            broadcastTimeout(height, currentView + 1);
+            return;
+        }
+        if (!otherWork && !poolWork) {
+            return; // idle: nothing for the leader to propose
+        }
+        long timeoutMs = currentRoundTimeoutMs();
+        // Each kind of work has its own clock: pooled messages that no leader can propose yet must not leave an
+        // expired timer that later system work or a peer's vote would act on at once.
+        boolean overdue = (otherWork && now - Math.max(heightStartedAt, otherWorkObservedAt) > timeoutMs)
+                || (poolWork && now - Math.max(heightStartedAt, poolWorkObservedAt) > timeoutMs
+                && pooledWorkOverdue(height, timeoutMs));
+        if (!overdue) {
+            return; // still the leader's turn
+        }
+        log.info("App-chain round at height {} view {}: no block after {} ms with work pending — voting for view {}",
+                height, currentView, timeoutMs, currentView + 1);
+        broadcastTimeout(height, currentView + 1);
+    }
+
+    /**
+     * True when the leader's own selection, run here, leaves a message pooled for at least {@code timeoutMs}, or
+     * cannot be run. Within one call the selection is repeated while it only prunes (the batch limit stopped at
+     * refused messages), at most once per message pooled at the start, so valid work behind many refused messages
+     * is reached in one tick. Pruning the pool empty makes the member idle again.
+     */
+    private boolean pooledWorkOverdue(long height, long timeoutMs) {
+        int budget = pool.size();
+        List<AppMessage> proposable = List.of();
+        for (int attempt = 0; attempt < budget; attempt++) {
+            try {
+                long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
+                proposable = withoutFloorBreakingApprovals(height,
+                        selectMessages(height, timestamp, List.of(), List.of(), freshProposalMaxBytes(height)),
+                        messages -> buildCandidateBlock(height, ledger.tipHash(), null, timestamp, messages));
+            } catch (Throwable failure) {
+                rethrowIfJvmFatal(failure);
+                log.warn("Follower selection at height {} failed — pooled messages count as unresolved work "
+                        + "(errorType={})", height, callbackFailureType(failure));
+                return true;
+            }
+            if (!proposable.isEmpty() || pool.size() == 0 || selectionPrunes == 0) {
+                break; // something to judge, nothing left, or nothing pruned this pass
+            }
+        }
+        if (proposable.isEmpty()) {
+            if (pool.size() == 0) {
+                poolWorkObservedAt = -1;
+            }
+            return false;
+        }
+        return pool.oldestAgeMillis(proposable) >= timeoutMs;
+    }
+
+    /**
+     * After a restart, put this member's own persisted timeout vote for the current height and next view back
+     * among the collected votes, so it is re-sent until that view installs even when nothing else here is pending
+     * any more. Only a vote this member signed for exactly this height, view and consensus context is restored.
+     */
+    private void restoreOwnTimeoutVoteOnce() {
+        if (ownTimeoutVoteRestoreChecked) {
+            return;
+        }
+        long height = ledger.tipHeight() + 1;
+        long targetView = currentView + 1;
+        try {
+            byte[] stored = ledger.metaBytes("consensus_timeout_" + height + "_" + targetView
+                    + "_" + signer.publicKeyHex());
+            if (stored == null) {
+                ownTimeoutVoteRestoreChecked = true; // nothing to restore
+                return;
+            }
+            CertifiedConsensusCodec.Timeout timeout = CertifiedConsensusCodec.decodeTimeout(stored);
+            byte[] digest = CertifiedConsensusCodec.timeoutSigningDigest(timeout.height(), timeout.targetView(),
+                    timeout.contextDigest(), timeout.preparedQc(), timeout.finalityCertificate());
+            if (timeout.height() != height || timeout.targetView() != targetView
+                    || !Arrays.equals(timeout.contextDigest(), consensusContextProvider.apply(height))
+                    || !AppMessageSigner.verify(timeout.signature(), digest, signer.publicKey())) {
+                ownTimeoutVoteRestoreChecked = true; // decided: not this height, view or context
+                log.warn("Persisted own timeout vote at height {} for view {} does not match — not restored",
+                        height, targetView);
+                return;
+            }
+            timeoutVotes.computeIfAbsent(targetView, ignored -> new LinkedHashMap<>())
+                    .putIfAbsent(signer.publicKeyHex(), new CertifiedConsensusCodec.SignedTimeout(
+                            signer.publicKey(), timeout));
+            ownTimeoutVoteRestoreChecked = true;
+            ownTimeoutSentAt = 0; // re-sent on the next tick
+            log.info("Restored own timeout vote at height {} for view {}", height, targetView);
+        } catch (Throwable failure) {
+            rethrowIfJvmFatal(failure);
+            log.warn("Could not restore own timeout vote at height {} for view {} yet (errorType={})",
+                    height, targetView, callbackFailureType(failure));
+            return;
+        }
+        try {
+            // Peer votes received before the restore may already complete the quorum with this one.
+            maybeInstallNewView(height, targetView);
+        } catch (Throwable failure) {
+            rethrowIfJvmFatal(failure);
+            log.warn("Restored own timeout vote at height {} for view {}, but the quorum check failed "
+                    + "(errorType={})", height, targetView, callbackFailureType(failure));
+        }
+    }
+
+    /** A valid timeout from another member for a view above the current one (join rule). */
+    private boolean peerTimeoutAboveCurrentView() {
+        String self = signer.publicKeyHex();
+        for (Map.Entry<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> votes : timeoutVotes.entrySet()) {
+            if (votes.getKey() > currentView) {
+                for (String voter : votes.getValue().keySet()) {
+                    if (!voter.equalsIgnoreCase(self)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean systemWorkPending() {
+        try {
+            return systemWorkProbe.getAsBoolean();
+        } catch (Throwable failure) {
+            // Fail toward liveness: an unreadable probe keeps the round timer running.
+            log.warn("System-work probe failed (errorType={})", callbackFailureType(failure));
+            rethrowIfJvmFatal(failure);
+            return true;
+        }
+    }
+
+    /**
+     * {@code selected} without the approvals of each governed membership command whose activation in the block would
+     * break the reserve floor: every follower refuses such a block (ADR-068 D11). Other governance commands stay, and
+     * the dropped approvals leave the pool. The leader's proposal and a follower judging the leader's selection
+     * (#145) both run it, so a follower never times out a leader for approvals no leader may propose.
+     *
+     * @param blockOf the block {@code selected} would form at this height (only its messages are judged)
+     */
+    private List<AppMessage> withoutFloorBreakingApprovals(long height, List<AppMessage> selected,
+                                                           java.util.function.Function<List<AppMessage>, AppBlock>
+                                                                   blockOf) {
+        List<AppMessage> kept = selected;
+        while (!kept.isEmpty()) {
+            Set<String> breaking = floorBreakingCommands(kept, blockOf);
+            if (breaking.isEmpty()) {
+                break;
+            }
+            List<AppMessage> dropped = kept.stream().filter(message ->
+                    GovernedMembership.TOPIC.equals(message.getTopic())
+                            && breaking.contains(HexUtil.encodeHexString(message.getBody()))).toList();
+            prunePooled(dropped);
+            log.warn("Dropping {} approval(s) of {} governed membership command(s) at height {}: the change "
+                    + "would break the reserve floor", dropped.size(), breaking.size(), height);
+            List<AppMessage> current = kept;
+            kept = current.stream().filter(message -> !dropped.contains(message)).toList();
+        }
+        return kept;
+    }
+
+    /** {@link #floorBreakingCommands(AppBlock)} of the block {@code messages} form, built only if they hold governance. */
+    private Set<String> floorBreakingCommands(List<AppMessage> messages,
+                                              java.util.function.Function<List<AppMessage>, AppBlock> blockOf) {
+        if (governance == null || messages.stream()
+                .noneMatch(message -> GovernedMembership.TOPIC.equals(message.getTopic()))) {
+            return Set.of();
+        }
+        return floorBreakingCommands(blockOf.apply(messages));
+    }
+
+    /** Messages the last {@link #selectMessages} call actually removed from the pool. */
+    private int selectionPrunes;
+
+    private void prunePooled(List<AppMessage> messages) {
+        selectionPrunes += pool.remove(messages);
+    }
+
+    /** Drop an already-finalized copy; always true, to filter in place. */
+    private boolean prunePooledFinalized(AppMessage message) {
+        selectionPrunes += pool.remove(List.of(message));
+        return true;
+    }
+
     private List<AppMessage> selectMessages(long candidateHeight,
                                             long blockTime,
                                             List<AppMessage> mandatoryInputs,
@@ -1077,6 +1434,7 @@ public final class AppChainEngine implements AutoCloseable {
         if (mandatoryInputs.size() > maxBlockMessages) {
             throw new IllegalStateException("OBSERVATION_PREFIX_EXCEEDS_BLOCK_COUNT");
         }
+        selectionPrunes = 0;
         // A sender whose membership epoch is scheduled but not yet active at
         // this height stays pooled (and does not crowd out others) until it is.
         List<AppMessage> candidates = pool.drainCandidates(
@@ -1090,7 +1448,7 @@ public final class AppChainEngine implements AutoCloseable {
                     || !message.getTopic().startsWith(L1Observation.TOPIC_PREFIX)) {
                 return false;
             }
-            pool.remove(List.of(message));
+            prunePooled(List.of(message));
             return true;
         });
         // Generic results have a separate durable ready journal. They never
@@ -1099,26 +1457,28 @@ public final class AppChainEngine implements AutoCloseable {
             if (!ObservationTopics.RESULT.equals(message.getTopic())) {
                 return false;
             }
-            pool.remove(List.of(message));
+            prunePooled(List.of(message));
             return true;
         });
-        // Exclude anything already finalized (re-gossip after restart)
-        candidates.removeIf(m -> ledger.messageHeight(m.getMessageId()).isPresent());
+        // Exclude anything already finalized (re-gossip after restart), and drop it from the pool: a seq-0 copy is
+        // never purged by a floor and would otherwise hold the head of the pool
+        candidates.removeIf(m -> ledger.messageHeight(m.getMessageId()).isPresent() && prunePooledFinalized(m));
         // Apply the follower's per-message checks (consensus guide §4.2 item 10)
         // at the candidate height, so an honest leader never proposes a block
         // every follower must reject. What can never pass is dropped.
         long now = System.currentTimeMillis() / 1000;
+        Set<AppMessage> signed = signedEnvelopes(candidates);
         candidates.removeIf(m -> {
             if (awaitsMembership(m, candidateHeight)) {
                 return true; // stays pooled until the sender's epoch is active
             }
             if (validFinalizedMessageProfile(m) && m.hasValidMessageId() && !m.isExpired(now)
-                    && verifyMemberSignature(m, candidateHeight)) {
+                    && verifyMemberSignature(m, candidateHeight, signed.contains(m))) {
                 return false;
             }
             AppMessageLog.LOG.info("Message {} dropped: invalid, expired or not member-signed for height {}",
                     m.getMessageIdHex(), candidateHeight);
-            pool.remove(List.of(m));
+            prunePooled(List.of(m));
             return true;
         });
         int ticks = 0;
@@ -1142,7 +1502,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (m.getSenderSeq() <= floor) {
                 AppMessageLog.LOG.info("Message {} dropped: stale sender-seq {} (floor {})",
                         m.getMessageIdHex(), m.getSenderSeq(), floor);
-                pool.remove(List.of(m));
+                prunePooled(List.of(m));
                 return true;
             }
             if (config.enforceSenderSeq()) {
@@ -1159,7 +1519,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             AppMessageLog.LOG.info("Effect result {} dropped: sender is not designated by effects.result.signers",
                     m.getMessageIdHex());
-            pool.remove(List.of(m));
+            prunePooled(List.of(m));
             return true;
         });
         // Application-level admission — framework system topics (~governance/*)
@@ -1171,13 +1531,15 @@ public final class AppChainEngine implements AutoCloseable {
                 consensusProfileGuard.profile().maxMessageBytes());
         String generation = generationId();
         Set<String> statementsInBlock = new HashSet<>();
+        // ADR-059 addition 16: proposal selection admits against the parent block's timestamp.
+        long parentTimestamp = ledger.tipTimestamp();
         candidates.removeIf(m -> {
             TopicRegistryKernel.Verdict verdict = TopicRegistryKernel.judge(m, config.chainId(), generation,
                     blockTime, parentTopics, statementsInBlock);
             if (!verdict.allowed()) {
                 AppMessageLog.LOG.info("Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
                         verdict.refusal());
-                pool.remove(List.of(m));
+                prunePooled(List.of(m));
                 return true;
             }
             if (verdict.command() != null) {
@@ -1188,13 +1550,14 @@ public final class AppChainEngine implements AutoCloseable {
             }
             TopicWriteRules.Result write = verdict.write();
             AppStateMachine.AdmissionResult result = stateMachine.validateForBlock(
-                    verdict.machineMessage(), candidateHeight, new CommittedStateReader());
+                    verdict.machineMessage(), new AdmissionContext(
+                            candidateHeight, new CommittedStateReader(), parentTimestamp));
             if (!result.isAccepted()) {
                 // Admission reasons are plugin-controlled free text. Do not
                 // copy a possibly secret-bearing reason into the default node
                 // log; the message id is sufficient to correlate rejection.
                 AppMessageLog.LOG.info("Message {} rejected by state machine", m.getMessageIdHex());
-                pool.remove(List.of(m));
+                prunePooled(List.of(m));
                 return true;
             }
             if (write.framed()) {
@@ -1551,6 +1914,9 @@ public final class AppChainEngine implements AutoCloseable {
             // The transport never re-delivers an acked message id in a session,
             // so dropping here would lose the proposal PERMANENTLY (catch-up
             // cannot fetch unfinalized heights) — defer and retry instead.
+            if (block.height() == expectedHeight + 1 && Arrays.equals(block.proposer(), envelope.getSender())) {
+                holdNextHeightProposal(block.height(), envelope);
+            }
             deferProposal(envelope, block, "ahead of local tip (expected " + expectedHeight + ")");
             return;
         }
@@ -1649,9 +2015,23 @@ public final class AppChainEngine implements AutoCloseable {
             return;
         }
         // D12 vote rule: a fresh value may lead this voter's clock by at most the profile skew.
+        // A fresh value only ahead of that bound goes to the bounded proposal retry: a parent stamped by a faster
+        // clock can put an immediate next block just past a slower voter's bound, which a moment later it is not.
+        // The bound itself is unchanged and is checked again on every retry, before any vote.
         if (block.timestamp() > wallClock.getAsLong() + maxForwardSkewMs) {
             log.warn("Proposal timestamp is more than {} ms ahead of the local clock at height {} "
-                    + "— rejecting", maxForwardSkewMs, block.height());
+                    + "— not voting yet", maxForwardSkewMs, block.height());
+            deferProposal(envelope, block, "timestamp ahead of the local clock");
+            return;
+        }
+        // ADR-059 framework addition 8 (opt-in): a fresh value may trail this voter's
+        // clock by at most the profile's backward skew, so an idle chain's proposer
+        // cannot backdate block time. A re-proposed prepared value is exempt: it arrives on
+        // ~consensus/repropose (ADR-068 D3), which applies neither clock bound.
+        if (maxBackwardSkewMs > 0
+                && block.timestamp() < wallClock.getAsLong() - maxBackwardSkewMs) {
+            log.warn("Proposal timestamp is more than {} ms behind the local clock at height {} "
+                    + "— rejecting", maxBackwardSkewMs, block.height());
             return;
         }
         if (!verifyProposalL1Ref(envelope, block, parent)) {
@@ -1660,12 +2040,14 @@ public final class AppChainEngine implements AutoCloseable {
         // Every message inside the block must be a valid, member-signed envelope
         // whose body is within the per-message limit (the DoS guard now lives
         // here so the transport frame limit can be relaxed for whole-block
-        // proposals — block-bytes fix).
+        // proposals — block-bytes fix). A propose is a fresh value only (ADR-068 D3), so every message must be
+        // unexpired; a re-proposed prepared value is exempt from expiry on ~consensus/repropose.
         long now = System.currentTimeMillis() / 1000;
+        Set<AppMessage> signed = signedEnvelopes(block.messages());
         for (AppMessage message : block.messages()) {
             if (!validFinalizedMessageProfile(message)
                     || !message.hasValidMessageId() || message.isExpired(now)
-                    || !verifyMemberSignature(message, block.height())) {
+                    || !verifyMemberSignature(message, block.height(), signed.contains(message))) {
                 log.warn("Proposal contains an invalid message at height {} — rejecting block",
                         block.height());
                 return;
@@ -1848,10 +2230,12 @@ public final class AppChainEngine implements AutoCloseable {
                     + "— rejecting", height);
             return;
         }
+        Set<AppMessage> signed = signedEnvelopes(block.messages());
         for (AppMessage message : block.messages()) {
             // No expiry check: the messages were live when the value was first voted, and a quorum certified it.
             if (!validFinalizedMessageProfile(message) || !message.hasValidMessageId()
-                    || !verifyMemberSignature(message, height) || !authorizedResultMessage(message)) {
+                    || !verifyMemberSignature(message, height, signed.contains(message))
+                    || !authorizedResultMessage(message)) {
                 log.warn("Re-proposal contains an invalid message at height {} — rejecting block", height);
                 return;
             }
@@ -2448,6 +2832,18 @@ public final class AppChainEngine implements AutoCloseable {
                 new IllegalStateException("Committed app-chain tip block is unavailable at height " + tip));
     }
 
+    private static boolean parseBooleanSetting(AppChainConfig config, String key, boolean defaultValue) {
+        String value = config.pluginSettings().get(key);
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        return switch (value.trim().toLowerCase(Locale.ROOT)) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException(key + " must be true or false");
+        };
+    }
+
     /** D12 parent timestamp: genesis (no parent) is 0. */
     private static long timestampOf(AppBlock parent) {
         return parent != null ? parent.timestamp() : 0L;
@@ -2540,6 +2936,36 @@ public final class AppChainEngine implements AutoCloseable {
 
     private boolean usesCustomSequencerMode() {
         return !"fixed".equals(sequencerMode.id()) && !"rotating".equals(sequencerMode.id());
+    }
+
+    /** Keep a proposal for the height after the open one, to handle it again the moment that height commits. */
+    private void holdNextHeightProposal(long height, AppMessage envelope) {
+        if (!nextHeightProposals.containsKey(envelope.getMessageIdHex())
+                && nextHeightProposals.size() >= MAX_NEXT_HEIGHT_PROPOSALS) {
+            nextHeightProposals.remove(nextHeightProposals.keySet().iterator().next());
+        }
+        nextHeightProposals.put(envelope.getMessageIdHex(), new HeldProposal(height, envelope));
+    }
+
+    /**
+     * After the tip advances (a committed round or a certified catch-up block), hand held proposals for the new
+     * next height back to the event loop, and drop every held entry, including those the tip has passed.
+     */
+    private void releaseNextHeightProposals() {
+        if (nextHeightProposals.isEmpty()) {
+            return;
+        }
+        long next = ledger.tipHeight() + 1;
+        List<AppMessage> ready = nextHeightProposals.values().stream()
+                .filter(held -> held.height() == next).map(HeldProposal::envelope).toList();
+        nextHeightProposals.clear();
+        try {
+            for (AppMessage envelope : ready) {
+                executor.execute(() -> doHandleConsensusMessage(envelope));
+            }
+        } catch (java.util.concurrent.RejectedExecutionException closing) {
+            // The engine is stopping.
+        }
     }
 
     /** Bounded retry for proposals we cannot judge yet (tip/clock/l1 not ready). */
@@ -2869,6 +3295,7 @@ public final class AppChainEngine implements AutoCloseable {
         try (AppliedBlock applied = round.applied) {
             ledger.stageFx(applied.batch, finalBlock.height(), applied.systemInputs.effects());
             ledger.stageObservations(applied.batch, finalBlock.height(), applied.systemInputs.observations());
+            ledger.stageOutcomes(applied.batch, finalBlock.height(), applied.systemInputs.outcomes());
             blockCommitHook.accept(finalBlock, applied.batch);
             ledger.commitBlock(finalBlock, round.blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(finalBlock));
@@ -2884,7 +3311,8 @@ public final class AppChainEngine implements AutoCloseable {
     /**
      * Finish {@code block}'s height once it is the durable tip: start the next height in view 0, with no
      * justification, timeout votes or deferred proposals and without the block's messages in the pool, then tell
-     * the finalized listener. {@link #viewHeight} passes each height once, so the listener sees each block once.
+     * the finalized listener, release the proposals held for the new next height and schedule the propose-on-commit
+     * task. {@link #viewHeight} passes each height once, so the listener sees each block once.
      */
     private void finishHeight(AppBlock block, byte[] blockHash) {
         // Before the next height opens, and so before any vote there: a store written by an earlier build (or
@@ -2896,7 +3324,7 @@ public final class AppChainEngine implements AutoCloseable {
         currentJustification = new byte[0];
         heightStartedAt = System.currentTimeMillis();
         timeoutVotes.clear();
-        pool.remove(block.messages());
+        pool.removeFinalized(block.messages());
         viewHeight = block.height() + 1;
         BiConsumer<AppBlock, byte[]> callback = onBlockFinalized;
         if (callback != null) {
@@ -2908,6 +3336,12 @@ public final class AppChainEngine implements AutoCloseable {
                 rethrowIfJvmFatal(e);
             }
         }
+        // Held proposals for the new next height go back to the event loop, and the next leader may propose at
+        // once (#155), after a live commit, a certified catch-up block and a reconciled height alike. A multi-block
+        // catch-up batch queues one task per height; each runs only if its height is still tip + 1, so only the
+        // last one can propose.
+        releaseNextHeightProposals();
+        scheduleProposalAfterCommit(block);
     }
 
     /**
@@ -3083,7 +3517,34 @@ public final class AppChainEngine implements AutoCloseable {
         return !group.containsAt(senderHex, height) && group.containsFrom(senderHex, height);
     }
 
-    private boolean verifyMemberSignature(AppMessage message, long height) {
+    /** Below this many envelopes the signatures are checked on the engine thread. */
+    private static final int PARALLEL_SIGNATURE_THRESHOLD = 64;
+
+    /**
+     * The envelopes (by identity) whose Ed25519 signature verifies. A block's signatures are independent and the
+     * check has no side effects, so they are verified in parallel ahead of the ordered per-message rules, which
+     * still decide in order; the block outcome is the same as checking one by one.
+     */
+    static Set<AppMessage> signedEnvelopes(List<AppMessage> messages) {
+        Set<AppMessage> signed = Collections.newSetFromMap(new IdentityHashMap<>(messages.size() * 2));
+        boolean[] valid = new boolean[messages.size()];
+        IntStream range = IntStream.range(0, messages.size());
+        (messages.size() >= PARALLEL_SIGNATURE_THRESHOLD ? range.parallel() : range).forEach(i -> {
+            AppMessage message = messages.get(i);
+            valid[i] = message != null && message.getAuthProof() != null && message.getSender() != null
+                    && message.getSender().length == 32
+                    && AppMessageSigner.verify(message.getAuthProof(), message.signedBodyBytes(),
+                    message.getSender());
+        });
+        for (int i = 0; i < valid.length; i++) {
+            if (valid[i]) {
+                signed.add(messages.get(i));
+            }
+        }
+        return signed;
+    }
+
+    private boolean verifyMemberSignature(AppMessage message, long height, boolean signatureVerified) {
         if (message == null || !config.chainId().equals(message.getChainId())
                 || message.getSender() == null || message.getSender().length != 32) {
             return false;
@@ -3091,7 +3552,7 @@ public final class AppChainEngine implements AutoCloseable {
         String senderHex = HexUtil.encodeHexString(message.getSender()).toLowerCase(Locale.ROOT);
         return group.containsAt(senderHex, height)
                 && message.getAuthProof() != null
-                && AppMessageSigner.verify(message.getAuthProof(), message.signedBodyBytes(), message.getSender());
+                && signatureVerified;
     }
 
     private boolean validBlockProfile(AppBlock block, String source, boolean proposal) {

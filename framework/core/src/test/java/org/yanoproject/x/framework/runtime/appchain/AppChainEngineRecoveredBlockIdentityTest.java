@@ -564,6 +564,76 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
         assertThat(pools[A].size()).as("the proposed messages stay pooled until they finalize").isEqualTo(4);
     }
 
+    /**
+     * #145 with the D11 live rule: a follower judges the leader's selection with the leader's floor filter, so
+     * approvals no leader may propose (their change would break the reserve floor) are no work. With only those
+     * pooled, B never times the leader out, and the approvals leave its pool.
+     */
+    @Test
+    void followerDoesNotTimeOutALeaderForFloorBreakingApprovals() throws Exception {
+        long blockBytes = floorHoldsForThreeNotFour();
+        configCustomizer = builder -> builder.maxMessageBytes(1_024).blockMaxBytes(blockBytes);
+        engineSetup = (member, engine) -> {
+            groups[member].appendEpoch(1, members, 3);
+            engine.setGovernance(new GovernedMembership(groups[member],
+                    signers.get(A).publicKeyHex(), 600, 0, mock(Logger.class)));
+        };
+        startGroup();
+        byte[] command = GovernedMembership.encodeCommand(GovernedMembership.OP_ADD, seed(44), 0, 10);
+        for (int member : List.of(A, B, C)) {
+            pools[B].add(signed(signers.get(member), GovernedMembership.TOPIC, command, 1));
+        }
+        int fromB = outbox.get(B).size();
+        long until = System.currentTimeMillis() + 3 * ROUND_TIMEOUT_MS + 500;
+        while (System.currentTimeMillis() < until) {
+            engines[B].proposeTick();
+            Thread.sleep(25);
+        }
+        assertThat(topicsSince(B, fromB)).as("no timeout for approvals no leader may propose")
+                .doesNotContain(ConsensusCodec.TOPIC_TIMEOUT);
+        assertThat(pools[B].size()).as("the floor-breaking approvals left the pool").isZero();
+    }
+
+    /**
+     * #145 with ADR-068 D3: a leader whose view requires a prepared value it does not hold counts that value as work.
+     * A and C prepared X and hold its certificate; B never saw it and leads view 1; no pool holds anything and no
+     * member has system work. A is gone. B's own ticks time it out toward view 2, so B and C install it and C
+     * re-proposes X.
+     */
+    @Test
+    void leaderLackingTheRequiredPreparedValueTimesOutWithoutOtherWork() throws Exception {
+        startGroup();
+        AppBlock x = proposeAndPrepareWith(C);
+        deliverLast(A, C, ConsensusCodec.TOPIC_PREPARED);
+        await("C records the prepared certificate",
+                () -> ledgers.get(C).metaBytes("consensus_highest_prepared_1") != null);
+        installTogether(A, C, 1);
+        deliverLast(C, B, ConsensusCodec.TOPIC_NEW_VIEW);
+        await("B installs view 1", () -> currentView(B) == 1);
+        stop(A);
+        systemWorkPending.clear(); // only the prepared value is left to drive the view change
+        assertThat(pools[B].size()).isZero();
+        assertThat(pools[C].size()).isZero();
+
+        long until = System.currentTimeMillis() + 3 * ROUND_TIMEOUT_MS + 2_000;
+        while (!sentTimeoutToward(B, 2) && System.currentTimeMillis() < until) {
+            engines[B].proposeTick();
+            Thread.sleep(25);
+        }
+        assertThat(sentTimeoutToward(B, 2)).as("B, the view-1 leader without the value, times out").isTrue();
+        until = System.currentTimeMillis() + 3 * ROUND_TIMEOUT_MS + 2_000;
+        while (!sentTimeoutToward(C, 2) && System.currentTimeMillis() < until) {
+            engines[C].proposeTick();
+            Thread.sleep(25);
+        }
+        assertThat(sentTimeoutToward(C, 2)).as("C, which holds a lock, times out").isTrue();
+        deliverLast(B, C, ConsensusCodec.TOPIC_TIMEOUT);
+        deliverLast(C, B, ConsensusCodec.TOPIC_TIMEOUT);
+        await("view 2 installs", () -> currentView(B) == 2 && currentView(C) == 2);
+        CertifiedConsensusCodec.Repropose reproposal = awaitReproposal(C);
+        assertThat(reproposal.blockBytes()).as("the exact origin bytes").isEqualTo(AppBlockCodec.serialize(x));
+    }
+
     // ------------------------------------------------------------------
     // T11: time, expiry and L1 rules
     // ------------------------------------------------------------------

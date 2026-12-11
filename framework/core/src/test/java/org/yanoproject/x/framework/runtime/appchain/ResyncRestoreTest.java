@@ -99,6 +99,55 @@ class ResyncRestoreTest {
         }
     }
 
+    /**
+     * The stranded store's own-sequence mark travels in the sidecar, and the restored store keeps the higher of the
+     * two marks, so the member never signs a second message under a seq it already used.
+     */
+    @Test
+    void ownSequenceMarkTravelsInTheSidecar() throws Exception {
+        Path snapshot = donorSnapshotWithPromises();
+        Path stranded = strandedStore();
+        String markKey = "own_seq_mark_" + MEMBER;
+        try (AppLedgerStore ledger = open(stranded)) {
+            ledger.metaPutLongSync(markKey, 500);
+        }
+        Path store = strandedStoreReplacedBySnapshot(directory.resolve("member-mark"), snapshot);
+        ResyncSidecar sidecar = ResyncSidecar.read(store);
+        assertThat(sidecar.ownSeqMark).as("exported, and read back from the file").isEqualTo(500);
+
+        try (AppLedgerStore ledger = open(store)) {
+            ledger.metaPutLongSync(markKey, 100); // the donor's view of this member's seqs
+            ResyncSidecar.apply(ledger, 2, sidecar);
+            assertThat(ledger.metaLong(markKey, 0)).as("the stranded store's higher mark").isEqualTo(500);
+            ledger.metaPutLongSync(markKey, 900);
+            ResyncSidecar.apply(ledger, 2, sidecar);
+            assertThat(ledger.metaLong(markKey, 0)).as("a higher retained mark stays").isEqualTo(900);
+        }
+    }
+
+    /**
+     * The own-sequence mark is required (sidecar version 2): a sidecar without it, or of version 1, is refused and the
+     * operator is told to export it again from the stranded store; an explicit 0 is a valid mark.
+     */
+    @Test
+    void sidecarWithoutTheOwnSequenceMarkIsRefused() throws Exception {
+        ResyncSidecar zero = new ResyncSidecar(CHAIN_ID, MEMBER, 0, new byte[0], 0, Map.of(), Map.of(), Map.of(), 0);
+        com.fasterxml.jackson.databind.ObjectMapper json = new com.fasterxml.jackson.databind.ObjectMapper();
+        com.fasterxml.jackson.databind.node.ObjectNode root =
+                (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(zero.toJson());
+        assertThat(root.path("version").asInt()).isEqualTo(2);
+        assertThat(ResyncSidecar.fromJson(zero.toJson()).ownSeqMark).as("an explicit 0").isZero();
+
+        root.remove("ownSeqMark");
+        assertThatThrownBy(() -> ResyncSidecar.fromJson(json.writeValueAsBytes(root)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("own-sequence mark").hasMessageContaining("stranded member's stopped store");
+        root.put("version", 1);
+        assertThatThrownBy(() -> ResyncSidecar.fromJson(json.writeValueAsBytes(root)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("version 1").hasMessageContaining("stranded member's stopped store");
+    }
+
     /** A restore of this member's own snapshot keeps its records: nothing is discarded or imported. */
     @Test
     void ownSnapshotRestoreKeepsItsLock() throws Exception {

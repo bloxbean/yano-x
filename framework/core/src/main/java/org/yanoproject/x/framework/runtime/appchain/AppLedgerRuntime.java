@@ -21,6 +21,7 @@ import org.yanoproject.runtime.kernel.Subsystem;
 import org.yanoproject.runtime.kernel.SubsystemHealth;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
 import org.yanoproject.runtime.util.LifecycleFailures;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
@@ -48,6 +49,7 @@ import org.yanoproject.x.framework.api.appchain.AppSubmissionRejectedException;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.MembershipChangeRejectedException;
 import org.yanoproject.x.framework.api.appchain.MessageRef;
+import org.yanoproject.x.framework.api.appchain.PendingMessageStatus;
 import org.yanoproject.x.framework.api.appchain.PoolFullException;
 import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
 import org.yanoproject.x.framework.api.appchain.authmap.AuthenticatedMapValidatorResolver;
@@ -68,18 +70,24 @@ import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.evidence.EvidenceBundle;
 import org.yanoproject.x.framework.api.appchain.evidence.MessageInclusionProof;
 import org.yanoproject.x.framework.api.appchain.l1view.BridgeDiffusionHandler;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGate;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGateProvider;
 import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationHashes;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationResult;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTick;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
 import org.yanoproject.x.framework.api.appchain.proof.MessageProofPackageV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofLabVocabulary;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectRegistry;
 import org.yanoproject.x.framework.api.appchain.proof.TypedProofResultV1;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerModeProvider;
@@ -117,10 +125,13 @@ import org.yanoproject.x.framework.runtime.plugins.CatalogAuthenticatedMapValida
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -136,6 +147,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
@@ -196,6 +209,23 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * on ledger nodes. Gaps are meaningless by design.
      */
     protected final AtomicLong senderSeq = new AtomicLong(System.currentTimeMillis());
+    /**
+     * Held while one {@link #senderSeq} value is taken, signed, pooled and put on every peer queue (ADR
+     * 008.1.1 I1.2a), so the local pool and each gossip queue receive this node's messages in sender-seq order. Without
+     * it a later seq could be pooled and finalized first, and the replay floor (I1.2) would then drop the
+     * earlier message after its submitter was given its id. Under it run one signature (local by contract,
+     * see {@link SignerProvider#sign}; a remote signer would put its I/O here), a pool insert, per-peer
+     * enqueues with no network I/O, and once per {@link #OWN_SEQ_RESERVATION} seqs one synced allocation-mark
+     * write. Slow admission stays outside.
+     */
+    private final ReentrantLock ownSequenceOrder = new ReentrantLock();
+    /** Own seqs are reserved durably in ranges of this size, so the hot path rarely writes. */
+    static final long OWN_SEQ_RESERVATION = 10_000;
+    /**
+     * Highest own seq covered by the durable allocation mark ({@link #ownSeqMarkKey()}); guarded by
+     * {@link #ownSequenceOrder}. A seq above it is never exposed before the mark is raised and synced.
+     */
+    private long ownSeqReservedThrough;
     private final AtomicLong observationDiffusionSeq = new AtomicLong(System.currentTimeMillis());
     private final Map<String, AppMessage> observationEnvelopeCache = new LinkedHashMap<>();
     private long observationEnvelopeBytes;
@@ -214,6 +244,41 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     // M2: sequenced ledger (present when sequencing is enabled)
     private final AppMsgPool pool;
+
+    /**
+     * Local submissions (REST and SDK) are refused with 429 once the pool holds this share of its capacity; relayed
+     * copies, governance, privileged commands and effect results may still fill it (ADR 008.1.1, I1.2b).
+     */
+    static final String LOCAL_SUBMIT_LIMIT_PERCENT_SETTING = "pool.local-submit-limit-percent";
+    static final long DEFAULT_LOCAL_SUBMIT_LIMIT_PERCENT = 75;
+    /** Own orphans sequenced again per finalized block at most; the rest wait for the next block (I1.2b). */
+    static final String RESEQUENCE_MAX_PER_COMMIT_SETTING = "message.resequence.max-per-commit";
+    static final long DEFAULT_RESEQUENCE_MAX_PER_COMMIT = 256;
+    /** Re-sequencings of one accepted message before it is dropped as stale; 0 disables, at most 16 (I1.2b). */
+    static final String RESEQUENCE_MAX_ATTEMPTS_SETTING = "message.resequence.max-attempts";
+    static final long DEFAULT_RESEQUENCE_MAX_ATTEMPTS = 3;
+    private final int localSubmitLimit;
+    private final int resequenceMaxPerCommit;
+    private final int resequenceMaxAttempts;
+    /** Own accepted messages until final or expired, with old-to-new id aliases (I1.2b). In memory only. */
+    private final OwnPendingMessages ownPending;
+    private final AtomicLong resequencedCount = new AtomicLong();
+    /** A re-sequencing pass is queued on {@link #scheduler}; commits meanwhile do not queue another. */
+    private final AtomicBoolean resequencingQueued = new AtomicBoolean();
+    /**
+     * Inbound first-sighting order (ADR 008.1.1, I1.2c). A pooled message is marked seen, pooled and relayed under
+     * its sender's stripe, so a sender's messages are pooled and relayed in the order this node first saw them: a
+     * thread that skips N as a duplicate cannot pool N+1 while another thread is still between marking N seen and
+     * pooling it.
+     *
+     * <p>Lock order: a sender stripe or {@link #ownSequenceOrder} (a thread never holds both), then the pool
+     * monitor, then a peer link's queue monitor, then its agent. Neither is held across network I/O or event
+     * publication. The re-sequencing pass (I1.2b) runs on {@link #scheduler} and takes {@link #ownSequenceOrder}
+     * once per message; the commit thread only purges the pool and updates {@link #ownPending}.
+     */
+    private final ReentrantLock[] inboundSenderOrder = newStripes(64);
+    /** Test seam: runs on an inbound thread after first sighting, under the sender stripe. */
+    volatile Consumer<AppMessage> afterInboundSightingForTesting = ignored -> { };
     protected volatile AppLedgerStore ledger;
     protected volatile AppChainEngine engine;
     private final AppStateMachine stateMachine;
@@ -296,6 +361,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private volatile long proofPruningLastStartedAt;
     private volatile long proofPruningLastCompletedAt;
     private volatile long proofPruningLastRetainFrom;
+    private volatile long proofPruningLastStableAnchorHeight;
+    /** The state machine's proof-retention floor at the last prune; empty when it named none. */
+    private volatile OptionalLong proofPruningLastRetentionFloor = OptionalLong.empty();
+    /** Governed-membership handler of the running generation; null in static mode. */
+    private volatile GovernedMembership governedMembership;
     private volatile long proofPruningLastDeleted;
     private volatile QueryLane queryLane;
     private volatile EffectRuntime effectRuntime;
@@ -425,6 +495,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
         boolean inUseByCurrentThread() {
             return localUse.get() != null;
+        }
+
+        /**
+         * Whether the generation the current thread was admitted to (or, without an admission, the current
+         * one) still accepts work. A sealed generation answers false even though its admitted callers finish.
+         */
+        synchronized boolean liveForCurrentThread() {
+            UseDepth use = localUse.get();
+            return accepting && lifecycleState == LifecycleState.RUNNING
+                    && (use == null || use.generationToken == generationToken);
         }
 
         private void release(UseDepth use) {
@@ -574,6 +654,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             AtomicReference<StateCommitmentIdentity> stateIdentityRef =
                     new AtomicReference<>(provisionalStateIdentity);
             this.proofPruningSettings = StateProofPruningSettings.from(config);
+            AnchorPublicationConfig.from(config, protocolMagic, false); // fail fast on a malformed setting
             this.protocolMagic = protocolMagic;
             this.eventBus = eventBus;
             this.log = Objects.requireNonNull(log, "log");
@@ -584,6 +665,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             this.observationSettings = ObservationSettings.from(config, group);
             this.seenMessageIds = new SeenMessageIds(SEEN_IDS_HARD_CAP);
             this.pool = new AppMsgPool(config.poolMaxMessages(), observationSettings.profile().maxTicksInPool());
+            this.localSubmitLimit = localSubmitLimit(pool.capacity(),
+                    parseLongSetting(LOCAL_SUBMIT_LIMIT_PERCENT_SETTING, DEFAULT_LOCAL_SUBMIT_LIMIT_PERCENT));
+            this.resequenceMaxPerCommit = (int) Math.clamp(
+                    parseLongSetting(RESEQUENCE_MAX_PER_COMMIT_SETTING, DEFAULT_RESEQUENCE_MAX_PER_COMMIT),
+                    1, Integer.MAX_VALUE);
+            // At most one hop per re-sequencing, so the alias chain a lookup follows stays within its bound.
+            this.resequenceMaxAttempts = (int) Math.clamp(
+                    parseLongSetting(RESEQUENCE_MAX_ATTEMPTS_SETTING, DEFAULT_RESEQUENCE_MAX_ATTEMPTS),
+                    0, OwnPendingMessages.MAX_ALIAS_HOPS);
+            this.ownPending = new OwnPendingMessages(pool.capacity(), resequenceMaxAttempts);
             AppStateMachineContext stateMachineContext =
                     new AppStateMachineContext() {
                                 @Override public String chainId() { return config.chainId(); }
@@ -602,6 +693,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                                 @Override
                                 public Optional<ObservationProfileV1> observationProfile() {
                                     return Optional.of(observationSettings.profile());
+                                }
+                                @Override
+                                public java.util.OptionalLong anchorMaxIntervalMs() {
+                                    return config.anchorMaxIntervalMs();
+                                }
+                                @Override
+                                public Optional<AnchorPublicationSettings> anchorPublication() {
+                                    // co-signing is known once L1 is wired: read it at call time (from init on)
+                                    return Optional.of(AnchorPublicationConfig.from(config, protocolMagic,
+                                            scriptCoSigning()));
                                 }
                                 @Override
                                 public Optional<StateCommitmentIdentity> stateCommitmentIdentity() {
@@ -795,15 +896,15 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             throw new IllegalStateException("App chain is not running");
         if (commandBody.length == 0 || commandBody.length > config.maxMessageBytes())
             throw new IllegalArgumentException("Governance command is outside the message limit");
-        AppMessage message = buildSigned(topic, commandBody,
-                config.defaultTtlSeconds());
-        AppMsgPool.AddResult added = pool.add(message);
-        if (added == AppMsgPool.AddResult.FULL) {
+        commandBody = commandBody.clone(); // the caller's array can no longer change the pooled message
+        requireOwnEnvelopeProfile(topic, commandBody);
+        OwnEnvelope sequenced = sequenceOwn(topic, commandBody, expiresAt(config.defaultTtlSeconds()), true);
+        if (sequenced.added() == AppMsgPool.AddResult.FULL) {
             countDrop("pool_full");
             throw new PoolFullException("App-chain '" + config.chainId()
                     + "' pending pool is full — governance command not submitted");
         }
-        relay(message);
+        AppMessage message = sequenced.message();
         record(message, ReceivedAppMessage.Source.LOCAL);
         log.info("Governance command submitted: id={}, chain={} — activates once {} distinct "
                 + "member(s) submit the identical command", message.getMessageIdHex(),
@@ -922,7 +1023,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 + "' is not selected (available: " + available + ")", null);
     }
 
-    private static AppStateMachine startupMarkedStateMachine(AppStateMachine delegate, String id) {
+    static AppStateMachine startupMarkedStateMachine(AppStateMachine delegate, String id) {
         return new AppStateMachine() {
             @Override
             public Optional<TransitionKernel<?, ?>> transitionKernel() {
@@ -965,6 +1066,48 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             @Override
             public Map<String, Object> operationalStatus() {
                 return delegate.operationalStatus();
+            }
+
+            @Override
+            public OptionalLong proofRetentionFloor(AppStateReader committedState) {
+                return delegate.proofRetentionFloor(committedState);
+            }
+
+            @Override
+            public AdmissionResult validateForBlock(AppMessage message,
+                    AdmissionContext context) {
+                return delegate.validateForBlock(message, context);
+            }
+
+            @Override
+            public OptionalLong outcomeRetentionMs(AppStateReader committed) {
+                return delegate.outcomeRetentionMs(committed);
+            }
+
+            @Override
+            public List<DisclosureRule> publicStatePrefixes() {
+                return delegate.publicStatePrefixes();
+            }
+
+            @Override
+            public OptionalLong publicationCheckpointIntervalBlocks() {
+                return delegate.publicationCheckpointIntervalBlocks();
+            }
+
+            @Override
+            public OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                                 long anchoredHeight) {
+                return delegate.anchorTargetHint(committedState, anchoredState, anchoredHeight);
+            }
+
+            @Override
+            public boolean retainsCustody() {
+                return delegate.retainsCustody();
+            }
+
+            @Override
+            public int requiredEffectsPerBlock() {
+                return delegate.requiredEffectsPerBlock();
             }
 
             @Override
@@ -1296,6 +1439,21 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         });
     }
 
+    /** Test seam: the pending pool in the order a proposer would select it (oldest first). */
+    List<AppMessage> pendingMessagesForTesting() {
+        return pool.drainCandidates(Integer.MAX_VALUE, Long.MAX_VALUE, message -> true);
+    }
+
+    /** Test seam: the pending pool itself (its floor cache, I1.2c). */
+    AppMsgPool poolForTesting() {
+        return pool;
+    }
+
+    /** Test seam: this node's own accepted messages, aliases and tombstones (I1.2b). */
+    OwnPendingMessages ownPendingForTesting() {
+        return ownPending;
+    }
+
     AppChainConfig chainConfig() {
         return config;
     }
@@ -1435,9 +1593,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     private void onInboundMessagesWithinGeneration(List<AppMessage> messages) {
         for (AppMessage message : messages) {
+            String topic = message.getTopic() != null ? message.getTopic() : "";
+            if (pooledOnArrival(topic)) {
+                onInboundPooledMessage(message);
+                continue;
+            }
             boolean firstSighting =
                     seenMessageIds.markSeen(message.getMessageIdHex(), message.getExpiresAt());
-            String topic = message.getTopic() != null ? message.getTopic() : "";
             // Only ~consensus/* gets the engine fast-path; other system topics
             // (~governance/*) are SEQUENCED like ordinary messages (008.3)
             if (topic.startsWith(AppChainSystemTopics.CONSENSUS_DIFFUSION_PREFIX)) {
@@ -1500,13 +1662,101 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 }
                 continue;
             }
-            if (topicRefusedOnArrival(message)) {
-                countDrop("topic_refused");
-                continue;
-            }
-            route(message, ReceivedAppMessage.Source.PEER);
-            relay(message);
+            // Every other topic was pooled above (pooledOnArrival).
         }
+    }
+
+    /** Topics an inbound copy may be pooled for sequencing: all but consensus and diffusion-only traffic. */
+    private static boolean pooledOnArrival(String topic) {
+        return !topic.startsWith(AppChainSystemTopics.CONSENSUS_DIFFUSION_PREFIX)
+                && !ObservationTopics.isDiffusionOnly(topic)
+                && !topic.startsWith(AppChainSystemTopics.ANCHOR_DIFFUSION_PREFIX)
+                && !topic.startsWith(AppChainSystemTopics.BRIDGE_DIFFUSION_PREFIX);
+    }
+
+    /**
+     * Mark seen, pool and relay one inbound message that may be pooled, in first-sighting order per sender
+     * (ADR 008.1.1, I1.2c): from {@link SeenMessageIds#markSeen} through the pool insert and the relay this runs
+     * under the sender's stripe of {@link #inboundSenderOrder}. The duplicate pre-check and the topic-policy check
+     * stay outside it; neither pools nor relays anything. The received event is published after the stripe is
+     * released.
+     */
+    private void onInboundPooledMessage(AppMessage message) {
+        String messageIdHex = message.getMessageIdHex();
+        if (seenMessageIds.contains(messageIdHex)) {
+            duplicateCount.incrementAndGet();
+            return;
+        }
+        if (topicRefusedOnArrival(message)) {
+            if (seenMessageIds.markSeen(messageIdHex, message.getExpiresAt())) {
+                receivedCount.incrementAndGet();
+                countDrop("topic_refused");
+            } else {
+                duplicateCount.incrementAndGet();
+            }
+            return;
+        }
+        // Ledger reads stay outside the stripe: the finalized-id index, and the sender's floor on a cache miss.
+        AppLedgerStore currentLedger = ledger;
+        if (currentLedger != null && currentLedger.messageHeight(message.getMessageId()).isPresent()) {
+            if (seenMessageIds.markSeen(messageIdHex, message.getExpiresAt())) {
+                receivedCount.incrementAndGet();
+            }
+            duplicateCount.incrementAndGet(); // already finalized in a block
+            return;
+        }
+        long knownFloor = knownFloor(message, currentLedger);
+        boolean pooled;
+        ReentrantLock order = inboundSenderOrder[stripe(message.getSender(), inboundSenderOrder.length)];
+        order.lock();
+        try {
+            if (!seenMessageIds.markSeen(messageIdHex, message.getExpiresAt())) {
+                duplicateCount.incrementAndGet();
+                return;
+            }
+            receivedCount.incrementAndGet();
+            afterInboundSightingForTesting.accept(message);
+            pooled = admitToPool(message, knownFloor);
+            relay(message);
+        } finally {
+            order.unlock();
+        }
+        if (pooled) {
+            record(message, ReceivedAppMessage.Source.PEER);
+        }
+    }
+
+    /**
+     * The sender's finalized floor for an inbound copy, read before the sender stripe is taken (I1.2c): the pool's
+     * cached ordinary-domain floor, or one ledger read that fills the cache. Results and ticks keep their own replay
+     * domains and are read directly. 0 means no floor applies.
+     */
+    private long knownFloor(AppMessage message, AppLedgerStore currentLedger) {
+        if (currentLedger == null || message.getSenderSeq() <= 0) {
+            return 0;
+        }
+        if (!AppLedgerStore.ordinarySeqDomain(message.getTopic())) {
+            return currentLedger.senderSeq(message);
+        }
+        OptionalLong cached = pool.cachedFloor(message.getSender());
+        if (cached.isPresent()) {
+            return cached.getAsLong();
+        }
+        long floor = currentLedger.senderSeq(message.getSender());
+        pool.rememberFloor(message.getSender(), floor);
+        return floor;
+    }
+
+    private static ReentrantLock[] newStripes(int count) {
+        ReentrantLock[] stripes = new ReentrantLock[count];
+        for (int index = 0; index < count; index++) {
+            stripes[index] = new ReentrantLock();
+        }
+        return stripes;
+    }
+
+    static int stripe(byte[] sender, int stripes) {
+        return Math.floorMod(Arrays.hashCode(sender), stripes);
     }
 
     /**
@@ -1578,33 +1828,49 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             duplicateCount.incrementAndGet();
             return; // already finalized in a block
         }
+        if (admitToPool(message, knownFloor(message, currentLedger))) {
+            record(message, source);
+        }
+    }
+
+    /**
+     * Pool an inbound copy for sequencing; true when it was added. Counters record every other outcome. The floor
+     * check and the insert are one step under the pool monitor (I1.2c), with no ledger read.
+     */
+    private boolean admitToPool(AppMessage message, long knownFloor) {
+        AppMsgPool.AddResult added = pool.addAboveFloor(message, knownFloor);
         // Replay floor (I1.2): a seq at or below the sender's last finalized
         // seq is a replay — reject at admission (node-local, always on)
-        if (currentLedger != null && message.getSenderSeq() > 0
-                && message.getSenderSeq() <= currentLedger.senderSeq(message)) {
+        if (added == AppMsgPool.AddResult.STALE) {
             countDrop("stale_seq");
             AppMessageLog.LOG.debug("App-chain '{}': stale sender-seq {} from {} — dropped",
                     config.chainId(), message.getSenderSeq(), message.getMessageIdHex());
-            return;
+            return false;
         }
-        AppMsgPool.AddResult added = pool.add(message);
         if (added == AppMsgPool.AddResult.FULL) {
             // Gossip is best-effort; the drop is surfaced via counters, not errors
             countDrop("pool_full");
             AppMessageLog.LOG.debug("App-chain '{}' pool full ({}): dropped inbound message {}",
                     config.chainId(), pool.capacity(), message.getMessageIdHex());
-            return;
+            return false;
         }
         if (added == AppMsgPool.AddResult.DUPLICATE) {
             duplicateCount.incrementAndGet();
-            return;
+            return false;
         }
-        record(message, source);
+        return true;
     }
 
     private void relay(AppMessage message) {
         for (AppPeerLink peerClient : peerClients) {
-            peerClient.enqueue(message);
+            try {
+                peerClient.enqueue(message);
+            } catch (RuntimeException failure) {
+                // Gossip is best-effort: one broken link must not keep the message from the others, nor turn
+                // an already pooled local submission into an error reply.
+                log.warn("App-chain '{}': enqueue to peer {} failed (errorType={})", config.chainId(),
+                        peerClient.peerId(), failure.getClass().getName());
+            }
         }
         if (!peerClients.isEmpty()) {
             relayedCount.incrementAndGet();
@@ -1619,7 +1885,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 HexUtil.encodeHexString(message.getSender()),
                 message.getSenderSeq(),
                 message.getExpiresAt(),
-                message.getBody(),
+                message.getBody().clone(), // listeners must not reach the pooled envelope's array
                 System.currentTimeMillis(),
                 source);
         recentMessages.addLast(received);
@@ -1638,21 +1904,26 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
 
-    /** Build and sign an envelope on the given topic — NOT yet diffused. */
-    private AppMessage buildSigned(String topic, byte[] body, long ttlSeconds) {
+    /** The internal envelope profile every locally built message must meet. */
+    private void requireOwnEnvelopeProfile(String topic, byte[] body) {
         if (!validTopic(topic) || !validEnvelopeBodyProfile(topic, body)) {
             throw new IllegalArgumentException(
                     "Internal app message is outside the v1 topic/body profile");
         }
-        long expiresAt = System.currentTimeMillis() / 1000 + ttlSeconds;
-        long seq = (ObservationTopics.isDiffusionOnly(topic) ? observationDiffusionSeq : senderSeq).incrementAndGet();
+    }
+
+    private static long expiresAt(long ttlSeconds) {
+        return System.currentTimeMillis() / 1000 + ttlSeconds;
+    }
+
+    /** Sign an envelope with the given seq and expiry. Pure: it neither marks, pools nor diffuses. */
+    private AppMessage signEnvelope(String topic, byte[] body, long seq, long expiresAt) {
         byte[] signedBody = AppMessage.signedBodyBytes(config.chainId(), topic,
                 signer.publicKey(), seq, expiresAt, body);
         byte[] signature = signer.sign(signedBody);
         byte[] messageId = AppMessage.computeMessageId(config.chainId(), topic,
                 signer.publicKey(), seq, expiresAt, body);
-
-        AppMessage message = AppMessage.builder()
+        return AppMessage.builder()
                 .messageId(messageId)
                 .chainId(config.chainId())
                 .topic(topic)
@@ -1663,19 +1934,128 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 .authScheme(AuthScheme.ED25519.getValue())
                 .authProof(signature)
                 .build();
-
-        seenMessageIds.markSeen(message.getMessageIdHex(), expiresAt);
-        return message;
     }
 
+    /**
+     * The envelope local admission judges before a seq is taken (ADR 008.1.1 I1.2a): the final chain, topic,
+     * sender, expiry and body, with seq 0, the id computed over seq 0 and an all-zero signature. Admission
+     * reads only those final fields, so the expensive check can run outside {@link #ownSequenceOrder}; the
+     * proposer judges the signed envelope again before it is included.
+     */
+    private AppMessage provisionalEnvelope(String topic, byte[] body, long expiresAt) {
+        return AppMessage.builder()
+                .messageId(AppMessage.computeMessageId(config.chainId(), topic, signer.publicKey(), 0L,
+                        expiresAt, body))
+                .chainId(config.chainId())
+                .topic(topic)
+                .sender(signer.publicKey())
+                .senderSeq(0L)
+                .expiresAt(expiresAt)
+                .body(body)
+                .authScheme(AuthScheme.ED25519.getValue())
+                .authProof(new byte[64])
+                .build();
+    }
 
-    /** Durable generic result envelope with the normal positive member sequence. */
+    /** A locally sequenced envelope and its pool outcome ({@code null} when it was only diffused). */
+    private record OwnEnvelope(AppMessage message, AppMsgPool.AddResult added) { }
+
+    /**
+     * Take the next own seq, sign, pool (when {@code pooled}) and relay in one section of
+     * {@link #ownSequenceOrder} (I1.2a). A full pool leaves a seq gap and nothing pooled or relayed; gaps are
+     * harmless because the floor only rises.
+     */
+    private OwnEnvelope sequenceOwn(String topic, byte[] body, long expiresAt, boolean pooled) {
+        return sequenceOwn(topic, body, expiresAt, pooled, pool.capacity(), null, false);
+    }
+
+    /**
+     * {@link #sequenceOwn(String, byte[], long, boolean)} with a pool limit (local submissions pass the soft limit,
+     * I1.2b) and, when re-sequencing an orphan, the envelope it replaces: that envelope leaves the pool in the same
+     * section, before the new one is pooled, so the two are never pooled together. A pooled message is tracked in
+     * {@link #ownPending} until it is finalized or expires. A full tracker refuses only a local client submission
+     * ({@code localSubmission}, answered 429); governance, privileged commands and effect results are then pooled
+     * untracked and are not sequenced again.
+     */
+    private OwnEnvelope sequenceOwn(String topic, byte[] body, long expiresAt, boolean pooled, int poolLimit,
+                                    AppMessage replaces, boolean localSubmission) {
+        ownSequenceOrder.lock();
+        try {
+            if (pooled && !generationUseGate.liveForCurrentThread()) {
+                // Admission ran while stop sealed this generation: its peer links may already be gone.
+                throw new IllegalStateException("App-chain '" + config.chainId()
+                        + "' is stopping or restarting; the message was not accepted — retry");
+            }
+            if (replaces != null && !ownPending.isPending(replaces.getMessageIdHex())) {
+                return null; // drained, finalized or replaced meanwhile: nothing to sequence again
+            }
+            boolean trackable = pooled && ledger != null; // diffusion-only nodes track nothing
+            boolean tracked = trackable && (replaces != null || ownPending.hasRoom());
+            if (localSubmission && trackable && !tracked) {
+                return new OwnEnvelope(null, AppMsgPool.AddResult.FULL); // never evict a tracked 202; no seq taken
+            }
+            AppMessage message = signEnvelope(topic, body, nextOwnSeqLocked(), expiresAt);
+            if (message.isExpired(System.currentTimeMillis() / 1000)) {
+                throw new IllegalStateException("App message expired before it could be pooled "
+                        + "(admission outlasted its TTL); it was not accepted — retry");
+            }
+            seenMessageIds.markSeen(message.getMessageIdHex(), expiresAt);
+            if (replaces != null) {
+                pool.remove(List.of(replaces));
+            }
+            AppMsgPool.AddResult added = pooled ? pool.add(message, poolLimit) : null;
+            if (added == AppMsgPool.AddResult.ADDED && tracked) {
+                ownPending.track(message, replaces);
+            }
+            if (added == null || added == AppMsgPool.AddResult.ADDED) {
+                relay(message);
+            }
+            return new OwnEnvelope(message, added);
+        } finally {
+            ownSequenceOrder.unlock();
+        }
+    }
+
+    /**
+     * The next own seq; the caller holds {@link #ownSequenceOrder}. Crossing the reserved range first raises
+     * and syncs the durable allocation mark, so a restart (even after the clock moved back) never reuses a seq
+     * this node may have exposed. Nodes without a ledger keep the clock-seeded counter.
+     */
+    private long nextOwnSeqLocked() {
+        long seq = senderSeq.incrementAndGet();
+        if (seq > ownSeqReservedThrough) {
+            long through = Math.addExact(seq, OWN_SEQ_RESERVATION - 1);
+            AppLedgerStore currentLedger = ledger;
+            if (currentLedger != null) {
+                currentLedger.metaPutLongSync(ownSeqMarkKey(), through);
+            }
+            ownSeqReservedThrough = through;
+        }
+        return seq;
+    }
+
+    private String ownSeqMarkKey() {
+        return "own_seq_mark_" + signer.publicKeyHex();
+    }
+
+    /**
+     * Durable generic result envelope with the normal positive member sequence. Only the seq is taken under
+     * {@link #ownSequenceOrder}: results and ticks are judged against their own replay domains
+     * ({@link AppLedgerStore#senderSeqDomain}), and each has one producer thread (the engine's proposal for
+     * results, the heartbeat for ticks), so their order against ordinary messages cannot strand anything.
+     */
     private AppMessage buildDurableGenericObservationInput(String topic, byte[] body) {
         if ((!ObservationTopics.RESULT.equals(topic) && !ObservationTopics.TICK.equals(topic))
                 || !validEnvelopeBodyProfile(topic, body)) {
             throw new IllegalArgumentException("Invalid generic observation result input");
         }
-        long sequence = senderSeq.incrementAndGet();
+        long sequence;
+        ownSequenceOrder.lock();
+        try {
+            sequence = nextOwnSeqLocked();
+        } finally {
+            ownSequenceOrder.unlock();
+        }
         long expiresAt = Long.MAX_VALUE;
         byte[] signedBody = AppMessage.signedBodyBytes(config.chainId(), topic,
                 signer.publicKey(), sequence, expiresAt, body);
@@ -1693,12 +2073,20 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
 
 
-    /** Build, sign and diffuse an envelope (consensus/system topics). */
+    /**
+     * Build, sign and diffuse an envelope (consensus/system topics). These are not pooled here, but they take
+     * own seqs, and a diffused topic a peer does pool must reach each peer queue in seq order (I1.2a), so the
+     * relay happens in the same ordered section. Observation diffusion has its own counter and no floor.
+     */
     protected final AppMessage buildAndDiffuse(String topic, byte[] body, long ttlSeconds) {
-        AppMessage message = ObservationTopics.isDiffusionOnly(topic)
-                ? observationDiffusionEnvelope(topic, body, ttlSeconds) : buildSigned(topic, body, ttlSeconds);
-        relay(message);
-        return message;
+        body = body.clone();
+        requireOwnEnvelopeProfile(topic, body);
+        if (ObservationTopics.isDiffusionOnly(topic)) {
+            AppMessage message = observationDiffusionEnvelope(topic, body, ttlSeconds);
+            relay(message);
+            return message;
+        }
+        return sequenceOwn(topic, body, expiresAt(ttlSeconds), false).message();
     }
 
     private synchronized AppMessage observationDiffusionEnvelope(String topic, byte[] body, long ttlSeconds) {
@@ -1710,7 +2098,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             observationEnvelopeCache.remove(key);
             observationEnvelopeBytes -= cached.getBody().length + AppMsgPool.ENVELOPE_OVERHEAD_BYTES;
         }
-        AppMessage message = buildSigned(topic, body, ttlSeconds);
+        long expiresAt = expiresAt(ttlSeconds);
+        AppMessage message = signEnvelope(topic, body, observationDiffusionSeq.incrementAndGet(), expiresAt);
+        seenMessageIds.markSeen(message.getMessageIdHex(), expiresAt);
         observationEnvelopeCache.put(key, message);
         observationEnvelopeBytes += body.length + AppMsgPool.ENVELOPE_OVERHEAD_BYTES;
         while (observationEnvelopeCache.size() > 4096 || observationEnvelopeBytes > 16L * 1024 * 1024) {
@@ -1792,15 +2182,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (!running.get()) throw new IllegalStateException("App chain is not running");
         if (submissionsPaused.get()) throw new IllegalStateException("Submissions are paused (admin)");
         requireActiveMember();
+        body = Objects.requireNonNull(body, "body").clone();
         validatePrivilegedSystemMessageWithinGeneration(topic, body);
-        AppMessage message = buildSigned(topic, body, config.defaultTtlSeconds());
-        AppMsgPool.AddResult added = pool.add(message);
-        if (added == AppMsgPool.AddResult.FULL) {
+        requireOwnEnvelopeProfile(topic, body);
+        OwnEnvelope sequenced = sequenceOwn(topic, body, expiresAt(config.defaultTtlSeconds()), true);
+        if (sequenced.added() == AppMsgPool.AddResult.FULL) {
             countDrop("pool_full");
             throw new PoolFullException("App-chain '" + config.chainId()
                     + "' pending pool is full — privileged command not submitted");
         }
-        relay(message);
+        AppMessage message = sequenced.message();
         submittedCount.incrementAndGet();
         record(message, ReceivedAppMessage.Source.LOCAL);
         log.info("Privileged state-machine command submitted: id={}, chain={}, topic={}",
@@ -1831,6 +2222,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (submissionsPaused.get())
             throw new IllegalStateException("Submissions are paused (admin)");
         Objects.requireNonNull(body, "body");
+        body = body.clone(); // the caller's array can no longer change what is admitted, signed and pooled
         if (body.length == 0)
             throw new IllegalArgumentException("body must not be empty");
         if (body.length > config.maxMessageBytes())
@@ -1847,21 +2239,47 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         requireActiveMember();
 
         // Admit locally BEFORE diffusing — a message this node cannot hold must
-        // not be half-way into the network with an "accepted" id (ADR 008.1 I1.1)
-        AppMessage message = buildSigned(effectiveTopic, body, config.defaultTtlSeconds());
-        validateLocalSubmission(message);
-        AppMsgPool.AddResult added = pool.add(message);
-        if (added == AppMsgPool.AddResult.FULL) {
-            countDrop("pool_full");
-            throw new PoolFullException("App-chain '" + config.chainId()
-                    + "' pending pool is full (" + pool.capacity() + " messages) — retry later");
+        // not be half-way into the network with an "accepted" id (ADR 008.1 I1.1).
+        // Admission judges a provisional envelope, concurrently; the seq is taken
+        // only afterwards, together with pooling and relaying (I1.2a).
+        requireOwnEnvelopeProfile(effectiveTopic, body);
+        requireBelowLocalSubmitLimit(); // cheap, before admission; the pool insert checks again exactly
+        long expiresAt = expiresAt(config.defaultTtlSeconds());
+        validateLocalSubmission(provisionalEnvelope(effectiveTopic, body, expiresAt));
+        OwnEnvelope sequenced = sequenceOwn(effectiveTopic, body, expiresAt, true, localSubmitLimit, null, true);
+        if (sequenced.added() == AppMsgPool.AddResult.FULL) {
+            throw localSubmitLimitReached();
         }
-        relay(message);
+        AppMessage message = sequenced.message();
         submittedCount.incrementAndGet();
         record(message, ReceivedAppMessage.Source.LOCAL);
         AppMessageLog.LOG.debug("App message submitted: id={}, chain={}, topic={}, seq={}",
                 message.getMessageIdHex(), config.chainId(), effectiveTopic, message.getSenderSeq());
         return message.getMessageIdHex();
+    }
+
+    /**
+     * Refuse a local submission while the pool holds {@link #localSubmitLimit} messages (I1.2b): the remaining room
+     * is for relayed copies of other members' messages, so this node answers 429 before gossip has to drop them.
+     */
+    private void requireBelowLocalSubmitLimit() {
+        if (pool.size() >= localSubmitLimit) {
+            throw localSubmitLimitReached();
+        }
+    }
+
+    private PoolFullException localSubmitLimitReached() {
+        boolean soft = localSubmitLimit < pool.capacity();
+        countDrop(soft ? "pool_soft_limit" : "pool_full");
+        return new PoolFullException("App-chain '" + config.chainId() + "' pending pool is "
+                + (soft ? "at its local submission limit (" + localSubmitLimit + " of " + pool.capacity()
+                        + " messages)" : "full (" + pool.capacity() + " messages)")
+                + " — retry later");
+    }
+
+    static int localSubmitLimit(int capacity, long percent) {
+        long clamped = Math.clamp(percent, 1, 100);
+        return (int) Math.max(1, Math.min(capacity, (capacity * clamped + 99) / 100));
     }
 
     /**
@@ -1925,8 +2343,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         AppStateMachine.AdmissionResult result;
         try {
-            result = stateMachine.validateForBlock(verdict.machineMessage(), Math.addExact(snapshot.height(), 1L),
-                    context);
+            // ADR-059 addition 16: admission also sees the committed tip block's timestamp.
+            result = stateMachine.validateForBlock(verdict.machineMessage(),
+                    new AdmissionContext(Math.addExact(snapshot.height(), 1L), context, snapshot.tipTimestampMs()));
             if (result == null) {
                 throw new IllegalStateException("Invalid admission result");
             }
@@ -2766,6 +3185,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         });
     }
 
+    /**
+     * Operator pruning through the gateway. With
+     * {@code state.proof-pruning.l1-stable-anchor-floor=true} the request is clamped to the
+     * latest L1-stable anchor height exactly like the scheduled pass (ADR-059 framework
+     * addition 2): proofs at or above that height are never deleted, and with no L1-stable
+     * anchor nothing is. A clamp that lands at or below the already pruned height is a
+     * no-op ({@code 0}), never a failure.
+     */
     @Override
     public int pruneStateProofsBefore(long retainFromHeight) {
         return requireGenerationUse(() -> {
@@ -2773,7 +3200,34 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             if (currentLedger == null) {
                 throw new IllegalStateException("App-chain ledger is unavailable");
             }
-            return currentLedger.pruneStateProofsBefore(retainFromHeight);
+            long requested = StateProofPruningSettings.clampToRetentionFloor(retainFromHeight,
+                    applicationRetentionFloor(currentLedger));
+            if (requested < retainFromHeight) {
+                log.info("App-chain '{}' proof pruning request below height {} clamped to the "
+                                + "state machine's retention floor {}", config.chainId(), retainFromHeight,
+                        requested);
+                if (requested == 0
+                        || requested <= currentLedger.stateBackend().oldestProvableHeight()) {
+                    return 0;
+                }
+            }
+            if (!proofPruningSettings.l1StableAnchorFloor()) {
+                return currentLedger.pruneStateProofsBefore(requested, retentionRecheck());
+            }
+            long stableAnchorHeight = stableAnchoredHeight();
+            proofPruningLastStableAnchorHeight = stableAnchorHeight;
+            long floored = StateProofPruningSettings.clampToStableAnchor(
+                    requested, stableAnchorHeight);
+            if (floored < requested) {
+                log.info("App-chain '{}' proof pruning request below height {} clamped to the "
+                                + "L1-stable anchor floor {}", config.chainId(), requested,
+                        floored);
+                if (floored == 0
+                        || floored <= currentLedger.stateBackend().oldestProvableHeight()) {
+                    return 0;
+                }
+            }
+            return currentLedger.pruneStateProofsBefore(floored, retentionRecheck());
         });
     }
 
@@ -3179,6 +3633,18 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
 
         @Override
+        public java.util.OptionalLong committedBlockTimestampMs() {
+            beginRead();
+            try {
+                return ledger.block(committedHeight)
+                        .map(block -> java.util.OptionalLong.of(block.timestamp()))
+                        .orElse(java.util.OptionalLong.empty());
+            } finally {
+                endRead();
+            }
+        }
+
+        @Override
         public boolean authenticatedSnapshotOnline(String seriesId, long sequence) {
             beginRead();
             try {
@@ -3318,6 +3784,113 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         });
     }
 
+    /** ADR-059 addition 12: the settings the state machine sees, co-signing as wired now. */
+    @Override
+    public Optional<AnchorPublicationSettings> anchorPublication() {
+        return Optional.of(AnchorPublicationConfig.from(config, protocolMagic, scriptCoSigning()));
+    }
+
+    /** ADR-059 addition 14: this node's publication status, from the Cardano integration's publication worker. */
+    @Override
+    public Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+    anchorPublicationStatus() {
+        return generationUseOr(Optional.empty(), this::anchorPublicationStatusWithinGeneration);
+    }
+
+    @Override
+    public void setPublicationOverride(long untilMs, String reason) {
+        requireGenerationUse(() -> {
+            setPublicationOverrideWithinGeneration(untilMs, reason);
+            return null;
+        });
+    }
+
+    @Override
+    public boolean clearPublicationOverride() {
+        return requireGenerationUse(this::clearPublicationOverrideWithinGeneration);
+    }
+
+    protected Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+    anchorPublicationStatusWithinGeneration() {
+        return Optional.empty();
+    }
+
+    protected void setPublicationOverrideWithinGeneration(long untilMs, String reason) {
+        throw new UnsupportedOperationException("App-chain '" + config.chainId()
+                + "' runs no state-publication check");
+    }
+
+    protected boolean clearPublicationOverrideWithinGeneration() {
+        throw new UnsupportedOperationException("App-chain '" + config.chainId()
+                + "' runs no state-publication check");
+    }
+
+    /** The ledger's directory; node-local caches (such as the publication spool) live next to it. */
+    protected final Path ledgerDirectory() {
+        return Path.of(ledgerPath);
+    }
+
+    /** ADR-059 addition 13: the outer machine's disclosure rules, for the anchor publication worker. */
+    protected final List<DisclosureRule> publicationDisclosureRules() {
+        return List.copyOf(Objects.requireNonNull(stateMachine.publicStatePrefixes(),
+                "AppStateMachine.publicStatePrefixes returned null"));
+    }
+
+    /** ADR-059 addition 14: the outer machine's genesis checkpoint interval, empty when it publishes none. */
+    protected final OptionalLong publicationCheckpointIntervalBlocks() {
+        return Objects.requireNonNull(stateMachine.publicationCheckpointIntervalBlocks(),
+                "AppStateMachine.publicationCheckpointIntervalBlocks returned null");
+    }
+
+    /**
+     * ADR-059 D8g §7 (trigger c): the outer machine's preferred next anchor height above {@code anchoredHeight},
+     * read from committed state and the state at {@code anchoredHeight}; empty for none or when it cannot be read.
+     */
+    protected final OptionalLong anchorTargetHint(long anchoredHeight) {
+        AppLedgerStore currentLedger = ledger;
+        if (currentLedger == null) {
+            return OptionalLong.empty();
+        }
+        AppLedgerStore.CommittedStateSnapshot snapshot = currentLedger.captureCommittedState();
+        if (anchoredHeight < 1 || anchoredHeight > snapshot.height()) {
+            return OptionalLong.empty();
+        }
+        byte[] anchoredRoot = currentLedger.block(anchoredHeight).map(AppBlock::stateRoot).orElse(null);
+        if (anchoredRoot == null) {
+            return OptionalLong.empty();
+        }
+        ExpiringQueryContext committed = new ExpiringQueryContext(
+                currentLedger, snapshot.height(), snapshot.stateRoot(), null);
+        ExpiringQueryContext anchored = new ExpiringQueryContext(currentLedger, anchoredHeight, anchoredRoot, null);
+        try {
+            OptionalLong hint = Objects.requireNonNull(stateMachine.anchorTargetHint(committed, anchored,
+                    anchoredHeight), "AppStateMachine.anchorTargetHint returned null");
+            return hint.isPresent() && hint.getAsLong() > anchoredHeight && hint.getAsLong() <= snapshot.height()
+                    ? hint : OptionalLong.empty();
+        } catch (RuntimeException failure) {
+            log.warn("App-chain '{}' anchor target hint unreadable (errorType={})", config.chainId(),
+                    failure.getClass().getName());
+            return OptionalLong.empty();
+        } finally {
+            committed.expire();
+            anchored.expire();
+        }
+    }
+
+    @Override
+    public OutcomeProofLookup outcomeProof(
+            String source, byte[] lookupKey, OptionalLong recordHeight, OptionalInt ordinal,
+            long rootHeight) {
+        var unavailable = OutcomeProofLookup.of(
+                OutcomeProofLookup.Status.NOT_INDEXED);
+        return generationUseOr(unavailable, () -> {
+            AppLedgerStore currentLedger = ledger;
+            return currentLedger != null
+                    ? currentLedger.outcomeProof(source, lookupKey, recordHeight, ordinal, rootHeight)
+                    : unavailable;
+        });
+    }
+
     @Override
     public Map<String, Object> effectStats() {
         return generationUseOr(inactiveEffectStats(null), () -> {
@@ -3422,11 +3995,15 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 || record.result() != ResultPolicy.CHAIN) {
             return false;
         }
-        injectFxResult(new FxResultBody(
+        AppMsgPool.AddResult added = injectFxResult(new FxResultBody(
                 FxResultBody.BODY_VERSION,
                 height, ordinal,
                 EffectOutcome.CANCELLED,
                 truncateReason(reason), null));
+        if (added == AppMsgPool.AddResult.FULL) {
+            throw new PoolFullException("App-chain '" + config.chainId()
+                    + "' pending pool is full — the cancellation was not submitted; retry later");
+        }
         log.info("App-chain '{}' effect {}/{} CANCELLED by operator ({})",
                 config.chainId(), height, ordinal, reason);
         return true;
@@ -3651,6 +4228,28 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
     }
 
+    /**
+     * Submit this member's approval to cancel the pending {@code membership.anchor-handoff}
+     * change (ADR-059 D8b). The cancel names the pending change's committed height and takes
+     * effect once the current threshold of members approves the identical command; it then
+     * clears exactly that pending change. Returns the committed height being cancelled.
+     *
+     * @throws IllegalStateException when no handoff is pending on this node
+     */
+    @Override
+    public long cancelPendingMembershipHandoff() {
+        return requireGenerationUse(() -> {
+            GovernedMembership governed = governedMembership;
+            MembershipHandoff handoff = governed == null ? null : governed.pendingHandoff().orElse(null);
+            if (handoff == null) {
+                throw new IllegalStateException("No membership anchor handoff is pending");
+            }
+            submitGovernance(GovernedMembership.TOPIC,
+                    GovernedMembership.encodeCancelHandoff(handoff.committedHeight()));
+            return handoff.committedHeight();
+        });
+    }
+
     @Override
     public void resetMembers() {
         requireGenerationUse(() -> {
@@ -3710,7 +4309,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     @Override
     public int drainPool() {
         return requireGenerationUse(() -> {
-            int dropped = pool.clear();
+            int dropped;
+            ownSequenceOrder.lock(); // serializes with own-message pooling and re-sequencing (lock order: own, pool)
+            try {
+                dropped = pool.clear();
+                ownPending.clearPending(); // drained on purpose: nothing drained is sequenced again
+            } finally {
+                ownSequenceOrder.unlock();
+            }
             log.info("App-chain '{}' pool drained: {} pending message(s) dropped (admin)",
                     config.chainId(), dropped);
             return dropped;
@@ -3882,6 +4488,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         status.put("members", group.size());
         status.put("threshold", group.threshold());
         status.put("membershipMode", governedMode() ? "governed" : "static");
+        GovernedMembership governedStatus = governedMembership;
+        if (governedStatus != null && governedStatus.handoffGated()) {
+            Map<String, Object> handoff = new LinkedHashMap<>();
+            handoff.put("gate", "l1-stable-anchor");
+            governedStatus.pendingHandoff().ifPresent(pendingChange -> {
+                handoff.put("pendingCommittedHeight", pendingChange.committedHeight());
+                handoff.put("pendingThreshold", pendingChange.threshold());
+                handoff.put("pendingMembers", List.copyOf(new java.util.TreeSet<>(pendingChange.members())));
+            });
+            status.put("membershipHandoff", Map.copyOf(handoff));
+        }
         status.put("membershipEpochFromHeight", group.currentFromHeight());
         long nextHeight = tipHeight() + 1;
         status.put("membershipEpochActive", group.currentFromHeight() <= nextHeight);
@@ -3993,6 +4610,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         status.put("poolSize", pool.size());
         status.put("poolCapacity", pool.capacity());
+        status.put("poolLocalSubmitLimit", localSubmitLimit);
+        status.put("ownMessages", Map.of(
+                "pending", ownPending.pendingCount(),
+                "aliases", ownPending.aliasCount(),
+                "resequenced", resequencedCount.get()));
         status.put("submissionsPaused", submissionsPaused.get());
         status.put("submitted", submittedCount.get());
         status.put("received", receivedCount.get());
@@ -4102,6 +4724,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         status.put("maxBlockBytes", consensusProfile.maxBlockBytes());
         status.put("l1StabilityDepth", consensusProfile.l1StabilityDepth());
         status.put("blockMaxForwardSkewMs", consensusProfile.blockMaxForwardSkewMs());
+        if (consensusProfile.blockBackwardSkewBounded()) {
+            status.put("blockMaxBackwardSkewMs", consensusProfile.blockMaxBackwardSkewMs());
+        }
         status.put("enforceSenderSeq", consensusProfile.enforceSenderSeq());
         status.put("effectsEnabled", consensusProfile.effectsEnabled());
         return status;
@@ -4132,6 +4757,21 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         pruning.put("experimental", true);
         pruning.put("retainHeights", proofPruningSettings.retainHeights());
         pruning.put("intervalSeconds", proofPruningSettings.intervalSeconds());
+        if (proofPruningSettings.l1StableAnchorFloor()) {
+            pruning.put("l1StableAnchorFloor", true);
+            pruning.put("lastStableAnchorHeight", proofPruningLastStableAnchorHeight);
+            if (proofPruningLastStableAnchorHeight <= 0) {
+                // Why the floor keeps retainFrom at 0 (nothing is pruned).
+                String reason = l1StableAnchorFloorReason();
+                pruning.put("floorBlockedReason", reason != null ? reason
+                        : "no L1-stable anchor confirmation has been observed yet");
+            }
+        }
+        OptionalLong retentionFloor = proofPruningLastRetentionFloor;
+        if (retentionFloor.isPresent()) {
+            // The state machine's retention floor at the last prune: proofs from it on are kept.
+            pruning.put("retentionFloor", retentionFloor.getAsLong());
+        }
         pruning.put("degraded", proofPruningDegraded.get());
         if (proofPruningFailure != null) {
             pruning.put("failure", proofPruningFailure);
@@ -4155,12 +4795,26 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 if (currentLedger == null) {
                     throw new IllegalStateException("App-chain ledger is unavailable");
                 }
-                long retainFrom = proofPruningSettings.retainFrom(currentLedger.tipHeight());
+                long stableAnchorHeight = proofPruningSettings.l1StableAnchorFloor()
+                        ? stableAnchoredHeight() : 0L;
+                proofPruningLastStableAnchorHeight = stableAnchorHeight;
+                long settingsRetainFrom = proofPruningSettings.retainFrom(
+                        currentLedger.tipHeight(), stableAnchorHeight);
+                long retainFrom = StateProofPruningSettings.clampToRetentionFloor(
+                        settingsRetainFrom, applicationRetentionFloor(currentLedger));
                 if (retainFrom == 0) {
                     return new long[]{retainFrom, 0};
                 }
+                // A floor (the L1-stable anchor's, or the state machine's retention floor) can
+                // sit below an earlier watermark (it was enabled later, it appeared later, or
+                // this node's stable view restarted behind it). The watermark never moves back,
+                // so that pass is a no-op, never a failure.
+                if ((proofPruningSettings.l1StableAnchorFloor() || retainFrom < settingsRetainFrom)
+                        && retainFrom <= currentLedger.mpfProofPruneWatermark()) {
+                    return new long[]{retainFrom, 0};
+                }
                 return new long[]{retainFrom,
-                        currentLedger.pruneStateProofsBefore(retainFrom)};
+                        currentLedger.pruneStateProofsBefore(retainFrom, retentionRecheck())};
             });
             proofPruningLastRetainFrom = outcome[0];
             proofPruningLastDeleted = outcome[1];
@@ -4174,6 +4828,44 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                             + "runtime generation (errorType={})",
                     config.chainId(), failure.getClass().getName(), failure);
         }
+    }
+
+    /**
+     * The state machine's proof-retention floor, read from the committed state before every prune (node-local, never
+     * consensus). A read that fails keeps every proof this pass (floor 0). The caller holds a generation lease.
+     */
+    private OptionalLong applicationRetentionFloor(AppLedgerStore currentLedger) {
+        AppLedgerStore.CommittedStateSnapshot snapshot = currentLedger.captureCommittedState();
+        ExpiringQueryContext context = new ExpiringQueryContext(
+                currentLedger, snapshot.height(), snapshot.stateRoot(), null);
+        try {
+            return machineRetentionFloor(context);
+        } finally {
+            context.expire();
+        }
+    }
+
+    private OptionalLong machineRetentionFloor(AppStateReader committed) {
+        OptionalLong floor;
+        try {
+            floor = Objects.requireNonNull(stateMachine.proofRetentionFloor(committed),
+                    "AppStateMachine.proofRetentionFloor returned null");
+        } catch (RuntimeException failure) {
+            log.warn("App-chain '{}' proof-retention floor unreadable; this prune keeps every proof "
+                    + "(errorType={})", config.chainId(), failure.getClass().getName(), failure);
+            floor = OptionalLong.of(0);
+        }
+        proofPruningLastRetentionFloor = floor;
+        return floor;
+    }
+
+    /**
+     * The floor read again under the MPF backend's write lock, at the tip no block can move meanwhile: a prune whose
+     * first read predates a block that recorded a floor (for example exit mode) still stops at it.
+     */
+    private MpfAuthenticatedStateBackend.LockedRetention retentionRecheck() {
+        return (tip, committed) -> StateProofPruningSettings.clampToRetentionFloor(Long.MAX_VALUE,
+                machineRetentionFloor(committed));
     }
 
     private AppCapabilityManifest capabilityManifest() {
@@ -4484,6 +5176,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                             configuredMembers, config.chainId(), log);
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
+            pool.clearFloors(); // floors cached from a previous (or restored-over) ledger must not be reused
             this.ledger = ledgerStore;
             verifyOperatingProfile(ledgerStore, existingStore);
             // Integrity check catches a corrupt/partial restore (E5.3) at startup.
@@ -4561,6 +5254,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             senderSeq.updateAndGet(v -> Math.max(v, Math.max(
                     ledgerStore.observationSenderSeq(signer.publicKey(), ObservationTopics.RESULT),
                     ledgerStore.observationSenderSeq(signer.publicKey(), ObservationTopics.TICK))));
+            // ...and above every seq this signer may have exposed (ADR 008.1.1): the durable allocation mark
+            // covers a clock that moved back across a restart. Every value from here on is reserved anew.
+            senderSeq.updateAndGet(v -> Math.max(Math.max(v, System.currentTimeMillis()),
+                    ledgerStore.metaLong(ownSeqMarkKey(), 0L)));
+            ownSequenceOrder.lock();
+            try {
+                ownSeqReservedThrough = senderSeq.get();
+            } finally {
+                ownSequenceOrder.unlock();
+            }
             AppChainEngine chainEngine = new AppChainEngine(
                     config,
                     ledgerStore,
@@ -4599,7 +5302,15 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     chainEngine.closeCompletion().toCompletableFuture());
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);
             chainEngine.setL1RefSupplier(this::stableL1Ref);
+            chainEngine.setSystemWorkProbe(this::systemWorkPending);
             chainEngine.setL1RefValidator(this::checkL1Ref);
+            OptionalLong clockOffset = DevnetClockOffset.from(config.pluginSettings(), protocolMagic);
+            if (clockOffset.isPresent()) {
+                chainEngine.setWallClock(DevnetClockOffset.clock(clockOffset.getAsLong(), System::currentTimeMillis));
+                log.warn("App-chain '{}': devnet test clock offset {} ms on app-block timestamps"
+                        + " (yano.app-chain.{}); every member must run the same offset", config.chainId(),
+                        clockOffset.getAsLong(), DevnetClockOffset.SETTING);
+            }
             if (observationSettings.profile().enabled()) {
                 ledgerStore.verifyObservationIndexes();
                 ObservationProviders providers = ObservationProviders.from(
@@ -4626,19 +5337,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 }
                 this.genericObservationRuntime = runtime;
                 chainEngine.setObservationResultInputProvider((height, limit) -> {
-                    int bounded = Math.min(limit,
-                            observationSettings.profile().maxResultsPerBlock());
-                    int bytes = 0;
                     List<AppMessage> inputs = new ArrayList<>();
-                    for (var certificate : runtime.readyCertificates(bounded)) {
-                        byte[] body = certificate.encode();
-                        if (bytes + body.length
-                                > observationSettings.profile().maxResultBytesPerBlock()) {
-                            break;
-                        }
-                        inputs.add(buildDurableGenericObservationInput(
-                                ObservationTopics.RESULT, body));
-                        bytes += body.length;
+                    for (byte[] body : proposableResultBodies(runtime, observationSettings.profile(), limit)) {
+                        inputs.add(buildDurableGenericObservationInput(ObservationTopics.RESULT, body));
                     }
                     return List.copyOf(inputs);
                 });
@@ -4657,16 +5358,48 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     ledgerStore.tipHeight() + 1, observerProfileDigest);
             configureLedgerIntegration(ledgerStore, chainEngine, observerProfileDigest, observationIdentityContext);
             chainEngine.setEnvelopeRelay(this::relay);
+            // ADR-059 D8b: consensus-committed (profile flag), never a node-local switch.
+            boolean anchorHandoff = consensusProfile.membershipAnchorHandoff();
+            MembershipHandoffGate handoffGate = null;
+            if (anchorHandoff) {
+                if (!governedMode()) {
+                    throw new IllegalArgumentException(GovernedMembership.HANDOFF_SETTING
+                            + "=true requires membership.mode=governed");
+                }
+                // Without a script anchor to carry the set, or a gate to finalize it, every
+                // committed change would stay pending forever and freeze membership.
+                String unsupported = membershipHandoffUnsupportedReason();
+                if (unsupported != null) {
+                    throw new IllegalStateException("App-chain '" + config.chainId() + "': "
+                            + GovernedMembership.HANDOFF_SETTING + "=true " + unsupported);
+                }
+                handoffGate = membershipHandoffGate();
+                if (handoffGate == null || handoffGate == MembershipHandoffGate.NONE) {
+                    throw new IllegalStateException("App-chain '" + config.chainId() + "': "
+                            + GovernedMembership.HANDOFF_SETTING + "=true needs a membership handoff gate "
+                            + "that observes L1-stable anchor outputs, and none is installed (the "
+                            + "framework ships none). Without one every governed change would stay "
+                            + "pending forever; create the chain without the setting or run it with a "
+                            + "capability that provides the gate");
+                }
+            }
             if (governedMode()) {
                 GovernedMembership governed = new GovernedMembership(
                         group,
                         config.proposerKeyHex(),
                         GovernedMembership.approvalWindowBlocks(config),
                         MemberGroup.maxByzantineMembers(config),
+                        anchorHandoff,
                         log);
                 governed.restore(ledgerStore);
                 governed.setEpochGuard(effect -> observationSettings.admitsMembership(
                         effect.members(), effect.threshold()));
+                if (anchorHandoff) {
+                    governed.setHandoffGate(handoffGate);
+                    log.warn("App-chain '{}' governed membership changes wait for an L1-stable anchor "
+                            + "handoff ({}=true)", config.chainId(), GovernedMembership.HANDOFF_SETTING);
+                }
+                this.governedMembership = governed;
                 chainEngine.setGovernance(governed);
                 log.info("App-chain '{}' membership mode: governed (approval = {} identical "
                         + "member commands on {})", config.chainId(), group.threshold(),
@@ -4686,6 +5419,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             return t;
         });
         this.scheduler = exec;
+        resequencingQueued.set(false); // a pass queued on a previous generation's scheduler never ran
 
         AuthenticatedSnapshotSettings snapshotSettings = AuthenticatedSnapshotSettings.from(config);
         if (snapshotSettings.enabled()) {
@@ -4721,12 +5455,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     proofPruningSettings.intervalSeconds(),
                     proofPruningSettings.intervalSeconds(), TimeUnit.SECONDS);
             log.warn("App-chain '{}' experimental MPF proof pruning enabled "
-                            + "(retainHeights={}, intervalSeconds={})",
+                            + "(retainHeights={}, intervalSeconds={}, l1StableAnchorFloor={})",
                     config.chainId(), proofPruningSettings.retainHeights(),
-                    proofPruningSettings.intervalSeconds());
+                    proofPruningSettings.intervalSeconds(),
+                    proofPruningSettings.l1StableAnchorFloor());
         }
         exec.scheduleWithFixedDelay(() -> {
             pool.sweepExpired();
+            sweepOwnPending(System.currentTimeMillis() / 1000);
             int capEvicted = seenMessageIds.sweep(System.currentTimeMillis() / 1000);
             if (capEvicted > 0) {
                 log.warn("App-chain '{}' seen-ids hard cap hit — evicted {} unexpired entries "
@@ -4753,7 +5489,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     genericObservationRuntime.heartbeat(stable.slot(), body ->
                             buildDurableGenericObservationInput(ObservationTopics.TICK, body))
                             .ifPresent(message -> {
-                                if (pool.add(message) != AppMsgPool.AddResult.FULL) relay(message);
+                                AppMsgPool.AddResult added = pool.add(message);
+                                if (added != AppMsgPool.AddResult.FULL && added != AppMsgPool.AddResult.STALE) {
+                                    relay(message);
+                                }
                             });
                 } catch (RuntimeException failure) {
                     log.warn("Observation heartbeat deferred (errorType={})", failure.getClass().getName());
@@ -4966,20 +5705,20 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 : ref.length <= max ? ref : java.util.Arrays.copyOf(ref, max);
     }
 
-    /** Pool + relay a member-signed ~fx/result through its dedicated internal path. */
-    private void injectFxResult(FxResultBody body) {
-        AppMessage message = buildSigned(
-                FxResultBody.TOPIC,
-                body.encode(), config.defaultTtlSeconds());
-        AppMsgPool.AddResult added = pool.add(message);
-        if (added == AppMsgPool.AddResult.FULL) {
+    /** Pool + relay a member-signed ~fx/result through its dedicated internal path; returns the pool outcome. */
+    private AppMsgPool.AddResult injectFxResult(FxResultBody body) {
+        byte[] encoded = body.encode();
+        requireOwnEnvelopeProfile(FxResultBody.TOPIC, encoded);
+        OwnEnvelope sequenced = sequenceOwn(FxResultBody.TOPIC, encoded,
+                expiresAt(config.defaultTtlSeconds()), true);
+        if (sequenced.added() == AppMsgPool.AddResult.FULL) {
             countDrop("pool_full");
-            return; // retried on a later injection tick
+            return sequenced.added(); // the injection tick retries; an operator cancel answers 429
         }
-        if (added == AppMsgPool.AddResult.ADDED) {
-            relay(message);
-            record(message, ReceivedAppMessage.Source.LOCAL);
+        if (sequenced.added() == AppMsgPool.AddResult.ADDED) {
+            record(sequenced.message(), ReceivedAppMessage.Source.LOCAL);
         }
+        return sequenced.added();
     }
 
     /**
@@ -5902,9 +6641,199 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         generationUseOrNoop(() -> onBlockFinalizedWithinGeneration(block, blockHash));
     }
 
+    /**
+     * After a commit (ADR 008.1.1, I1.2b), on every node: drop pooled messages at or below the floors the block
+     * raised, since no honest proposer can include them any more, then sequence this node's own orphans again.
+     */
+    private void reconcilePoolAfterCommit(AppBlock block) {
+        AppLedgerStore currentLedger = ledger;
+        if (currentLedger == null) {
+            return;
+        }
+        // The block's own highest seq per sender, as the ledger computes the new floor; no ledger read.
+        Map<ByteBuffer, Long> blockMax = new HashMap<>();
+        for (AppMessage message : block.messages()) {
+            byte[] sender = message.getSender();
+            if (sender == null || sender.length == 0 || message.getSenderSeq() <= 0
+                    || !AppLedgerStore.ordinarySeqDomain(message.getTopic())) {
+                continue;
+            }
+            blockMax.merge(ByteBuffer.wrap(sender), message.getSenderSeq(), Math::max);
+        }
+        List<AppMessage> purged = pool.commitFloors(blockMax);
+        for (int index = 0; index < purged.size(); index++) {
+            countDrop("stale_purged");
+        }
+        ownPending.finalized(block.messages());
+        if (ownPending.pendingCount() > 0) {
+            queueResequencing();
+        }
+    }
+
+    /**
+     * Run {@link #resequenceOwnOrphans} on the runtime scheduler, off the commit thread: the pass takes
+     * {@link #ownSequenceOrder} and the peer links, so the engine or a catch-up thread never waits on them, and the
+     * pass itself starts holding no lock.
+     */
+    private void queueResequencing() {
+        ScheduledExecutorService exec = scheduler;
+        if (exec == null || !resequencingQueued.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            exec.execute(() -> {
+                resequencingQueued.set(false);
+                generationUseOrNoop(this::resequenceOwnOrphans);
+            });
+        } catch (RejectedExecutionException stopping) {
+            resequencingQueued.set(false); // stopping: pending messages do not survive a restart anyway
+        }
+    }
+
+    /**
+     * Sequence this node's orphans again (I1.2b): own messages it accepted whose seq is now at or below its
+     * finalized floor without being finalized. No honest proposer can include them, and enforcing followers reject
+     * them. Each is signed again with the same topic, body and expiry under a new seq, pooled and relayed, and its
+     * old id is aliased to the new one until expiry. Bounded per commit; a message already finalized under its id
+     * is never sequenced again, and one sequenced {@link #resequenceMaxAttempts} times is dropped as stale.
+     */
+    private void resequenceOwnOrphans() {
+        AppLedgerStore currentLedger = ledger;
+        if (currentLedger == null) {
+            return;
+        }
+        try {
+            long floor = currentLedger.senderSeq(signer.publicKey());
+            long now = System.currentTimeMillis() / 1000;
+            int actioned = 0; // entries skipped for unavailable admission do not count
+            for (OwnPendingMessages.Pending orphan : ownPending.atOrBelow(floor, Integer.MAX_VALUE)) {
+                if (actioned >= resequenceMaxPerCommit) {
+                    break;
+                }
+                actioned++;
+                AppMessage old = orphan.message();
+                String oldId = old.getMessageIdHex();
+                if (currentLedger.messageHeight(old.getMessageId()).isPresent()) {
+                    ownPending.forget(oldId); // finalized meanwhile: never sequence it again
+                    continue;
+                }
+                if (old.isExpired(now)) {
+                    ownPending.forget(oldId);
+                    countDrop("own_expired");
+                    continue;
+                }
+                if (orphan.resequenced() >= resequenceMaxAttempts) {
+                    pool.remove(List.of(old));
+                    ownPending.dropStale(old);
+                    countDrop("own_orphaned");
+                    countDrop("own_dropped_stale");
+                    AppMessageLog.LOG.info("App-chain '{}': own message {} seq {} orphaned at floor {} — dropped as "
+                            + "stale after {} re-sequencing(s)", config.chainId(), oldId, old.getSenderSeq(), floor,
+                            orphan.resequenced());
+                    continue;
+                }
+                Admission admission = admitAgain(old, floor);
+                if (admission != Admission.ADMITTED) {
+                    if (admission == Admission.UNAVAILABLE) {
+                        actioned--; // retried at the next commit; not an attempt
+                    }
+                    continue;
+                }
+                OwnEnvelope again;
+                try {
+                    again = sequenceOwn(old.getTopic(), old.getBody().clone(), old.getExpiresAt(), true,
+                            pool.capacity(), old, false);
+                } catch (IllegalStateException stoppingOrExpired) {
+                    if (!old.isExpired(System.currentTimeMillis() / 1000)) {
+                        return; // stopping: pending messages do not survive a restart anyway
+                    }
+                    ownPending.forget(oldId); // expired while waiting for the lock; the rest still get their turn
+                    countDrop("own_expired");
+                    continue;
+                }
+                if (again == null) {
+                    continue; // drained or replaced meanwhile
+                }
+                if (again.added() != AppMsgPool.AddResult.ADDED) {
+                    return; // pool full even for accepted work: retry at the next commit
+                }
+                countDrop("own_orphaned");
+                resequencedCount.incrementAndGet();
+                AppMessageLog.LOG.info("App-chain '{}': own message {} seq {} orphaned at floor {} — re-sequenced as "
+                        + "{} seq {}", config.chainId(), oldId, old.getSenderSeq(), floor,
+                        again.message().getMessageIdHex(), again.message().getSenderSeq());
+                record(again.message(), ReceivedAppMessage.Source.LOCAL);
+            }
+        } catch (RuntimeException failure) {
+            // Best-effort: entries stay tracked and the next commit tries again. A scheduler task must not throw.
+            log.warn("App-chain '{}' re-sequencing pass failed (errorType={})", config.chainId(),
+                    failure.getClass().getName());
+        }
+    }
+
+    private enum Admission { ADMITTED, REFUSED, UNAVAILABLE }
+
+    /**
+     * Local admission again, for a message a client submitted, before it is sequenced again: one the state now
+     * refuses (for example one the proposer dropped on state grounds) ends as dropped-stale at once instead of being
+     * gossiped again. When admission is unavailable the message waits for the next commit.
+     */
+    private Admission admitAgain(AppMessage old, long floor) {
+        String topic = old.getTopic() == null ? "" : old.getTopic();
+        if (topic.startsWith(SYSTEM_TOPIC_PREFIX) && !TopicCommandRules.TOPIC.equals(topic)) {
+            return Admission.ADMITTED; // governance, privileged and effect results have their own checks at proposal
+        }
+        try {
+            validateLocalSubmission(provisionalEnvelope(topic, old.getBody().clone(), old.getExpiresAt()));
+            return Admission.ADMITTED;
+        } catch (AppSubmissionRejectedException refused) {
+            pool.remove(List.of(old));
+            ownPending.dropStale(old);
+            countDrop("own_orphaned");
+            countDrop("own_dropped_stale");
+            AppMessageLog.LOG.info("App-chain '{}': own message {} seq {} orphaned at floor {} — dropped as stale, "
+                    + "admission now refuses it ({})", config.chainId(), old.getMessageIdHex(), old.getSenderSeq(),
+                    floor, refused.code());
+            return Admission.REFUSED;
+        } catch (RuntimeException unavailable) {
+            return Admission.UNAVAILABLE;
+        }
+    }
+
+    private void sweepOwnPending(long nowSeconds) {
+        int expired = ownPending.sweepExpired(nowSeconds);
+        for (int index = 0; index < expired; index++) {
+            countDrop("own_expired");
+        }
+    }
+
+    @Override
+    public Optional<PendingMessageStatus> pendingMessageStatus(byte[] messageId) {
+        return generationUseOr(Optional.empty(), () -> {
+            String requested = HexUtil.encodeHexString(messageId);
+            OwnPendingMessages.Lookup own = ownPending.lookup(requested);
+            if (own != null) {
+                return Optional.of(new PendingMessageStatus(requested,
+                        PendingMessageStatus.State.valueOf(own.state().name()), own.currentIdHex()));
+            }
+            if (pool.contains(requested)) {
+                return Optional.of(new PendingMessageStatus(requested, PendingMessageStatus.State.PENDING,
+                        requested));
+            }
+            return Optional.empty();
+        });
+    }
+
     private void onBlockFinalizedWithinGeneration(AppBlock block, byte[] blockHash) {
         long now = System.currentTimeMillis();
         lastProgressAt = now;
+        try {
+            reconcilePoolAfterCommit(block);
+        } catch (RuntimeException failure) {
+            // Pool hygiene is best-effort; the next commit retries it. It must not stop the listeners below.
+            log.warn("App-chain '{}' post-commit pool reconciliation failed (errorType={})", config.chainId(),
+                    failure.getClass().getName());
+        }
         synchronized (recentBlockIntervals) {
             if (lastBlockAtMillis > 0) {
                 recentBlockIntervals.addLast(now - lastBlockAtMillis);
@@ -6103,6 +7032,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         // remain re-entrant and ledger/provider cleanup waits on this future.
         CompletableFuture<Void> generationQuiescent = generationUseGate.seal();
         running.set(false);
+        // Barrier (ADR 008.1.1): an ordered section already past its generation check finishes pooling and
+        // queueing to the live peer links before they shut down below; every later one sees the seal.
+        ownSequenceOrder.lock();
+        ownSequenceOrder.unlock();
         QueryLane retiringQueries = queryLane;
         queryLane = null;
         if (retiringQueries != null) {
@@ -6165,6 +7098,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             closeResource("main scheduler", () -> shutdownScheduler(exec, "main"),
                     cleanupFailures);
         }
+        resequencingQueued.set(false); // a queued pass dropped by the shutdown must not block the next generation
         ScheduledExecutorService pruneExec = proofPruningScheduler;
         proofPruningScheduler = null;
         if (pruneExec != null) {
@@ -6213,6 +7147,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
         AppChainEngine currentEngine = engine;
         engine = null;
+        governedMembership = null;
         CompletableFuture<Void> engineQuiescent = CompletableFuture.completedFuture(null);
         if (currentEngine != null) {
             closeResource("engine", currentEngine::close, cleanupFailures);
@@ -6544,6 +7479,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 chainEngine.configuredConsensusContextDigest(height, observerProfileDigest));
     }
     protected void createAnchorServices(AppLedgerStore ledgerStore) { }
+
+    /**
+     * True when this node runs the script-anchor co-sign verifier: the same decision that wires it
+     * ({@code AppChainSubsystem}). Known once L1 access is wired, so a machine reads it from {@code init} on.
+     */
+    protected boolean scriptCoSigning() {
+        return false;
+    }
     protected void startIntegrationInputs(long generationToken, AppLedgerStore ledgerStore) { }
     protected void scheduleIntegration(ScheduledExecutorService exec) { }
     protected void appendIntegrationStatus(Map<String, Object> status) { }
@@ -6560,7 +7503,100 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
     protected AppChainEngine.L1Ref stableL1Ref() { return null; }
     protected AppChainEngine.L1Ref l1TipPoint() { return null; }
+
+    /**
+     * True while ready system inputs await a block: certified generic observation results, or slot-anchored
+     * observation work due at the stable L1 slot. A read only, run on
+     * the engine thread by a non-leader's round timer; it must never build, sign or sequence an input (the result
+     * input provider takes an own sequence number). Integrations add their own durable inputs.
+     */
+    protected boolean systemWorkPending() {
+        ObservationRuntime runtime = genericObservationRuntime;
+        if (runtime == null) {
+            return false;
+        }
+        if (!proposableResultBodies(runtime, observationSettings.profile(), config.maxBlockMessages()).isEmpty()) {
+            return true;
+        }
+        // Due slot-anchored work needs a block carrying a tick. Pooled ticks can be evicted and re-sent fresh
+        // while a backed-off round timeout runs, so the due work itself keeps the timer going.
+        AppChainEngine.L1Ref stable = stableL1Ref();
+        return stable != null && runtime.tickWorkDue(stable.slot());
+    }
+
+    /**
+     * The encoded certificates a proposer includes as observation results in a block with room for {@code limit}
+     * system inputs: the ready certificates within the profile's per-block count, cut at its per-block byte
+     * budget. Pure selection, shared by the proposer and by a follower's round timer: it signs nothing and takes
+     * no sequence number.
+     */
+    static List<byte[]> proposableResultBodies(ObservationRuntime runtime, ObservationProfileV1 profile,
+                                               int limit) {
+        int bounded = Math.min(limit, profile.maxResultsPerBlock());
+        int bytes = 0;
+        List<byte[]> bodies = new ArrayList<>();
+        for (var certificate : runtime.readyCertificates(bounded)) {
+            byte[] body = certificate.encode();
+            if (bytes + body.length > profile.maxResultBytesPerBlock()) {
+                break;
+            }
+            bodies.add(body);
+            bytes += body.length;
+        }
+        return bodies;
+    }
     protected long stableAnchoredHeight() { return 0; }
+
+    /**
+     * The deterministic finalizer for {@code membership.anchor-handoff} (ADR-059 D8b): the
+     * {@code membership-handoff-gate} contribution named by the consensus-committed
+     * {@code membership.anchor-handoff-gate}, created for this chain. Fails startup when
+     * that gate is not registered; the framework ships none.
+     */
+    protected MembershipHandoffGate membershipHandoffGate() {
+        String gateId = consensusProfile.membershipHandoffGate();
+        if (gateId.isEmpty()) {
+            return MembershipHandoffGate.NONE;
+        }
+        MembershipHandoffGateProvider provider = pluginProviders.find(
+                MembershipHandoffGateProvider.class, gateId).orElse(null);
+        if (provider == null) {
+            throw new PluginActivationException("App-chain '" + config.chainId() + "': "
+                    + AppChainConsensusProfile.MEMBERSHIP_HANDOFF_GATE_SETTING + "=" + gateId
+                    + " names no registered membership handoff gate (registered: "
+                    + pluginProviders.names(MembershipHandoffGateProvider.class) + "). Without it every "
+                    + "governed change would stay pending forever", null);
+        }
+        return Objects.requireNonNull(provider.create(config.chainId(), config.pluginSettings()),
+                "MembershipHandoffGateProvider.create returned null");
+    }
+
+    /**
+     * Why this runtime cannot carry a {@code membership.anchor-handoff} change on a script
+     * anchor (completing "{@code membership.anchor-handoff=true ...}"), or null when it can.
+     * The framework core has no L1 anchor; the Cardano runtime overrides it.
+     */
+    protected String membershipHandoffUnsupportedReason() {
+        return "requires the Cardano script-anchor runtime (anchor.mode=script with L1 access)";
+    }
+
+    /**
+     * Why {@code state.proof-pruning.l1-stable-anchor-floor} finds no L1-stable anchor, for
+     * the proof-pruning status, or null when no specific cause is known.
+     */
+    protected String l1StableAnchorFloorReason() {
+        return l1AnchoredGateUnreachableReason();
+    }
+
+    /**
+     * The committed governed change awaiting its L1 anchor handoff, read by the script-anchor
+     * service as the anchor's next member set (ADR-059 D8h §2). Empty unless
+     * {@code membership.anchor-handoff=true} and a change is pending.
+     */
+    protected final Optional<MembershipHandoff> pendingMembershipHandoff() {
+        GovernedMembership governed = governedMembership;
+        return governed == null ? Optional.empty() : governed.pendingHandoff();
+    }
     protected String l1AnchoredGateUnreachableReason() {
         return "l1.stability-depth is 0, so no anchor ever becomes stability-deep";
     }

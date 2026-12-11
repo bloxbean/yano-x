@@ -26,7 +26,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 /**
- * ADR-068 §8 resync sidecar, version 1: the stranded member's own signer-specific records, carried across a resync
+ * ADR-068 §8 resync sidecar, version 2: the stranded member's own signer-specific records, carried across a resync
  * from a healthy member's snapshot. It sits beside the store directory, outside the snapshot manifest's file set,
  * like the cutover marker.
  *
@@ -37,6 +37,7 @@ import java.util.TreeMap;
  *       fresh value can be proposed beside it).</li>
  *   <li>Its observation journal, bound to its own reporter key (it never signs two reports for one round).</li>
  *   <li>Its webhook and stream sink cursors, so its own consumers miss no block.</li>
+ *   <li>Its own-sequence allocation mark, so it never signs a second message under a seq it already used.</li>
  * </ul>
  *
  * <p>On the first start of a restored store, after the manifest is verified and bound, {@link #apply} removes the
@@ -47,11 +48,16 @@ import java.util.TreeMap;
  */
 final class ResyncSidecar {
     static final String FORMAT = "yano-x.app-chain.resync-sidecar";
-    static final int VERSION = 1;
+    /** Version 2 adds the required own-sequence mark ({@code ownSeqMark}). */
+    static final int VERSION = 2;
     static final String SUFFIX = ".resync-sidecar.json";
     private static final String TIMEOUT = "consensus_timeout_";
     private static final String VOTE_LOCK = "vote_lock_";
     private static final String SINK_CURSOR = "sink_cursor_";
+    /** The durable own-sequence allocation mark (the highest own seq this member may have signed). */
+    static final String OWN_SEQ_MARK = "own_seq_mark_";
+    private static final String REEXPORT = "export the sidecar again from the stranded member's stopped store "
+            + "with this build (appchain cutover export-sidecar)";
     /** Earlier delivery cursors and the pending anchor round: the donor's own progress, never this member's. */
     private static final String WEBHOOK_CURSOR = "webhook_cursor_";
     private static final String ANCHOR_PENDING = "anchor_pending_v1";
@@ -83,9 +89,21 @@ final class ResyncSidecar {
     final Map<String, byte[]> observations;
     /** Own sink cursors (the last height each sink delivered). */
     final Map<String, Long> sinkCursors;
+    /**
+     * The stranded store's own-sequence allocation mark ({@code own_seq_mark_<member>}), 0 when it had none. A
+     * restored store carries the donor's view of this member's seqs only, so without it the member could sign a
+     * second message under a seq it already used but the group never finalized.
+     */
+    final long ownSeqMark;
 
     ResyncSidecar(String chainId, String member, long aboveHeight, byte[] aboveHash, long forkHeight,
                   Map<String, byte[]> meta, Map<String, byte[]> observations, Map<String, Long> sinkCursors) {
+        this(chainId, member, aboveHeight, aboveHash, forkHeight, meta, observations, sinkCursors, 0L);
+    }
+
+    ResyncSidecar(String chainId, String member, long aboveHeight, byte[] aboveHash, long forkHeight,
+                  Map<String, byte[]> meta, Map<String, byte[]> observations, Map<String, Long> sinkCursors,
+                  long ownSeqMark) {
         this.chainId = Objects.requireNonNull(chainId, "chainId");
         this.member = Objects.requireNonNull(member, "member").toLowerCase(Locale.ROOT);
         this.aboveHash = aboveHash == null ? new byte[0] : aboveHash.clone();
@@ -99,6 +117,10 @@ final class ResyncSidecar {
         this.meta = Map.copyOf(meta);
         this.observations = Map.copyOf(observations);
         this.sinkCursors = Map.copyOf(sinkCursors);
+        if (ownSeqMark < 0) {
+            throw new IllegalArgumentException("Invalid resync sidecar own-sequence mark");
+        }
+        this.ownSeqMark = ownSeqMark;
         for (String key : this.meta.keySet()) {
             long height = recordHeight(key);
             boolean ownRound = OWN_ROUND.stream().anyMatch(key::startsWith);
@@ -219,7 +241,10 @@ final class ResyncSidecar {
         }
         Map<String, byte[]> observations = new TreeMap<>();
         store.forEachObservation((key, value) -> observations.put(HexUtil.encodeHexString(key), value));
-        return new ResyncSidecar(chainId, own, above, aboveHash, fork, meta, observations, cursors);
+        byte[] mark = store.meta(OWN_SEQ_MARK + own);
+        long ownSeqMark = mark != null && mark.length == Long.BYTES ? ByteBuffer.wrap(mark).getLong() : 0L;
+        return new ResyncSidecar(chainId, own, above, aboveHash, fork, meta, observations, cursors,
+                Math.max(0L, ownSeqMark));
     }
 
     /**
@@ -288,6 +313,12 @@ final class ResyncSidecar {
                 metaPuts.put(entry.getKey(), entry.getValue());
             }
             metaPuts.putAll(timeoutHighWaterMarks(sidecar));
+            // The higher of the restored store's mark for this member and the stranded store's: never reuse a seq.
+            String markKey = OWN_SEQ_MARK + sidecar.member;
+            long retained = ledger.metaLong(markKey, 0L);
+            if (sidecar.ownSeqMark > retained) {
+                metaPuts.put(markKey, ByteBuffer.allocate(Long.BYTES).putLong(sidecar.ownSeqMark).array());
+            }
             long prunedThrough = ledger.pruneCursor();
             for (Map.Entry<String, Long> cursor : sidecar.sinkCursors.entrySet()) {
                 long resume = resumeHeight(cursor.getValue(), tip, sidecar.forkHeight);
@@ -393,6 +424,7 @@ final class ResyncSidecar {
         new TreeMap<>(observations).forEach((key, value) -> observationNode.put(key, HexUtil.encodeHexString(value)));
         ObjectNode cursorNode = root.putObject("sinkCursors");
         new TreeMap<>(sinkCursors).forEach(cursorNode::put);
+        root.put("ownSeqMark", ownSeqMark);
         try {
             return JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(root);
         } catch (IOException impossible) {
@@ -406,6 +438,11 @@ final class ResyncSidecar {
             root = JSON.readTree(bytes);
         } catch (IOException malformed) {
             throw new IllegalArgumentException("Invalid resync sidecar: not JSON");
+        }
+        if (root != null && FORMAT.equals(root.path("format").asText()) && root.path("version").isIntegralNumber()
+                && root.path("version").asInt() < VERSION) {
+            throw new IllegalArgumentException("Invalid resync sidecar: version " + root.path("version").asInt()
+                    + " carries no own-sequence mark; " + REEXPORT);
         }
         if (root == null || !FORMAT.equals(root.path("format").asText())
                 || !root.path("version").isIntegralNumber() || root.path("version").asInt() != VERSION
@@ -429,9 +466,14 @@ final class ResyncSidecar {
         if (!root.path("forkHeight").isIntegralNumber()) {
             throw new IllegalArgumentException("Invalid resync sidecar: no fork height");
         }
+        JsonNode mark = root.path("ownSeqMark");
+        if (!mark.isIntegralNumber() || mark.asLong() < 0) {
+            throw new IllegalArgumentException("Invalid resync sidecar: no valid own-sequence mark (ownSeqMark); "
+                    + REEXPORT);
+        }
         return new ResyncSidecar(root.path("chainId").asText(), root.path("member").asText(),
                 root.path("aboveHeight").asLong(), hex(root.path("aboveHash")), root.path("forkHeight").asLong(),
-                meta, observations, cursors);
+                meta, observations, cursors, mark.asLong());
     }
 
     private static byte[] hex(JsonNode node) {

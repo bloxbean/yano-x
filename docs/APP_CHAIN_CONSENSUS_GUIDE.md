@@ -68,8 +68,11 @@ submit (REST / SDK / gossip)
      epoch, message-id integrity
   → transport limits: size (chain max-message-bytes), TTL cap
   → local sequenced submission: validateForBlock(next height, committed snapshot)
+     on a provisional envelope (final topic/body/expiry; no seq or signature yet)
                                  ← declared application rejection = 400
-  → pool (backpressure: full pool = 429 + counted gossip drops)
+  → in one short ordered step: take the next own sender-seq, sign, pool
+     (backpressure: full pool = 429 + counted gossip drops), queue to every
+     app peer — so own messages are pooled and gossiped in sender-seq order
   → gossip to app peers (dedup by message-id)
   → proposer selects into a block  (applies the follower checks at the
      candidate height; drops: finalized dupes, invalid/expired/non-member,
@@ -86,10 +89,23 @@ out of blocks (node-local, fast, can be re-tried), while *apply* is
 consensus-enforced and never rejects — a finalized message that violates a
 business rule is a **deterministic no-op** on every member.
 
+A node numbers its own messages only after admission and pools and relays them
+in that order; each link to a peer keeps that order. If a slow admission could let seq N+1 be pooled before N, the
+proposer could finalize N+1 first and the replay floor would then drop N,
+although its submitter already had a 202 (ADR-008.1.1, I1.2a). Every node also
+marks seen, pools and relays an inbound message under a per-sender lock, so it
+pools and relays one sender's messages in the order it first saw them (I1.2c).
+Across nodes, gossip is still best-effort: with three or more members a
+receiver can see one sender's messages out of order, and a link or a full pool
+can lose messages. The node that answered 202 therefore watches its own
+messages: when a later message of its own is finalized first, it signs the lost
+one again under a new seq and keeps an alias from the old id (I1.2b). None of
+this changes block validity; a re-sequenced message is an ordinary envelope.
+
 The early application callback applies to local submissions on every sequenced
 machine, not inbound gossip or explicit diffusion-only mode. **202** is only a
 local acceptance acknowledgement; unexpected callback failures produce generic
-**503**, and full-pool submissions remain **429**. See the
+**503**, and submissions at the local pool limit remain **429**. See the
 [submission API contract](appchain/submission.md) for safe rejection codes,
 snapshot lifetime, and retry semantics.
 
@@ -106,7 +122,7 @@ snapshot lifetime, and retry semantics.
 | `view` | certified-consensus view at this height |
 | `prevHash` | 32 zero bytes at height 1 |
 | `l1Slot`, `l1BlockHash` | the stable L1 reference (§6), 0/empty when disabled |
-| `timestamp` | millis stamped by the proposer as `max(localNow, parent.timestamp)` — the ONLY time a state machine may use. Every block's timestamp is ≥ its parent's (block validity, re-checked on catch-up), and a member votes for a fresh proposal only if it is at most `block-time.max-forward-skew-ms` (consensus profile, default 5,000, at most 600,000) ahead of its own clock; a re-proposed prepared value keeps its timestamp (ADR app-layer/039 D12) |
+| `timestamp` | millis stamped by the proposer as `max(localNow, parent.timestamp)` — the ONLY time a state machine may use. Every block's timestamp is ≥ its parent's (block validity, re-checked on catch-up), and a member votes for a fresh proposal only if it is at most `block-time.max-forward-skew-ms` (consensus profile, default 5,000, at most 600,000) ahead of its own clock; a re-proposed prepared value keeps its timestamp (ADR app-layer/039 D12). Opt-in: with `block-time.max-backward-skew-ms` set (1,000..600,000; unset or 0 = off, the default), a member also refuses a fresh proposal more than that far behind its own clock, with the same prepared-value exemption (ADR-059 framework addition 8). The setting joins the consensus profile only when set, so chains without it keep their profile bytes and digest |
 | `messagesRoot` | binary blake2b-256 merkle root over the ordered **message ids** (odd width duplicates the last node; empty list = 32 zero bytes) |
 | `stateRoot` | MPF root AFTER applying this block (§7) |
 | `messages` | the full ordered message envelopes |
@@ -149,6 +165,28 @@ leader from committed context on every node, so only that member proceeds:
    `(height, view, blockHash)` prepare lock, broadcast the proposal and PREPARE.
 
 No pending messages → no block. An idle chain produces nothing.
+
+When a block commits while messages are still pooled, the view-0 leader of the
+next height runs these steps from the commit instead of waiting for its next
+tick (`block.propose-on-commit`, node-local, on by default). It waits until
+`block.min-interval-ms` after the committed block's timestamp, at most
+`block.interval-ms` in all; the minimum defaults to `block.interval-ms`, and `0`
+proposes back to back. The minimum applies only to this commit path; the fixed
+tick ignores it. A lightly loaded chain therefore keeps about one block per
+interval, and a block cycle longer than the interval is followed at once instead
+of at the second tick. Each block stays bounded by `block.max-bytes` and
+`block.max-messages`. This is only timing: members apply the same checks to
+the proposal whenever it arrives. No rule depends on the time since the parent
+block: a timestamp may equal its parent's, the skew bounds compare it with the
+voter's clock, and the L1 reference may repeat its parent's. A member that receives
+the next height's proposal before it has committed the current one holds it
+and handles it again as soon as that height commits, by consensus or by
+certified catch-up. A fresh proposal that is only past the voter's
+forward-skew bound (its parent was stamped by a faster clock) is retried within
+the bounded proposal retry, re-checking the bound each time, instead of being
+dropped. The leader applies the same bound to its own fresh block against its
+own clock before it gathers inputs or signs anything; if its clock has stepped
+back behind the parent's stamp, it does not propose until the clock catches up.
 
 ### 4.2 Follower validation — every check, in order
 
@@ -310,6 +348,24 @@ change approved before an earlier one takes effect is computed without it.
 That is why step 2 waits. To shrink, run the steps the other way: lower the
 threshold first when a removal would leave `t > n − f`.
 
+**Anchor handoff (opt-in, ADR-059 D8b).** With `membership.anchor-handoff:
+true` and `membership.anchor-handoff-gate: <id>` (both in the consensus
+profile) an approved change does not append an epoch. It is persisted as one
+pending handoff; the script anchor carries the pending set, and the epoch is
+appended `activation-lag` blocks after the first finalized block for which the
+selected gate (a `membership-handoff-gate` plugin contribution) reports an
+L1-stable anchor output carrying exactly that set for that change. Gates are
+deterministic functions of the finalized block and must bind the fact to the
+change (for example anchor height ≥ the change's committed height). They must
+also be total: return false on any block without the fact and never throw,
+because the gate runs inside the block commit and a throwing or unloaded gate
+fails it (fail-stop, as with a state machine). While a
+handoff is pending, other changes are void; a governed cancel (op 3, naming the
+committed height, current threshold) withdraws it. Startup fails without a
+registered gate, a script anchor or L1 access. Script-anchor co-signing also
+requires each member's UTxO view to resolve every input of the leader's body,
+including the leader's fee and collateral inputs (see the user guide).
+
 A joining node refuses local submissions with 503 until it is a member at
 the next height (status `memberActiveForNextBlock`). Members already admit
 gossip from it, and a message of its that reaches the pool early waits there,
@@ -455,7 +511,11 @@ Startup re-verifies rather than trusts:
    finalized sequence number;
 6. at or above the cutover target: the block at the target is the target
    block, and the reserve floor holds for the membership after the tip and
-   every scheduled epoch (§4.4).
+   every scheduled epoch (§4.4);
+7. with L1 access, the persisted script-anchor identity's script hash equals the
+   configured validator's (`anchor-profile.version`, `anchor.script.validator`),
+   or startup fails: an existing anchor thread keeps its validator. The built-in
+   validator hashes are golden-tested, so an upgrade cannot trip this check.
 
 ### 8.3 Snapshots
 

@@ -19,6 +19,7 @@ import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.consensus.ConsensusDigests;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
 
@@ -377,6 +378,13 @@ public final class AppChainCutover {
             report.put("pruneCursor", cursor == null ? 0L : ByteBuffer.wrap(cursor).getLong());
             byte[] epochs = store.meta(MEMBER_EPOCHS);
             report.put("memberEpochs", epochs == null ? "" : new String(epochs, StandardCharsets.UTF_8));
+            // ADR-059 D8b: a committed handoff waiting for its anchor activates later without a floor check.
+            byte[] handoff = store.meta(GovernedMembership.META_HANDOFF);
+            if (handoff != null && handoff.length > 0) {
+                MembershipHandoff pending = GovernedMembership.decodeHandoff(handoff);
+                report.putObject("pendingHandoff").put("committedHeight", pending.committedHeight())
+                        .put("members", pending.members().size());
+            }
             ArrayNode prepared = report.putArray("preparedCertificates");
             store.forEachAbove(HIGHEST_PREPARED, tip, (suffix, value) -> prepared.addObject()
                     .put("height", parseHeight(suffix)).put("qc", HexUtil.encodeHexString(value)));
@@ -703,6 +711,22 @@ public final class AppChainCutover {
                 halts.add(violation);
             }
         }
+        // A pending anchor handoff (ADR-059 D8b) activates without a floor check once its anchor is final. Every
+        // store on T is checked: any one that holds a floor-breaking handoff halts the plan.
+        Set<String> handoffHalts = new TreeSet<>();
+        for (JsonNode report : byMember.values()) {
+            JsonNode handoff = report.path("pendingHandoff");
+            if (report.path("tipHeight").asLong() != target || !handoff.isObject()) {
+                continue;
+            }
+            String violation = AppChainEngine.reserveFloorViolation(facts.proposalMaxBytes(), facts.maxMessageBytes(),
+                    handoff.path("members").asInt());
+            if (violation != null) {
+                handoffHalts.add(AppChainEngine.pendingHandoffHalt(violation,
+                        handoff.path("committedHeight").asLong()));
+            }
+        }
+        handoffHalts.forEach(halts::add);
 
         plan.put("targetHeight", target);
         plan.put("targetHash", target == 0 ? "" : targetHash);

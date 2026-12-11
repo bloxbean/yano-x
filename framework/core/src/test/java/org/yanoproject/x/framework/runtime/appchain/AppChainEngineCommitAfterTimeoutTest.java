@@ -168,7 +168,9 @@ class AppChainEngineCommitAfterTimeoutTest {
     @Test
     void survivorsWhoseFirstTimeoutsWereLostStillChangeViewOnceDeliveryResumes() throws Exception {
         startGroup();
-        // A is gone. B and C each time out view 0; the network loses both first envelopes for good.
+        // A is gone with work pending. B and C each time out view 0; the network loses both first envelopes.
+        poolOf(B).add(message(signers.get(A), "pending", 1));
+        poolOf(C).add(message(signers.get(A), "pending", 1));
         timeOut(B);
         timeOut(C);
         int fromB = outbox.get(B).size();
@@ -176,18 +178,25 @@ class AppChainEngineCommitAfterTimeoutTest {
         assertThat(currentView(B)).isZero();
         assertThat(currentView(C)).isZero();
         // Delivery resumes: every envelope sent from now on arrives.
+        boolean leftB = false;
+        boolean leftC = false;
         long deadline = System.currentTimeMillis() + 3 * ROUND_TIMEOUT_MS + 2_000;
-        while (System.currentTimeMillis() < deadline && (currentView(B) < 1 || currentView(C) < 1)) {
+        while (System.currentTimeMillis() < deadline && !(leftB && leftC)) {
             engines[B].proposeTick();
             engines[C].proposeTick();
             Thread.sleep(50);
-            deliverSince(B, C, fromB);
-            deliverSince(C, B, fromC);
-            fromB = outbox.get(B).size();
-            fromC = outbox.get(C).size();
+            // Snapshot the ends first, so an envelope sent while delivering is picked up next round.
+            int toB = outbox.get(B).size();
+            int toC = outbox.get(C).size();
+            deliverRange(B, C, fromB, toB);
+            deliverRange(C, B, fromC, toC);
+            fromB = toB;
+            fromC = toC;
+            leftB |= leftViewZero(B);
+            leftC |= leftViewZero(C);
         }
-        assertThat(currentView(B)).as("B installs view 1 from the re-sent votes").isEqualTo(1L);
-        assertThat(currentView(C)).as("C installs view 1 from the re-sent votes").isEqualTo(1L);
+        assertThat(leftB).as("B moves past view 0 on the re-sent votes").isTrue();
+        assertThat(leftC).as("C moves past view 0 on the re-sent votes").isTrue();
     }
 
     @Test
@@ -251,11 +260,24 @@ class AppChainEngineCommitAfterTimeoutTest {
 
     // ------------------------------------------------------------------
 
+    /** In a later view now, or already finalized height 1 in one (a commit resets the view to 0). */
+    private boolean leftViewZero(int member) {
+        return currentView(member) >= 1
+                || ledgers.get(member).block(1).map(block -> block.view() >= 1).orElse(false);
+    }
+
     private long currentView(int member) {
         return (Long) engines[member].sequencerStatus().get("currentView");
     }
 
     /** Everything {@code from} sent since {@code index}: delivery has resumed. */
+    private void deliverRange(int from, int to, int start, int end) {
+        List<AppMessage> sent = outbox.get(from);
+        for (AppMessage envelope : new ArrayList<>(sent.subList(start, end))) {
+            engines[to].onConsensusMessage(envelope);
+        }
+    }
+
     private void deliverSince(int from, int to, int index) {
         List<AppMessage> sent = outbox.get(from);
         for (AppMessage envelope : new ArrayList<>(sent.subList(index, sent.size()))) {
@@ -297,8 +319,12 @@ class AppChainEngineCommitAfterTimeoutTest {
 
     private void timeOut(int member) throws Exception {
         Thread.sleep(ROUND_TIMEOUT_MS + 100);
-        engines[member].proposeTick();
-        await("timeout from " + member, () -> topics(member).contains(ConsensusCodec.TOPIC_TIMEOUT));
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (!topics(member).contains(ConsensusCodec.TOPIC_TIMEOUT) && System.currentTimeMillis() < deadline) {
+            engines[member].proposeTick();
+            Thread.sleep(25);
+        }
+        assertThat(topics(member)).as("timeout from " + member).contains(ConsensusCodec.TOPIC_TIMEOUT);
     }
 
     private CertifiedConsensusCodec.Timeout lastTimeout(int member) {
