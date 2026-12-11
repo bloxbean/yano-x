@@ -853,6 +853,37 @@ became irreversible within one anchor interval (A-F5). r2 adds a brake that L1 c
   - the stable bootstrap;
   - a first verified advance carrying the approved initial members.
 
+**Readiness gates** *(r31)*. The ledger credits a deposit, to a dedicated vault or a lane, and a claim of a held
+deposit, only once the gateway's L1 setup is verified by finalized, stability-gated observations. Every chain
+configures the observers they need (`anchor-observer-id`, `shard-bootstrap-observer-id`, `exit-mode-observer-id`, and
+with it `forced.*` and a payout observer), and a membership view:
+1. **Anchor.** The bootstrap is recorded only if its datum carries exactly the genesis membership (`epochAt(0)`: member
+   set and threshold) and an anchored height no greater than the app height of the block applying it. Then the first
+   advance above it must carry the genesis membership too (above). The anchor script authorizes an advance against
+   the members of the output it spends, so the genesis threshold signs that first advance, and a bootstrap's own root
+   never backs a credit.
+2. **Shards.** The deposit's vault has a verified shard bootstrap (`asset-shard-bootstrap-v1`, event ordinal the
+   vault's index; a lane's is the open vault's, ordinal 16).
+3. **Exit-mode thread.** The thread is placed: `asset-exit-mode-v1` reports, for the transaction that mints the pinned
+   thread policy, the output holding the token named with the pinned thread validator's hash at that validator's
+   enterprise address with exactly `NORMAL` (claim `ExitThreadPlacementV1`).
+
+The ledger records these facts once (`ap/open-vault-gate` for the anchor and the open vault's shards,
+`ap/ready/shards/<VaultId>`, `ap/ready/thread`). A lane's credit gate (ADR-065 D6) checks its floor, then these gates;
+its status (gate 4) is checked beside it, on direct credit and on `CLAIM_DEPOSIT`.
+
+**Deposits before readiness.** They are recorded, never credited, and never locked:
+- A dedicated vault records one `UNCREDITED(DEPOSITS_PAUSED)`; its record never changes. In normal mode it leaves by a
+  governed sweep (D8d); in exit mode by `RefundUncredited` from the frozen root (D8g). The domain API refuses deposit
+  instructions to a vault that is not ready (`NEVER_CREDITED`).
+- An open-vault deposit is held (`UNCREDITED(PENDING_LISTING)`, ADR-065 D7). Its owner claims it once the gates hold,
+  or releases it for a `RefundReleased` once an anchor covers the release (ADR-065 D9); in exit mode it is refunded
+  from the frozen root.
+
+Before launch (no live anchor), a settling or anchoring node also refuses to start when its forced-inbox check cannot
+decide (the L1 view or committed state cannot be read), after waiting for it, so the anchor bootstrap never follows an
+unchecked inbox (R5).
+
 **Membership handoff.** `anchor.ak` requires a threshold of the input datum's members
 (`anchor.ak:91-99`). Governed membership can change faster than the L1 anchor can follow
 (B-F6). For chains that run this profile:
@@ -3593,3 +3624,8 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
   startup and the exit app re-derive the shard from it. A forced-request carrier holds lovelace and
   the request token only (R1). Every vault, exit-delegate, inbox, thread and shard script hash
   changes, so deployments are redeployed. Reviewed by Fable and Codex (yano-x#193).
+- **r31** (2026-12-12): readiness gates (D8b). A deposit, to a dedicated vault or a lane, and a held-deposit claim are
+  credited only once the anchor bootstrap with the genesis membership and a first advance under it, the vault's shard
+  bootstrap and the exit-mode thread's placement are finalized; every chain configures the anchor, shard-bootstrap
+  and exit-mode observers. The exit-mode observer reports the thread's placement. Before launch an undecided
+  forced-inbox check refuses the start. How deposits made before readiness are recovered is recorded in D8b.
