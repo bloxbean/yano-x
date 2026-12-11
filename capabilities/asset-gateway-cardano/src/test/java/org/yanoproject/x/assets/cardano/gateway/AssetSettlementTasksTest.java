@@ -287,7 +287,7 @@ class AssetSettlementTasksTest {
     /** Whether spent-or-unspent point reads fail. */
     boolean pointReadsFail;
     /** Whether the node's UTxO store is disabled. */
-    boolean storeDisabled;
+    volatile boolean storeDisabled;
     /** When set, the view names its applied slot but not the block's hash (a store without a delta log). */
     boolean appliedHashUnknown;
 
@@ -1438,6 +1438,11 @@ class AssetSettlementTasksTest {
 
     /** The guard as the factory builds it on {@code node}, its settings parsed without the inbox (no derivation). */
     Optional<ForcedInboxGuard> guard(Node node) throws Exception {
+        return guard(node, 0);
+    }
+
+    /** {@link #guard(Node)}, waiting up to {@code waitMs} for an undecided scan before launch. */
+    Optional<ForcedInboxGuard> guard(Node node, long waitMs) throws Exception {
         Map<String, String> config = config(false, false);
         AssetSettlementSettings settings = AssetSettlementSettings.parse(config);
         NodeL1View l1 = new NodeL1View(node.l1UtxoView());
@@ -1445,7 +1450,7 @@ class AssetSettlementTasksTest {
                 node.query(settings.layout().queryPath(path), request).payload());
         Map<String, String> withInbox = new LinkedHashMap<>(config);
         withInbox.put(AssetSettlementSettings.FORCED_INBOX, HexFormat.of().formatHex(INBOX_HASH));
-        return AssetSettlementExecutorFactory.inboxGuard(withInbox, settings, node, l1, committed);
+        return AssetSettlementExecutorFactory.inboxGuard(withInbox, settings, node, l1, committed, waitMs);
     }
 
     /**
@@ -1505,6 +1510,23 @@ class AssetSettlementTasksTest {
         assertThat(doctor.inboxOrphans()).isEmpty();
         storeDisabled = true;
         assertThat(doctor.runOnce()).contains("forced inbox check undecided: the applied L1 tip cannot be read");
+    }
+
+    /**
+     * Gateway readiness gates: before the first anchor, a scan that cannot read the L1 view refuses the start (after
+     * waiting for it to decide), so the anchor bootstrap never follows an unchecked inbox. One that decides in time
+     * starts; after launch an undecided scan is only reported.
+     */
+    @Test
+    void anUndecidedInboxScanRefusesTheStartBeforeTheFirstAnchor() throws Exception {
+        seed();
+        Node node = new Node(MEMBER_SEED);
+        storeDisabled = true;
+        assertThatThrownBy(() -> guard(node)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("could not be checked").hasMessageContaining("Refusing to start");
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor().schedule(() -> storeDisabled = false, 500,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertThat(guard(node, 30_000)).isPresent();
     }
 
     /** ADR-066 D8: on a composite chain the record is read through the component's scoped view. */

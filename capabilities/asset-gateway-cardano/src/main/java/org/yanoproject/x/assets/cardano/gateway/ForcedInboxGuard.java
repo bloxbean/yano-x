@@ -35,8 +35,8 @@ import java.util.function.Supplier;
  * any live anchor (its launch), an orphan refuses the start: anchoring must not begin on a domain anyone can end. The
  * ceremony is redone with fresh seed outpoints, which derive a new inbox policy. After launch a refusal would stop
  * every node from processing the requests it has yet to record, so the check is a loud alert instead, at startup and in
- * every reconciliation pass. A scan that cannot read the L1 view or committed state is {@link Scan#unknown}, and
- * refuses nothing.
+ * every reconciliation pass. A scan that cannot read the L1 view or committed state is {@link Scan#unknown}: before
+ * launch it refuses the start like an orphan (the node is restarted once it follows L1), after launch it is reported.
  */
 final class ForcedInboxGuard {
     /** The margin past the stability window before an unrecorded request is an orphan. */
@@ -139,6 +139,13 @@ final class ForcedInboxGuard {
                 + " (ADR-059 R5/I24): " + orphans.stream().map(o -> o.requestId().hex() + " at " + o.outpoint()
                 + " (slot " + o.slot() + ")").toList() + ". A request minted before the chain followed L1 is never"
                 + " observed, and after forced-deadline-ms anyone can enter exit mode with it (trigger b)";
+    }
+
+    /** The refusal at launch of a scan that could not decide: anchoring must not start on an unchecked inbox. */
+    String undecided(String reason) {
+        return "forced inbox " + inboxAddress + " could not be checked (" + reason + "). Refusing to start before the"
+                + " chain's first anchor: the anchor bootstrap waits until every request at the inbox is known to be"
+                + " recorded. Start the node again once it follows L1";
     }
 
     /** The refusal at launch: anchoring must not start on this domain. */
