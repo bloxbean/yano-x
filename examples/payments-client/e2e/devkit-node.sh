@@ -4,6 +4,10 @@
 # reference client's manual use and its Playwright E2E. QA only: the vault script is not deployed, so ADA sent to
 # the vault address stays there (devnet funds); withdrawals reserve but are never paid (no payout observer runs).
 #
+# NOTE: the ledger now credits deposits only once the gateway's L1 setup is verified (readiness gates: the anchor,
+# each vault's shards and the exit-mode thread), and every chain configures those observers. This node deploys none of
+# it, so it no longer starts as is; run the deployed gateway from qa/harness/asset-gateway/devkit-demo.sh instead.
+#
 #   DIST=<unpacked yano-x-jvm-<version>> RUN=<state dir> e2e/devkit-node.sh start|stop|status|args
 #
 # Environment (defaults in brackets): DEVKIT_CONTAINER [node1-yaci-cli-1] (to copy DevKit's genesis files),
