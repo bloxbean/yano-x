@@ -23,7 +23,6 @@ import org.yanoproject.x.roles.RoleAwareApprovalsComponent;
 import org.yanoproject.x.roles.contracts.AdministratorAuthorityV1;
 import org.yanoproject.x.roles.contracts.DirectRolePolicyV1;
 import org.yanoproject.x.roles.contracts.GovernedMutationRecordV1;
-import org.yanoproject.x.roles.contracts.RoleCommandResultV1;
 import org.yanoproject.x.roles.contracts.RolePendingQueriesV1;
 import org.yanoproject.x.roles.contracts.RoleWorkflowIdentifiers;
 import org.yanoproject.x.roles.contracts.RoleWorkflowKeys;
@@ -366,18 +365,10 @@ public final class AuthenticatedMapDomainApi implements DomainApi {
         String component = request.pathParameters().get("component");
         if (!Set.of(DomainActorRegistryComponent.COMPONENT_ID,
                 RoleAwareApprovalsComponent.COMPONENT_ID).contains(component)) throw invalid();
-        byte[] messageId = exactHex(request.pathParameters().get("message_id"), 32, 32);
-        AppQueryResult result = componentQuery(chain, component,
-                "command-result", messageId);
-        if (result.payload().length == 0) return notFound();
-        RoleCommandResultV1 value = decode(
-                () -> RoleCommandResultV1.decode(result.payload()));
-        String record = "{\"type\":\"command-result\",\"commandKind\":"
-                + value.commandKind() + ",\"subjectId\":" + string(value.subjectId())
-                + ",\"resultCode\":" + string(value.resultCode().name())
-                + ",\"appliedHeight\":" + value.appliedHeight() + "}";
-        return response(result, record, componentProofKey(component,
-                RoleWorkflowKeys.commandResult(messageId)), result.payload(), null);
+        exactHex(request.pathParameters().get("message_id"), 32, 32);
+        // ADR-071 M4b: command results are outcome records now, no longer state; this route moves to the
+        // outcome proof in phase 2 (temporary until then).
+        return notFound();
     }
 
     private DomainApiResponse pending(

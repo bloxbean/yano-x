@@ -463,8 +463,9 @@ class AuthenticatedMapProofBundleTest {
         java.util.Map<String, byte[][]> leaves = new java.util.LinkedHashMap<>();
         leaves.put(AuthenticatedMapProofBundle.GOVERNANCE_RESULT, new byte[][]{
                 CompositeCommitmentV1.componentKey(actors,
-                        org.yanoproject.x.roles.contracts.RoleWorkflowKeys
-                                .commandResult(messageId)), result.encode()});
+                        // ADR-071 M4b, temporary until phase 2: the former result key.
+                        ("r/c/" + java.util.HexFormat.of().formatHex(messageId))
+                                .getBytes(java.nio.charset.StandardCharsets.US_ASCII)), result.encode()});
         leaves.put(AuthenticatedMapProofBundle.GOVERNANCE_MUTATION, new byte[][]{
                 CompositeCommitmentV1.componentKey(actors,
                         org.yanoproject.x.roles.contracts.RoleWorkflowKeys

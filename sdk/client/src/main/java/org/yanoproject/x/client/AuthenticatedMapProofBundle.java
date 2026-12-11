@@ -416,7 +416,7 @@ public final class AuthenticatedMapProofBundle {
                 || !MessageDigest.isEqual(authority.digest(), mutation.authorityDigest())
                 || mutation.approvals().size() < authority.distinctActorThreshold()
                 || !factKey(GOVERNANCE_RESULT, component,
-                RoleWorkflowKeys.commandResult(result.messageId()))
+                commandResultKey(result.messageId()))
                 || !factKey(GOVERNANCE_MUTATION, component,
                 RoleWorkflowKeys.governedMutation(mutation.mutationId()))
                 || !factKey(AUTHORITY,
@@ -670,5 +670,11 @@ public final class AuthenticatedMapProofBundle {
             throw new IllegalArgumentException(name + " must not be blank");
         }
         return value;
+    }
+
+    /** ADR-071 M4b, temporary until phase 2 proves the result as an outcome record: the former result key. */
+    private static byte[] commandResultKey(byte[] messageId) {
+        return ("r/c/" + java.util.HexFormat.of().formatHex(messageId))
+                .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     }
 }
