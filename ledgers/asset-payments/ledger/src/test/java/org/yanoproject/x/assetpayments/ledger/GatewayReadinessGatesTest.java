@@ -283,6 +283,12 @@ class GatewayReadinessGatesTest {
         otherSeed.put("observers." + BOOTSTRAP + ".vaults.2.shard-seed", "a3".repeat(32) + "#0");
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, otherSeed))
                 .hasMessageContaining("vaults.2.shard-seed must equal");
+        // An asset written in another case is never skipped: it is refused as not canonical.
+        Map<String, String> upperCase = settling(seeds);
+        upperCase.put(AssetPaymentsSettings.EXECUTOR + "vaults.1.asset", USDM.toString().toUpperCase());
+        upperCase.put("observers." + BOOTSTRAP + ".vaults.1.shard-seed", "b2".repeat(32) + "#0");
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, upperCase))
+                .hasMessageContaining(AssetPaymentsSettings.EXECUTOR + "vaults.1.asset");
         Map<String, String> unwatched = settling(seeds);
         unwatched.remove("observers." + BOOTSTRAP + ".vaults.0.shard-seed");
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, unwatched))

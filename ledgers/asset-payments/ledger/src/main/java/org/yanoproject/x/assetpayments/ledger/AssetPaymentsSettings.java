@@ -1277,13 +1277,14 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
      */
     private static void checkShardBootstrapObserver(Map<String, String> all, String observerId) {
         String observer = "observers." + observerId + ".vaults.";
-        Map<String, Integer> watched = new HashMap<>();
+        // Vaults are matched by asset, parsed (so hex case does not matter), not by the configured text.
+        Map<AssetId, Integer> watched = new HashMap<>();
         for (int index = 0; all.containsKey(observer + index + ".asset"); index++) {
-            watched.put(trimmed(all.get(observer + index + ".asset")), index);
+            watched.put(asset(trimmed(all.get(observer + index + ".asset")), observer + index + ".asset"), index);
         }
         for (int index = 0; all.containsKey(EXECUTOR + "vaults." + index + ".asset"); index++) {
             String e = EXECUTOR + "vaults." + index + ".";
-            Integer own = watched.get(trimmed(all.get(e + "asset")));
+            Integer own = watched.get(asset(trimmed(all.get(e + "asset")), e + "asset"));
             if (own == null) continue; // checkObserver binds the observer's vaults to this genesis
             for (String key : SHARD_PINS) {
                 String pinned = trimmed(all.get(e + key));
