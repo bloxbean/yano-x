@@ -142,5 +142,5 @@ under systemd.
   network round trip, build, settings, load shape and duration.
 
 Earlier studies, kept for their method and now superseded by this page:
-[the DevKit throughput pilot](../../../qa/harness/asset-gateway/DEVKIT_THROUGHPUT_PILOT.md)
-and [the November 2026 throughput study](../../../perf-test/RESULTS-2026-11-25.md).
+[the DevKit throughput pilot](https://github.com/bloxbean/yano-x/blob/main/qa/harness/asset-gateway/DEVKIT_THROUGHPUT_PILOT.md)
+and [the November 2026 throughput study](https://github.com/bloxbean/yano-x/blob/main/perf-test/RESULTS-2026-11-25.md).
