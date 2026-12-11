@@ -277,6 +277,16 @@ final class BindingCatalogSession implements BindingDocumentCompiler.DescriptorC
         return resolve(machineId, new Context(settings, false, componentId, ownedTopics));
     }
 
+    /**
+     * Constructs a chain's own catalog-selected state machine with the chain's runtime-forwarded settings
+     * ({@code machines.*}, {@code observers.*} and the other extension settings), as a node does at start.
+     */
+    AppStateMachine chainMachine(String machineId, Map<String, String> pluginSettings) {
+        Map<String, String> settings = new LinkedHashMap<>(pluginSettings);
+        settings.putAll(identity.settings());
+        return resolve(machineId, new Context(settings, true));
+    }
+
     /** Catalog selector enumeration without constructing providers; includes the host builtin. */
     List<String> selectors() {
         java.util.TreeSet<String> names = new java.util.TreeSet<>(providers.names(AppStateMachineProvider.class));

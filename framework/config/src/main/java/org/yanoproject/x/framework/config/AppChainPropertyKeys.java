@@ -95,6 +95,7 @@ public final class AppChainPropertyKeys {
     public static final String ANCHOR_SCRIPT_THREAD_POLICY = "yano.app-chain.anchor.script.thread-policy";
     /** Depth (L1 blocks) of the stable L1 reference in app blocks; 0 = disabled. */
     public static final String L1_STABILITY_DEPTH = "yano.app-chain.l1.stability-depth";
+    public static final String L1_EPOCH_STABILITY_DEPTH = "yano.app-chain.l1.epoch-stability-depth";
     /** Comma-separated webhook URLs receiving finalized blocks (at-least-once, cursored). */
     public static final String WEBHOOKS = "yano.app-chain.webhooks";
     /** Prune message bodies below the L1_FINAL anchor (proofs stay valid). */
