@@ -251,7 +251,8 @@ public final class AppChainPropertyRegistry {
         definitions.add(plain(AppChainPropertyKeys.DEFAULT_TTL_SECONDS, PropertyType.LONG,
                 Long.toString(AppChainConfig.DEFAULT_DEFAULT_TTL_SECONDS),
                 PropertyScope.CONSENSUS_SHARED, ChangePolicy.NEW_CHAIN_REQUIRED, true,
-                "Default locally submitted message time-to-live"));
+                "Default locally submitted message time-to-live in seconds; at most max-ttl-seconds (unset: "
+                        + "600, capped at max-ttl-seconds)"));
         definitions.add(plain(AppChainPropertyKeys.SEQUENCER_PROPOSER, PropertyType.STRING,
                 null, PropertyScope.CONSENSUS_SHARED, ChangePolicy.GOVERNED_ACTIVATION, true,
                 "Fixed sequencer member public key"));

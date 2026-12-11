@@ -22,7 +22,9 @@ import java.util.Set;
  * @param maxTtlSeconds     upper bound on message time-to-live, in seconds; positive. Part of the
  *                          consensus profile: a block is invalid if it carries an envelope that
  *                          expires before the block's time or more than this after it (ADR-071 D5)
- * @param defaultTtlSeconds TTL applied to locally submitted messages
+ * @param defaultTtlSeconds TTL applied to locally submitted messages; at most {@code maxTtlSeconds}, since a
+ *                          message stamped further ahead than that no block can carry (ADR-071 D5). Zero or
+ *                          less: {@link #DEFAULT_DEFAULT_TTL_SECONDS}, capped at {@code maxTtlSeconds}
  * @param proposerKeyHex    fixed sequencer's public key (hex); empty = sequencing
  *                          disabled (diffusion-only mode)
  * @param threshold         finality-cert signature threshold (n of members)
@@ -155,7 +157,11 @@ public record AppChainConfig(String chainId,
             throw new IllegalArgumentException("max-ttl-seconds must be > 0 (ADR-071 D5: it bounds every "
                     + "envelope a block may carry)");
         if (defaultTtlSeconds <= 0)
-            defaultTtlSeconds = DEFAULT_DEFAULT_TTL_SECONDS;
+            defaultTtlSeconds = Math.min(DEFAULT_DEFAULT_TTL_SECONDS, maxTtlSeconds);
+        if (defaultTtlSeconds > maxTtlSeconds)
+            throw new IllegalArgumentException("default-ttl-seconds (" + defaultTtlSeconds
+                    + ") must be <= max-ttl-seconds (" + maxTtlSeconds + "): no block may carry a message "
+                    + "that expires more than max-ttl-seconds after it (ADR-071 D5)");
         proposerKeyHex = proposerKeyHex != null ? proposerKeyHex.trim() : "";
         if (threshold <= 0)
             threshold = 1;
@@ -205,7 +211,8 @@ public record AppChainConfig(String chainId,
         private List<AppPeer> peers = List.of();
         private int maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES;
         private long maxTtlSeconds = DEFAULT_MAX_TTL_SECONDS;
-        private long defaultTtlSeconds = DEFAULT_DEFAULT_TTL_SECONDS;
+        /** Zero: {@link #DEFAULT_DEFAULT_TTL_SECONDS}, capped at {@code maxTtlSeconds}. */
+        private long defaultTtlSeconds;
         private String proposerKeyHex = "";
         private int threshold = 1;
         private long blockIntervalMs = DEFAULT_BLOCK_INTERVAL_MS;

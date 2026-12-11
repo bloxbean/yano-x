@@ -154,6 +154,26 @@ class AppChainConfigParserTest {
         }
     }
 
+    /**
+     * ADR-071 D5: a locally submitted message expires default-ttl-seconds after submission, and no block may carry
+     * one that expires more than max-ttl-seconds after it, so the default may not exceed the bound.
+     */
+    @Test
+    void defaultTtlSecondsNeverExceedsMaxTtlSeconds() {
+        assertThat(AppChainConfigParser.parse(base()).defaultTtlSeconds()).isEqualTo(600);
+        Map<String, Object> values = base();
+        values.put("max-ttl-seconds", "60");
+        assertThat(AppChainConfigParser.parse(values).defaultTtlSeconds()).isEqualTo(60);
+        values.put("default-ttl-seconds", "30");
+        assertThat(AppChainConfigParser.parse(values).defaultTtlSeconds()).isEqualTo(30);
+        values.put("default-ttl-seconds", "60");
+        assertThat(AppChainConfigParser.parse(values).defaultTtlSeconds()).isEqualTo(60);
+        values.put("default-ttl-seconds", "61");
+        assertThatThrownBy(() -> AppChainConfigParser.parse(values))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("default-ttl-seconds (61) must be <= max-ttl-seconds (60)");
+    }
+
     @Test
     void semanticFailuresIdentifyTheOffendingPublicProposer() {
         Map<String, Object> values = base();
