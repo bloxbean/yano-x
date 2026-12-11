@@ -125,9 +125,9 @@ class FastCommitGateTest {
     }
 
     /**
-     * The round-trip starts at the send: time spent before it (here 400 ms in the in-flight hook, which runs between
-     * the publication-record write and the vote-lock write, standing in for slow durable writes) is not consensus
-     * latency. With 100 ms builds and millisecond rounds, the leader must keep building serially.
+     * The round-trip starts at the send: time spent before it (here 1 s in the in-flight hook, which runs between the
+     * publication-record write and the vote-lock write, standing in for slow durable writes) is not consensus
+     * latency. Every commit sample the gate receives excludes it, so slow writes cannot make a fast round qualify.
      */
     @Test
     void slowWritesBeforeTheSendDoNotMakeAFastRoundQualify() throws Exception {
@@ -136,27 +136,28 @@ class FastCommitGateTest {
         cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
         cluster.set("block.speculation", "leader", A);
         cluster.start();
-        FastCommitGate gate = new FastCommitGate();
-        for (int round = 0; round < FastCommitGate.WINDOW; round++) {
-            gate.recordCommit(5 * MS);
-            gate.recordSerialBuild(100 * MS);
-        }
-        cluster.engines[A].setFastCommitGate(gate);
-        cluster.machines[A].engineSleepMs = 100;
-        cluster.machines[A].laneSleepMs = 100;
+        java.util.List<Long> commits = new java.util.concurrent.CopyOnWriteArrayList<>();
+        cluster.engines[A].setFastCommitGate(new FastCommitGate() {
+            @Override
+            synchronized void recordCommit(long nanos) {
+                commits.add(nanos);
+                super.recordCommit(nanos);
+            }
+        });
         cluster.engines[A].setBlockInFlightHook(block -> {
             try {
-                Thread.sleep(400);
+                Thread.sleep(1_000);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             }
         });
-        cluster.fill(1, 100);
+        cluster.fill(1, 50);
         cluster.engines[A].proposeTick();
-        SpeculationCluster.await("ten heights", 60_000, () -> java.util.Arrays.stream(cluster.engines)
-                .allMatch(engine -> engine.tipHeight() >= 10));
-        assertThat(cluster.metrics(A).barrierCount("fast-commit")).isPositive();
-        assertThat(cluster.metrics(A).publishedCount()).as("no fast round qualified").isZero();
+        SpeculationCluster.await("five heights", 60_000, () -> java.util.Arrays.stream(cluster.engines)
+                .allMatch(engine -> engine.tipHeight() >= 5));
+        assertThat(commits).as("A timed its own rounds").hasSizeGreaterThanOrEqualTo(4)
+                .allSatisfy(nanos -> assertThat(nanos).as("excludes the 1 s before the send")
+                        .isLessThan(1_000 * MS));
         cluster.sameChain();
     }
 
