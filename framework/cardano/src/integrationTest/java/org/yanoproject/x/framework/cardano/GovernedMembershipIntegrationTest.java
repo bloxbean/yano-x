@@ -1,5 +1,6 @@
 package org.yanoproject.x.framework.cardano;
 import org.yanoproject.x.framework.cardano.AppChainSubsystem;
+import org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures;
 import org.yanoproject.x.framework.runtime.appchain.AppMessageSigner;
 import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.governanceCommand;
 import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.submitGovernance;
@@ -161,6 +162,9 @@ class GovernedMembershipIntegrationTest {
         Map<String, String> speculation = Map.of("block.speculation", "leader", "block.min-interval-ms", "0");
         AppChainSubsystem nodeA = start("spec-a", KEY_A, genesis, portA, List.of(peer(portB)), 600, speculation);
         AppChainSubsystem nodeB = start("spec-b", KEY_B, genesis, portB, List.of(peer(portA)), 600, speculation);
+        // This test exercises the governance barrier, not the node-local fast-commit timing that precedes it.
+        AppLedgerTestFixtures.openFastCommitGate(nodeA);
+        AppLedgerTestFixtures.openFastCommitGate(nodeB);
         awaitTrue("A/B connected", () -> connected(nodeA) && connected(nodeB));
 
         List<String> before = new ArrayList<>();

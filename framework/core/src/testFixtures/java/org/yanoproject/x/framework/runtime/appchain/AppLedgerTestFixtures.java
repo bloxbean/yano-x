@@ -29,6 +29,23 @@ public final class AppLedgerTestFixtures {
 
     public static AppMessageSigner signer(String seed) { return new AppMessageSigner(seed); }
 
+    /**
+     * Lets {@code runtime}'s running engine always start speculation, for a test that exercises another D2 barrier
+     * rather than the node-local fast-commit timing (ADR-069 D2 r9). Call after start; a restart builds a new engine.
+     */
+    public static void openFastCommitGate(AppLedgerRuntime runtime) {
+        AppChainEngine engine = runtime.engine;
+        if (engine == null) {
+            throw new IllegalStateException("the runtime has no engine: start it first");
+        }
+        engine.setFastCommitGate(new FastCommitGate() {
+            @Override
+            synchronized boolean speculate() {
+                return true;
+            }
+        });
+    }
+
     public static AppLedgerStore openStore(String path, Logger log) {
         return new AppLedgerStore(path, log);
     }
