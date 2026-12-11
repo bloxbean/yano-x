@@ -106,8 +106,12 @@ The browser recomputes compact message paths and normalized MPF exports. Java cl
 
 `BlockMessageRootAnchorValidator` is the reference nested MPF validator. It selects the unique
 expected anchor thread-token output, checks script/application/genesis/profile/fingerprint binding,
-verifies the MPF inclusion of the exact block-record key/value, strictly decodes canonical
+derives the block-record key on-chain from the claimed height
+(`sha256("~yano/finalized-block-messages/v1/block/" || uint64-be height)`), verifies the MPF inclusion
+of the block-record value at that key, strictly decodes canonical
 `[1,height,messagesRoot,messageCount]`, then verifies the bounded Blake2b-256 binary message path.
+The redeemer carries the block-record proof, height, message id, index, count and siblings; it does
+not carry the key.
 
 Released bounds are 256 key bytes, 8 KiB value bytes, 32 MPF folds, 10,000 messages, and 14 binary
 path levels. Odd message levels duplicate the final leaf and the sibling must equal the current node.
