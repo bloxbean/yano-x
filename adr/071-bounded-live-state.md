@@ -1,16 +1,17 @@
 # ADR-071 — Bounded live state: current state in the MPF, history proven from blocks
 
-- **Status:** Proposed (2026-12-11, r2). Design only; no implementation. r2 answers the combined Fable and Codex
-  review of r1 (`b0d38be5f`); see the revision history.
+- **Status:** Proposed (2026-12-11, r3). Design only; no implementation. r2 answers the combined Fable and Codex
+  review of r1 (`b0d38be5f`); r3 answers the re-review of r2 (`bfa78b02d`); see the revision history.
 - **Builds on:** ADR app-layer/037 (the per-block message-root entry, `finalized-block-messages-v1`, and the
   optional finalized-message index), ADR app-layer/025 (the MPF commitment), ADR-059 D14 r28 and §7 framework
   addition 15 (outcome records and per-block outcome roots), ADR-066 D3 (issuer single-use markers), ADR
   app-layer/008.1 (sender-seq replay floor).
 - **Amends:** ADR-059 addition 15 (where the outcome root lives and how long it lives, D2) and app-layer/037 §12.4
   (the finalized-message index is removed, not just non-default, D4).
-- **Related PR:** #187 (`fix/block-record-key-from-height`) is the change that brings the on-chain and SDK
-  verifiers to D1's key derivation and D11's certificate binding ahead of M1. At its head `4111b7aac` it derives the
-  key on-chain from the height and removes `expectedBlockKey` from the claim.
+- **Related PRs:** #187 (`fix/block-record-key-from-height`) brings the entry and its verifiers to D1 and D4 ahead
+  of M1: at `5dfe452ab` it has the literal reserved key, the kernel writer and the certificate binding (I15), and a
+  block-hash binding is being added. #188 (`fix/block-message-anchor-v1-v2`, at `4fbd9a042`) moves the message-root
+  validator to `MpfAnchorLib.acceptedAnchorState`, which reads v1 and v2 anchor datums (D11).
 - **Base:** PR #184, `feat/adr-070-compact-proposals-v2` at `2303d7c5a`, which sits on PR #182 and PR #173 and
   carries the asset gateway, the `asset-payments` ledger and the composite-payments framework. Every path and line
   below was read at that commit unless another commit is named. `origin/main` is at `00274933b`.
@@ -23,8 +24,8 @@
 - **Risk:** high. It changes a block-validity rule (D5), the key and value of a consensus-written record (D1), what
   stock machines commit to state, proof bundles and on-chain verifiers.
 
-**Notation.** D1–D13 are decisions, I1–I15 invariants (I14–I15 new in r2), T1–T25 tests (T21–T25 new in r2),
-milestones M0, M1, M1b, M2, M3a, M3b, M4, M5, M6 (M1b, M3a and M3b split in r2), Q1–Q12 open questions. `api/` is
+**Notation.** D1–D13 are decisions, I1–I15 invariants (I14–I15 new in r2), T1–T26 tests (T21–T25 new in r2, T26
+in r3), milestones M0, M1, M1b, M2, M3a, M3b, M4, M5, M6 (M1b, M3a and M3b split in r2), Q1–Q12 open questions. `api/` is
 `framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/`, `core/` is
 `framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/`, `ap/` (as a path) is
 `ledgers/asset-payments/`. "Entry" means the per-block entry at `entryKey(H)` (D1). "Event-bounded" means a key
@@ -233,8 +234,8 @@ Checked briefly:
   (height, timestamp) and committed state, never on a wall clock (I6). Block timestamps never decrease
   (`AppChainEngine.java:2179`) and lead a voter's clock by at most the profile skew (`maxForwardSkewMs`, `:97`).
 - **Funds and exits.** Keys that a Cardano exit or withdrawal validator proves stay in state until the L1 event that
-  retires them is final (I9). This ADR deletes none of them. Proof pruning never passes the latest anchored height
-  (I14).
+  retires them is final (I9). This ADR deletes none of them. Proof pruning keeps the trie version at the latest
+  L1-stable anchored height (I14).
 - **Nothing here is secret.** Outcome bodies and message ids are already served to anyone who may query the chain.
 
 ## 4. Decisions
@@ -349,10 +350,11 @@ block-hash MMR or a second accumulator tree (excluded by the maintainer).
   (`~l1/*`, identity derived from the observation bytes) and the generic observation result and tick inputs, which
   have their own sender-seq domains (`AppLedgerStore.senderSeqDomain`). They keep their current replay domains. M3a's
   entry gate lists the exact set from the code.
-- **Rule E2.** The duplicate-id check (`AppChainEngine.java:4494`) looks up non-durable ids only among blocks whose
-  timestamp is at least `H.timestampMs − max-ttl-seconds × 1000 − maxForwardSkewMs`. An older non-durable id cannot
-  appear again, because E1 rejects it as expired.
-- **The E2 dedupe set (r2)** is retained by block time, as E2 defines it, independent of every height-based window
+- **Rule E2 (r3).** The duplicate-id check (`AppChainEngine.java:4494`) keeps a finalized non-durable id in the
+  dedupe set until a block with `ts > expiresAt` (whole seconds, `ts` as in E1) is finalized. From that block on, E1
+  refuses the id as expired, so the set may drop it. There is no millisecond cutoff and no skew term: the comparison
+  is the same whole-second comparison E1 uses.
+- **The E2 dedupe set (r2)** is retained by that rule, independent of every height-based window
   (proof pruning, body retention, tiers). Durable ids are kept forever (low rate). A snapshot carries the dedupe set,
   so a node restored from a snapshot applies E2 exactly like a node that replayed. The id → height lookup used to
   serve proofs is a separate tier store (D9).
@@ -371,12 +373,13 @@ markers and queues.
   for payments intents, `IntentId` (a tagged hash of the signed envelope bytes, `GatewayIds.intentId`, `:171`); for
   direct authorizations, `statementDigest` (SHA-256 of the complete unsigned statement the actor signs,
   `AuthenticatedMapAuthorizationContract.java:321`). Identifiers such as `(vaultId, commandId)` or
-  `(actorId, authorizationId)` are not used as window ids.
+  `(actorId, authorizationId)` are not used as window ids. Requirement (r3): the digest covers every field the
+  expiry is read from, so `statementDigest` covers `deadlineHeight`; M4 checks this before it starts (T26).
 - **Keys** under the component namespace `ns`:
   - marker `ns ‖ rw/<windowId>/m/<id32>` → `cbor[expiry]`;
-  - bucket `ns ‖ rw/<windowId>/b/<u64be insertHeight>` → `cbor[maxExpiry, [id32 …]]`, one per block that inserted
-    at least one id;
-  - meta `ns ‖ rw/<windowId>/meta` → `cbor[headHeight, headOffset, tailHeight]`.
+  - bucket `ns ‖ rw/<windowId>/b/<u64be seq>` → `cbor[maxExpiry, [id32 …]]`, one per block that inserted at least
+    one id. Buckets are numbered densely (r3), so the sweep never probes heights with no bucket;
+  - meta `ns ‖ rw/<windowId>/meta` → `cbor[headSeq, headOffset, tailSeq]`.
 - **Insert(id, expiry)** in a transition: the caller first refuses an expired statement (`expiry < now`, with `now =
   block.timestamp` or `H`). A present marker means the machine refuses the replay. Otherwise the marker is written
   and the id is appended to this block's bucket.
@@ -427,9 +430,11 @@ signed by end users is D6 with `TIME_MS` expiry.
 
 - the live MPF at the tip, including every per-block entry (`O(blocks)` small keys);
 - every block header and finality certificate;
-- the E2 dedupe set, by block time (D5);
-- every trie version from the latest anchored height on: proof pruning never passes it (I14), so on-chain proofs,
-  which target the current anchor, stay servable however far the anchor lags.
+- the E2 dedupe set, by the E2 retention rule (D5);
+- the trie version at the latest **L1-stable** anchored height (r3), in addition to the normal window (I14). Proofs
+  against the current anchor, which on-chain proofs target, stay servable however far the anchor lags, and an L1
+  rollback to the previous stable anchor still finds its root. Only that version is kept, not every version since
+  the anchor, so a stalled anchor does not grow disk without bound. Machine retention floors stay as they are.
 
 **Tiers** (a node-local profile, `yano.app-chain.storage.tier`, default `full`; it never enters consensus identity,
 like `state.proof-pruning.*`, `core/StateProofPruningSettings.java:23-27`):
@@ -437,8 +442,8 @@ like `state.proof-pruning.*`, `core/StateProofPruningSettings.java:23-27`):
 | Tier | Trie versions | Block bodies | Message ids per block | Outcome records and lookup index |
 |---|---|---|---|---|
 | `archive` | all | all | all | all |
-| `full` (default) | window (`state.proof-pruning.retain-heights`, default 10,000), never past the latest anchor | window (`retention.keep-blocks`) | all | **all** |
-| `pruned` | window, never past the latest anchor | window | window | window |
+| `full` (default) | window (`state.proof-pruning.retain-heights`, default 10,000) plus the latest L1-stable anchored version | window (`retention.keep-blocks`) | all | **all** |
+| `pruned` | window plus the latest L1-stable anchored version | window | window | window |
 
 - `full` prunes only trie versions and block bodies (r2). It keeps message ids, outcome records and the outcome
   lookup index forever, so it answers Q-B and Q-C for any height (Q5, resolved). Ids are about 32 bytes plus framing
@@ -458,6 +463,9 @@ receipts and results move to D2; low-rate histories and consensus-relevant index
 
 ### D11. SDK and on-chain changes, aligned per milestone
 
+- **Anchor input (r3).** All three on-chain proof paths (message root, outcome, historical state) authenticate the
+  anchored root with `MpfAnchorLib.acceptedAnchorState`, which accepts v1 and v2 anchor datums. PR #188 does this for
+  the message-root path.
 - `BlockMessageRootOnChainVerifier`: derives the literal key from the height (D1), decodes the new value, and folds
   the message path as today. `BlockMessageRootAnchorValidator` keeps its parameters; the claim carries no key.
 - New `BlockOutcomeOnChainVerifier` (same module): MPF inclusion of `entry(H)` + `ListCommitment` path verification
@@ -501,13 +509,14 @@ permanent per-block entry (roots). Nothing is lost; it is moved to blocks, archi
 If H = A, step 2 is skipped: the anchor holds `stateRoot(A)`. Without D3, step 2 would be the header chain from H
 to A (off-chain only) or a certificate for H checked against the membership at H.
 
-**Who can answer.** Step 3 needs trie version H: an `archive` node always; any node for H at or after the latest
-anchored height (I14); a `full` or `pruned` node inside its `retain-heights` window; outside it, any node after
-replaying from a snapshot at or below H. Step 2 needs only the tip trie (entries are permanent), so every node can
+**Who can answer.** Step 3 needs trie version H: an `archive` node always; any node for H equal to the latest
+L1-stable anchored height (I14); a `full` or `pruned` node inside its `retain-heights` window; outside it, any node
+after replaying from a snapshot at or below H. Step 2 needs only the tip trie (entries are permanent), so every node can
 serve it.
 
-**On Cardano.** `HistoricalStateOnChainVerifier` (D11): the anchor reference input as `MpfAnchorLib` does today,
-two MPF inclusion proofs, one CBOR decode. T14 measures the budget.
+**On Cardano.** `HistoricalStateOnChainVerifier` (D11): the anchor reference input read with
+`MpfAnchorLib.acceptedAnchorState` (v1 and v2 datums), two MPF inclusion proofs, one CBOR decode. T14 measures the
+budget.
 
 ### Q-B. "Did message X happen, and at which block and position?"
 
@@ -541,7 +550,7 @@ contract can act on an application fact.
 | Query | `archive` | `full` | `pruned` |
 |---|---|---|---|
 | Current state (any key) | yes | yes | yes |
-| Q-A state at H | any H | H in window or at/after the latest anchor, else replay | same as `full` |
+| Q-A state at H | any H | H in window or at the latest L1-stable anchor, else replay | same as `full` |
 | Q-B message X | any | any | H in window |
 | Q-C outcome of X | any | any | H in window |
 | Re-verify a saved proof | yes (no node needed) | yes | yes |
@@ -551,7 +560,7 @@ contract can act on an application fact.
 | Machine | Per-event keys that go | Bounded replacement | Affected tools, SDK, on-chain |
 |---|---|---|---|
 | OrderedLog (standalone and kernel) | FMI record and tip writes | entry + message path (Q-B); tip only | `MessageProofVerifier`, `MessageProofPackageV1`, `ProofSubjects`, console `verification.ts`, showcase catalog and `showcase.sh`, devtools `ObservationQualificationConfig` / `ObservationQualificationMembership`, Studio fixtures |
-| AuthenticatedMap | `receiptKey(msgId)` | receipt as outcome record (`source = authenticated-map`, `lookupKey = msgId`); replay guard is D5 (the envelope id cannot finalize twice) | `AuthenticatedMapProofBundle` (receipt fact → outcome proof), `AuthenticatedMapDomainApi` receipt query, console panels, Studio fixtures |
+| AuthenticatedMap | `receiptKey(msgId)` | receipt as outcome record (`source = authenticated-map`, `lookupKey = msgId`); replay guard is D5 (the envelope id cannot finalize twice). Receipt size (r3) follows the binding-receipt rule: a batch whose encoded receipt would exceed 16,384 bytes (`OutcomeKeys.MAX_BODY_BYTES`) is refused deterministically before any write; with `MAX_BATCH_ITEMS` = 128 and `MAX_APPLICATION_KEY_BYTES` = 128 (`AuthenticatedMapContract.java:56-58`) such batches exist (T23) | `AuthenticatedMapProofBundle` (receipt fact → outcome proof), `AuthenticatedMapDomainApi` receipt query, console panels, Studio fixtures |
 | AuthenticatedMap with direct authorizations | `directConsumptionKey(actor, authId)` | D6 window, `HEIGHT` domain, id = `statementDigest`, expiry = `deadlineHeight`; the `DirectConsumptionV1` fact becomes an outcome record | `AuthenticatedMapProofBundle` direct-consumption fact, `AuthenticatedMapAuthorizationCli` |
 | AuthenticatedMap approvals | none (`approvalConsumptionKey` stays: one per approval proposal, governance rate) | — | — |
 | Role workflow, domain actor registry | `r/c/<msgId>` | result as outcome record; replay guard is D5 | `RoleApprovalsDomainApi`, `RoleProofSubjectProviders`, evidence role presets |
@@ -602,9 +611,9 @@ the removed settings (`docs/appchain/PROOF_LAB.md`, `docs/appchain/state-machine
 | I9 | A key proved by a Cardano exit or withdrawal validator is deleted only after the L1 event that retires it is final. This ADR deletes none. | D10, D11 |
 | I10 | Blocks are the authoritative record: every removed per-event fact is in a block, reproducible by replay, or committed by an entry. | D8, D9 |
 | I11 | Every verifier, on-chain included, derives the entry key from the height; no verifier accepts a key from its input. | D1, D11 |
-| I12 | A non-durable envelope in block H satisfies E1 against H's own timestamp in every path that builds or accepts H; no non-durable id appears in two finalized blocks. | D5 |
+| I12 | A non-durable envelope in block H satisfies E1 against H's own timestamp in every path that builds or accepts H; a finalized non-durable id stays in the dedupe set until a block with `ts > expiresAt` is finalized; no non-durable id appears in two finalized blocks. | D5 |
 | I13 | Replay from genesis or a snapshot reproduces every state root, entry, outcome record, E2 dedupe set and D6 window bit for bit; an after-commit cascade source is processed at most once. | D2, D5, D6, D9, D10 |
-| I14 | Proof pruning never removes a trie version at or after the latest anchored height. (new in r2) | D9 |
+| I14 | Proof pruning keeps the normal window plus the trie version at the latest L1-stable anchored height. (new in r2; floor and scope revised in r3) | D9 |
 | I15 | A message-proof package accepted on certificate finality binds the certified block to the inclusion proof's height, `messagesRoot` and leaf count. (new in r2) | D4, D11 |
 
 ## 9. MPF cost
@@ -663,10 +672,13 @@ Independent evidence only: no expected value is derived from the code under test
   `expiresAt = Long.MAX_VALUE` on a non-durable topic rejected without overflow; durable topics exempt;
   `max-ttl-seconds = 0` refused at configuration. Applied in the builder, fresh votes, re-proposals and catch-up.
 - **T8** E2: a replayed id inside the window is rejected; outside it E1 rejects it; a node restored from a snapshot
-  rejects the same replays as a node that replayed from genesis.
+  rejects the same replays as a node that replayed from genesis. Boundary (r3): with `max-ttl-seconds` = 60, an id
+  first included in a block at 100,000 ms (`ts` = 100, `expiresAt` = 160) and replayed in a candidate at 160,999 ms
+  (`ts` = 160) is refused: the id is still in the set and E1 does not yet reject it.
 - **T9** D6 window: replay inside the window refused; deletion only when `maxExpiry < now`; budget and resumable
-  offset; HEIGHT domain at the `deadlineHeight` boundary; the id is the statement digest, so two statements with the
-  same caller identifiers but different content are distinct ids.
+  offset; dense bucket numbering, with no reads of heights that inserted nothing (r3); HEIGHT domain at the
+  `deadlineHeight` boundary; the id is the statement digest, so two statements with the same caller identifiers but
+  different content are distinct ids.
 - **T10** Per machine: the removed keys are never written (state-diff assertion) and every former receipt is provable
   as an outcome.
 
@@ -679,7 +691,8 @@ Independent evidence only: no expected value is derived from the code under test
 - **T13** Tiers: a `pruned` node refuses an out-of-window Q-A/Q-C with a typed `STATE_PRUNED`/`PRUNED` answer;
   `full` answers Q-B and Q-C for any height; `archive` answers everything; a replaying node regenerates the same
   record.
-- **T14** On-chain budgets for D11's three verifiers under the protocol-parameter limits current at test time.
+- **T14** On-chain budgets for D11's three verifiers under the protocol-parameter limits current at test time, each
+  with a v1 and a v2 anchor datum read through `acceptedAnchorState` (r3).
 
 **Large state.**
 
@@ -697,17 +710,24 @@ Independent evidence only: no expected value is derived from the code under test
 
 **New in r2.**
 
-- **T21** Anchor lag: with `retain-heights` smaller than the distance to the latest anchor, pruning stops at the
-  anchored height, and a Q-A/Q-B on-chain proof against the current anchor is still served (I14).
+- **T21** Anchor lag (narrowed in r3): with `retain-heights` smaller than the distance to the latest L1-stable
+  anchor, the anchored version is kept and versions between it and the window are pruned; a state proof (Q-A step 2
+  or 3) against the current anchor is served by any node, and a message proof (Q-B) by nodes that hold that block's
+  message ids. An L1 rollback to the previous anchor still finds its root (I14).
 - **T22** After-commit idempotency: a drained after-commit entry is never cascaded twice, across restart, catch-up and
   replay, with the binding claim key removed (I13).
-- **T23** Largest binding receipts: receipts at exactly 16,384 bytes are accepted and provable as outcomes; one byte
-  more takes `RECEIPT_CAPACITY_EXCEEDED` deterministically on every node.
+- **T23** Largest receipts: binding receipts at exactly 16,384 bytes are accepted and provable as outcomes; one byte
+  more takes `RECEIPT_CAPACITY_EXCEEDED` deterministically on every node. AuthenticatedMap (r3): a batch of 128
+  mutations with 128-byte keys, whose encoded receipt exceeds 16,384 bytes, is refused on every node before any
+  write, and the largest accepted batch is provable as an outcome.
 - **T24** Sustained fan-out after expiry: messages that each insert many window ids (up to the 32-authorization
   case) for longer than the expiry span; the live marker count stays bounded by the ids of one span plus one block's
   budget (I7).
 - **T25** Certificate path: a package with a valid certificate for a different block, or with a different
   `messagesRoot` or count, is rejected (I15).
+- **T26** (r3) `statementDigest` covers `deadlineHeight`: two authorizations that differ only in `deadlineHeight`
+  have different digests, and a statement re-signed with a later deadline is a distinct window id that cannot extend
+  the life of a consumed one.
 
 ## 11. Milestones
 
@@ -718,12 +738,12 @@ format that no longer exists.
 | ID | Scope | Entry gate | Exit criteria |
 |---|---|---|---|
 | M0 | Measurement: T1 baseline, the T15 prefill fixture and harness, MPF cost counters. No behaviour change. | ADR accepted | T1 and T15 baseline recorded with commands and commits |
-| M1 | Entry in place (D1–D3): kernel writer on both pipelines, literal key, new value; wrapper and settings deleted; outcome root folded in (D2); `~ox/root`/`~ox/queue` and `receipts.retention` removed; `BlockMessageRootOnChainVerifier` on the literal key and new value; `MessageProofVerifier` (with the I15 binding), `OutcomeProofVerifier`, `PortableProofBundle`, payments client `outcomes.ts`, console, REST, CLI settings, showcase, devtools, Studio fixtures regenerated | M0; PR #187 merged or folded in | T2–T4, T11 (proofs), T25; I1–I3, I11, I15 |
-| M1b | (split in r2) New on-chain verifiers `BlockOutcomeOnChainVerifier` and `HistoricalStateOnChainVerifier`, with their conformance vectors | M1 | T5, T6, T14 |
+| M1 | Entry in place (D1–D3): kernel writer on both pipelines, literal key, new value; wrapper and settings deleted; outcome root folded in (D2); `~ox/root`/`~ox/queue` and `receipts.retention` removed; `BlockMessageRootOnChainVerifier` on the literal key and new value; `MessageProofVerifier` (with the I15 binding), `OutcomeProofVerifier`, `PortableProofBundle`, payments client `outcomes.ts`, console, REST, CLI settings, showcase, devtools, Studio fixtures regenerated | M0; PR #187 at `5dfe452ab` or later merged or folded in, with T4 and T25 passing against it; PR #188 | T2–T4, T11 (proofs), T25; I1–I3, I11, I15 |
+| M1b | (split in r2) New on-chain verifiers `BlockOutcomeOnChainVerifier` and `HistoricalStateOnChainVerifier` on `acceptedAnchorState`, with their conformance vectors | M1 | T5, T6, T14 |
 | M2 | FMI removed (D4) from OrderedLog, `OrderedLogKernel`, the wrapper and the runtime; `MessageProofPackageV1`, `ProofSubjects`, console, devtools `ObservationQualification*`, showcase catalog, docs; FMI moved into `state-machines/zk` for ZkGate | M1 | T10 (ordered log), T11; I4 for the ordered log |
 | M3a | (split in r2) Envelope rules E1/E2 (D5): builder and every validation path, ingress zero rejection, `max-ttl-seconds > 0` in the consensus profile, bounded dedupe set carried by snapshots | M1; the durable-topic list written from the code | T7, T8, T12; I6, I12, I13 (dedupe set) |
 | M3b | (split in r2) The D6 library helper with its sweep | M3a | T9, T24; I5 |
-| M4 | Stdlib and composition: AuthenticatedMap (receipt → outcome, direct consumption → window), role workflow and domain actor registry (`r/c/` → outcome), composite event bindings (receipt → outcome, claim key removed, receipt cap); `AuthenticatedMapProofBundle`, domain APIs, `AuthenticatedMapAuthorizationCli`, console panels, Studio fixtures, evidence presets | M3b | T10 per machine, T11, T12, T22, T23; I4, I13 |
+| M4 | Stdlib and composition: AuthenticatedMap (receipt → outcome with the receipt cap, direct consumption → window), role workflow and domain actor registry (`r/c/` → outcome), composite event bindings (receipt → outcome, claim key removed, receipt cap); `AuthenticatedMapProofBundle`, domain APIs, `AuthenticatedMapAuthorizationCli`, console panels, Studio fixtures, evidence presets | M3b; `statementDigest` covers `deadlineHeight` (T26) | T10 per machine, T11, T12, T22, T23, T26; I4, I13 |
 | M5 | (narrowed in r2) `asset-payments` intents on D6; domain API intent views, payments client, gateway QA harness. Issuer commands and every index and history stay | M3b, M4 | T10 (payments), T11, T12, T16, T17; I4, I9 |
 | M6 | Storage tiers (D9): `storage.tier` profile, anchor-bounded proof pruning, body pruning, outcome-store and id-index retention, replay-from-snapshot tool, typed tier answers on the history routes, archive status warning; then qualification | M5 | T13, T15 after, T16, T18–T21; I7, I10, I13, I14 |
 
@@ -786,7 +806,7 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
 ## 15. Pinned references
 
 - Yano X `feat/adr-070-compact-proposals-v2` at `2303d7c5a` (all paths unless stated); `origin/main` at `00274933b`
-  (lines marked "on `main`"); PR #187 at `4111b7aac`.
+  (lines marked "on `main`"); PR #187 at `5dfe452ab` (r2 cited `4111b7aac`); PR #188 at `4fbd9a042`.
 - yaci-core `0.5.0-pre16-f57fc88-SNAPSHOT` (`gradle/libs.versions.toml`): `AppMessage.isExpired(long)` read from the
   jar's bytecode.
 - julc stdlib `0.1.0-pre20` (`gradle/libs.versions.toml`): `Builtins.integerToByteString(boolean, long, long)`
@@ -832,3 +852,19 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   - F14 → §11: M1 split into M1 and M1b (the two new on-chain verifiers); M3 split into M3a (E1, E2) and M3b (D6).
   - Not accepted in r2: moving `ap/intent-claim` into the receipt; deferred with Q6.
   - Q2, Q4, Q5, Q6, Q7, Q8 and Q9 marked resolved with the reviewers' answers.
+- **r3** (2026-12-11; responds to the re-review of `bfa78b02d`, triaged by Fable):
+  - D5 E2, I12, T8: a non-durable id stays in the dedupe set until a block with `ts > expiresAt` (whole seconds) is
+    finalized; the millisecond cutoff and the skew term are removed; T8 adds the 60 s boundary case (first inclusion
+    at 100,000 ms, candidate at 160,999 ms, refused).
+  - M1 gate, header, §15: PR #187 pinned at `5dfe452ab` or later (literal key, kernel writer, certificate binding);
+    T4 and T25 pass against it.
+  - D11, T14, §5, M1b: all three on-chain proof paths use `acceptedAnchorState` and are tested with v1 and v2 datums;
+    PR #188 cited for the message-root path.
+  - D9, I14, T21, §3, §5: the pruning floor is the latest L1-stable anchored height, kept as one version in addition
+    to the normal window (not every version since the anchor), so an L1 rollback to the previous anchor still finds
+    its root and a stalled anchor does not grow disk; machine retention floors unchanged; T21 adds the rollback and
+    separates state proofs (any node) from message proofs (nodes holding the block's ids).
+  - D2/§6, T23: AuthenticatedMap follows the binding-receipt rule; a batch whose encoded receipt would exceed 16,384
+    bytes is refused before any write; tested with 128 mutations and 128-byte keys.
+  - D6, T9: buckets numbered densely, `b/<seq>`, head and tail sequence in meta.
+  - D6, M4, new T26: `statementDigest` must cover `deadlineHeight`, checked before M4.
