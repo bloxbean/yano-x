@@ -267,6 +267,94 @@ class AppPeerClientLifecycleTest {
         }
     }
 
+    /** ADR 008.1.1: a full agent queue delays newer messages; it never lets them overtake older ones. */
+    @Test
+    void fullAgentQueueKeepsLaterMessagesBehindEarlierOnes() throws Exception {
+        CapturingTransportFactory factory = new CapturingTransportFactory();
+        AppPeerClient client = client(factory, () -> { });
+        client.agentQueueLimit = 3;
+        try {
+            client.ensureConnected();
+            negotiate(factory);
+            for (int i = 1; i <= 5; i++) {
+                client.enqueue(message(i));
+            }
+            assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(1L, 2L, 3L);
+
+            acknowledge(factory.appMsgAgent, 2);       // the peer took two
+            client.enqueue(message(6));
+            assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(3L, 4L, 5L);
+
+            acknowledge(factory.appMsgAgent, 3);
+            client.keepAliveTick();                    // periodic retry of what was held back
+            assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(6L);
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    /**
+     * ADR-060 D2 with ADR 008.1.1: while ordinary messages are held back behind a full ordinary lane, a consensus
+     * envelope is accepted at once into the agent's priority lane; after a reconnect the replay offers it again,
+     * beside the ordinary messages in their order.
+     */
+    @Test
+    void aConsensusEnvelopeBypassesTheHeldBackOrdinaryLaneAndSurvivesReconnectReplay() throws Exception {
+        CapturingTransportFactory factory = new CapturingTransportFactory();
+        AppPeerClient client = new AppPeerClient(new AppChainConfig.AppPeer("127.0.0.1", 3001), 42,
+                AppMsgSubmissionConfig.builder().chainIds(Set.of("c1")).maxPendingMessages(100)
+                        .maxPendingPriorityMessages(100).maxPendingPriorityBytes(1 << 20)
+                        .priority(message -> AppChainSystemTopics.isPriorityDiffusion(message.getTopic())).build(),
+                null, LOG, factory, () -> { }, () -> { });
+        client.agentQueueLimit = 3;
+        try {
+            client.ensureConnected();
+            negotiate(factory);
+            for (int i = 1; i <= 5; i++) {
+                client.enqueue(message(i));
+            }
+            assertThat(queuedSeqs(factory.appMsgAgent)).as("4 and 5 are held back").containsExactly(1L, 2L, 3L);
+
+            AppMessage prepare = message(100, "~consensus/prepare", "vote".getBytes(StandardCharsets.UTF_8));
+            client.enqueue(prepare);
+            assertThat(factory.appMsgAgent.getPriorityQueueSize()).as("accepted at once, not held back").isOne();
+            assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(1L, 2L, 3L);
+            assertThat(AgentOffer.ordinaryQueueSize(factory.appMsgAgent)).isEqualTo(3);
+
+            reconnect(factory);
+
+            assertThat(factory.appMsgAgent.getPriorityQueueSize()).as("the replay re-offers the envelope").isOne();
+            assertThat(queuedSeqs(factory.appMsgAgent)).as("and the ordinary messages in order")
+                    .containsExactly(1L, 2L, 3L);
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    /** The agent's ordinary lane (the gossip Yaci keeps priority and ordinary lanes apart). */
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<Object, AppMessage> agentQueue(AppMsgSubmissionAgent agent) throws Exception {
+        var field = AppMsgSubmissionAgent.class.getDeclaredField("pendingOrdinary");
+        field.setAccessible(true);
+        return (java.util.Map<Object, AppMessage>) field.get(agent);
+    }
+
+    private static List<Long> queuedSeqs(AppMsgSubmissionAgent agent) throws Exception {
+        synchronized (agent) {
+            return agentQueue(agent).values().stream().map(AppMessage::getSenderSeq).toList();
+        }
+    }
+
+    private static void acknowledge(AppMsgSubmissionAgent agent, int count) throws Exception {
+        synchronized (agent) {
+            var iterator = agentQueue(agent).values().iterator();
+            for (int i = 0; i < count && iterator.hasNext(); i++) {
+                iterator.next();
+                iterator.remove();
+            }
+        }
+    }
+
     @Test
     void shutdownPropagatesTransportCleanupFailureAfterClearingOwnership() {
         CapturingTransportFactory factory = new CapturingTransportFactory();
@@ -321,12 +409,16 @@ class AppPeerClientLifecycleTest {
     }
 
     private static AppMessage message(int sequence, byte[] body) {
+        return message(sequence, "test", body);
+    }
+
+    private static AppMessage message(int sequence, String topic, byte[] body) {
         byte[] id = new byte[32];
         ByteBuffer.wrap(id).putInt(28, sequence);
         return AppMessage.builder()
                 .messageId(id)
                 .chainId("c1")
-                .topic("test")
+                .topic(topic)
                 .sender(new byte[32])
                 .senderSeq(sequence)
                 .expiresAt(System.currentTimeMillis() / 1000 + 600)

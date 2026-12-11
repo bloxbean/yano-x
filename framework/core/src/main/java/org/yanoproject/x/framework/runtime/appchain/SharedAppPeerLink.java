@@ -27,12 +27,21 @@ import java.util.function.Supplier;
  * Messages buffered in a just-abandoned transport follow the same
  * best-effort gossip semantics as a dedicated reconnect: the partial-round
  * re-gossip and catch-up paths recover anything that mattered.
+ * <p>
+ * Order (ADR 008.1.1): the link is one FIFO. New messages, the grace-queue
+ * flush, the hand-off to the shared agent and the drain into a new fallback
+ * all happen under the {@link #replayQueue} monitor, and a message waits behind
+ * every older one still queued, so a later sender-seq never overtakes an
+ * earlier one on this link. Only loss (queue bound, expiry) remains possible. Consensus and anchor envelopes are
+ * the exception (ADR-060 D2): while the shared session is up they go straight to its priority lane and never wait
+ * behind ordinary messages; they carry no sender-seq order.
  */
 final class SharedAppPeerLink implements AppPeerLink {
 
     /** Shared-session outage before a dedicated fallback connection is dialed. */
     static final long DEFAULT_FALLBACK_GRACE_MS = 15_000;
-    private static final int REPLAY_QUEUE_LIMIT = 200;
+    /** As a dedicated link's replay cache (ADR-060 D1): a short outage must not lose the backlog. */
+    private static final int REPLAY_QUEUE_LIMIT = AppPeerClient.REPLAY_QUEUE_LIMIT;
 
     private final SharedAppTransport transport;
     private final String endpointKey;
@@ -41,7 +50,10 @@ final class SharedAppPeerLink implements AppPeerLink {
     private final long fallbackGraceMs;
     private final Logger log;
 
-    /** Messages accepted while neither transport is available (grace window). */
+    /**
+     * The link's FIFO of messages not yet handed to a transport: the grace window, or a full shared queue.
+     * Its monitor also guards every hand-off and {@link #fallback} installation.
+     */
     private final Deque<AppMessage> replayQueue = new ArrayDeque<>();
 
     private volatile long sharedDownSince;
@@ -90,23 +102,55 @@ final class SharedAppPeerLink implements AppPeerLink {
         if (shutdown) {
             return;
         }
-        if (transport.isUp(endpointKey)) {
-            flushReplayToShared();
-            if (transport.enqueue(endpointKey, message)) {
+        synchronized (replayQueue) {
+            if (shutdown) {
                 return;
             }
-            // Session died between the check and the enqueue — fall through.
-        }
-        AppPeerLink current = fallback;
-        if (current != null) {
-            current.enqueue(message);
-            return;
-        }
-        synchronized (replayQueue) {
+            // ADR-060 D2: a consensus or anchor envelope bypasses the FIFO into the shared agent's priority lane while
+            // the session is up; it waits in the FIFO only for the grace window or the fallback.
+            if (AppChainSystemTopics.isPriorityDiffusion(message.getTopic()) && transport.isUp(endpointKey)
+                    && transport.enqueue(endpointKey, message) != AgentOffer.Result.RETRY) {
+                return;
+            }
             if (replayQueue.size() >= REPLAY_QUEUE_LIMIT) {
                 replayQueue.pollFirst();
             }
             replayQueue.addLast(message);
+            pumpLocked();
+        }
+    }
+
+    /**
+     * Hand queued messages, oldest first, to the shared session while it takes them, else to the fallback.
+     * A message the shared agent cannot take yet stays at the head, so nothing newer passes it. Caller owns
+     * the {@link #replayQueue} monitor.
+     */
+    private void pumpLocked() {
+        long now = System.currentTimeMillis() / 1000;
+        while (!replayQueue.isEmpty()) {
+            AppMessage head = replayQueue.peekFirst();
+            if (head.isExpired(now)) {
+                replayQueue.pollFirst();
+                continue;
+            }
+            if (!transport.isUp(endpointKey)) {
+                break;
+            }
+            AgentOffer.Result offered = transport.enqueue(endpointKey, head);
+            if (offered == AgentOffer.Result.RETRY) {
+                if (transport.isUp(endpointKey)) {
+                    return; // full shared queue: retried, in order, on the next enqueue or tick
+                }
+                break; // the session died between the check and the hand-off
+            }
+            replayQueue.pollFirst(); // accepted, or refused for good
+        }
+        AppPeerLink current = fallback;
+        if (current != null) {
+            AppMessage queued;
+            while ((queued = replayQueue.pollFirst()) != null) {
+                current.enqueue(queued);
+            }
         }
     }
 
@@ -146,7 +190,9 @@ final class SharedAppPeerLink implements AppPeerLink {
         if (transport.isUp(endpointKey)) {
             sharedDownSince = 0;
             retireFallback();
-            flushReplayToShared();
+            synchronized (replayQueue) {
+                pumpLocked();
+            }
             return;
         }
         long now = System.currentTimeMillis();
@@ -156,10 +202,22 @@ final class SharedAppPeerLink implements AppPeerLink {
         }
         if (fallback == null && now - sharedDownSince >= fallbackGraceMs) {
             AppPeerLink created = fallbackFactory.get();
-            fallback = created;
+            boolean installed;
+            synchronized (replayQueue) {
+                // Installed and drained in one step: the queued messages reach the fallback before any newer
+                // enqueue can see it.
+                installed = !shutdown && fallback == null;
+                if (installed) {
+                    fallback = created;
+                    pumpLocked();
+                }
+            }
+            if (!installed) {
+                created.shutdown();
+                return;
+            }
             log.info("App peer {}: shared L1 session down for {}s — dialing a dedicated "
                     + "fallback connection", peerId, (now - sharedDownSince) / 1000);
-            drainReplayTo(created);
         }
         AppPeerLink current = fallback;
         if (current != null) {
@@ -193,9 +251,12 @@ final class SharedAppPeerLink implements AppPeerLink {
     }
 
     private void retireFallback() {
-        AppPeerLink current = fallback;
-        if (current != null) {
+        AppPeerLink current;
+        synchronized (replayQueue) {
+            current = fallback;
             fallback = null;
+        }
+        if (current != null) {
             log.info("App peer {}: shared L1 session restored — retiring the dedicated "
                     + "fallback connection", peerId);
             try {
@@ -203,41 +264,6 @@ final class SharedAppPeerLink implements AppPeerLink {
             } catch (Exception e) {
                 log.debug("Fallback shutdown for {} failed: {}", peerId, e.toString());
             }
-        }
-    }
-
-    private void flushReplayToShared() {
-        while (true) {
-            AppMessage queued;
-            synchronized (replayQueue) {
-                queued = replayQueue.pollFirst();
-            }
-            if (queued == null) {
-                return;
-            }
-            long now = System.currentTimeMillis() / 1000;
-            if (queued.isExpired(now)) {
-                continue;
-            }
-            if (!transport.enqueue(endpointKey, queued)) {
-                synchronized (replayQueue) {
-                    replayQueue.addFirst(queued);
-                }
-                return; // shared went down again — keep the rest queued
-            }
-        }
-    }
-
-    private void drainReplayTo(AppPeerLink target) {
-        while (true) {
-            AppMessage queued;
-            synchronized (replayQueue) {
-                queued = replayQueue.pollFirst();
-            }
-            if (queued == null) {
-                return;
-            }
-            target.enqueue(queued);
         }
     }
 }
