@@ -20,7 +20,7 @@ import sys
 CORE = "framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/"
 CLIENT = "sdk/client/src/main/java/org/yanoproject/x/client/MessageProofVerifier.java"
 OUTCOME = "framework/proof-verifier/src/main/java/org/yanoproject/x/framework/proof/OutcomeProofVerifier.java"
-ONCHAIN = "sdk/proof-onchain/src/main/java/org/yanoproject/x/proofs/onchain/BlockMessageRootOnChainVerifier.java"
+ONCHAIN = "sdk/proof-onchain/src/main/java/org/yanoproject/x/proofs/onchain/BlockEntryOnChainLib.java"
 ENTRY_TEST = ":framework:core:test --tests *BlockEntryKernelTest"
 
 MUTATIONS = [
