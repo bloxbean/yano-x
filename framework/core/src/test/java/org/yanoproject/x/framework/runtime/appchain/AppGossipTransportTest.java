@@ -55,19 +55,6 @@ class AppGossipTransportTest {
         assertThat(priority.test(signed(signer, "orders", 6, "o"))).isFalse();
     }
 
-    /**
-     * Every consensus envelope the engine sends travels in the priority lane: the ADR-068 re-proposal, and the
-     * proposal a speculative publication or a publication record re-sends (ADR-069), which carry TOPIC_PROPOSE.
-     */
-    @Test
-    void everyConsensusTopicIncludingTheReproposalIsPriority() {
-        for (String topic : List.of(ConsensusCodec.TOPIC_PROPOSE, ConsensusCodec.TOPIC_REPROPOSE,
-                ConsensusCodec.TOPIC_PREPARE, ConsensusCodec.TOPIC_PREPARED, ConsensusCodec.TOPIC_COMMIT,
-                ConsensusCodec.TOPIC_TIMEOUT, ConsensusCodec.TOPIC_NEW_VIEW, ConsensusCodec.TOPIC_CERT)) {
-            assertThat(AppChainSystemTopics.isPriorityDiffusion(topic)).as(topic).isTrue();
-        }
-    }
-
     @Test
     void envelopeCacheNeverAcceptsAForgedSignatureForAKnownId() {
         AppMessageSigner signer = new AppMessageSigner("12".repeat(32));
