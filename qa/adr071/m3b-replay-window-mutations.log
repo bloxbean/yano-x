@@ -1,0 +1,18 @@
+I5   KILLED        insert admits an expired statement  [:framework:api:test --tests *ReplayWindowTest]
+I5   KILLED        insert admits expiry = now - 1 (off by one)  [:framework:api:test --tests *ReplayWindowTest]
+I5   KILLED        the sweep deletes a bucket whose maxExpiry equals now  [:framework:api:test --tests *ReplayWindowTest]
+I5   KILLED        the sweep ignores maxExpiry  [:framework:api:test --tests *ReplayWindowTest :framework:api:test --tests *ReplayWindowFanOutTest]
+I5   KILLED        insert ignores a marker from an earlier insert  [:framework:api:test --tests *ReplayWindowTest :state-machines:stdlib-contracts:test --tests *ReplayWindowStatementIdTest]
+I5   KILLED        the read-only check ignores the marker  [:framework:api:test --tests *ReplayWindowTest :state-machines:stdlib-contracts:test --tests *ReplayWindowStatementIdTest]
+I5   KILLED        the read-only check admits an expired statement  [:framework:api:test --tests *ReplayWindowTest :state-machines:stdlib-contracts:test --tests *ReplayWindowStatementIdTest]
+T9   KILLED        TIME_MS and HEIGHT read the wrong header field  [:framework:api:test --tests *ReplayWindowTest]
+T9   KILLED        the budget ignores ids inserted in this block  [:framework:api:test --tests *ReplayWindowTest :framework:api:test --tests *ReplayWindowFanOutTest]
+T9   KILLED        the budget has no floor of 64  [:framework:api:test --tests *ReplayWindowTest]
+T9   KILLED        a partial sweep restarts its bucket instead of resuming  [:framework:api:test --tests *ReplayWindowTest]
+T9   KILLED        a partially swept bucket is deleted  [:framework:api:test --tests *ReplayWindowTest]
+T9   KILLED        markers are not deleted by the sweep  [:framework:api:test --tests *ReplayWindowTest :framework:api:test --tests *ReplayWindowFanOutTest]
+T9   KILLED        a block that inserts nothing still writes a bucket  [:framework:api:test --tests *ReplayWindowTest]
+T9   KILLED        the meta is never written  [:framework:api:test --tests *ReplayWindowTest :framework:api:test --tests *ReplayWindowFanOutTest]
+
+15 of 15 mutations killed by their tests
+exit 0
