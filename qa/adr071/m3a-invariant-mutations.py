@@ -8,7 +8,9 @@ mutation whose tests still pass is reported as SURVIVED. Run from the repository
 
 The edit must match exactly once, so a refactoring that moves the rule makes the script fail loudly.
 
-Not listed: the leader's own E1/E2 check before it re-proposes a prepared value. That value was judged by the same
+Not listed: the iterator status check in the dedupe prune (a RocksDB iterator error cannot be injected from a test)
+and the generation lease around the ingress tip read (a stop racing a read is not reproducible deterministically).
+Also not listed: the leader's own E1/E2 check before it re-proposes a prepared value. That value was judged by the same
 rules, at the same tip and the same timestamp, when it was first voted, so removing the leader-side check changes no
 verdict; the follower's re-proposal check is mutated below.
 The recorded run is m3a-invariant-mutations.log.
@@ -25,12 +27,17 @@ RUNTIME = CORE + "AppLedgerRuntime.java"
 PROFILE = "framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/AppChainConsensusProfile.java"
 COMMITMENT = "framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/AppChainConsensusProfileCommitment.java"
 CONFIG = "framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/AppChainConfig.java"
+MANAGER = CORE + "AppLedgerManager.java"
+GLOBALS = "framework/rest/src/main/java/org/yanoproject/x/framework/rest/AppChainGlobals.java"
 
 UNIT = ":framework:core:test --tests *EnvelopeExpiryTest"
 ENGINE_TESTS = ":framework:core:test --tests *EnvelopeExpiryEngineTest"
 INGRESS = ":framework:core:test --tests *EnvelopeExpiryIngressTest"
 PROFILE_TEST = ":framework:api:test --tests *AppChainConsensusProfileCommitmentTest"
 CONFIG_TEST = ":framework:config:test --tests *AppChainConfigParserTest"
+GLOBALS_TEST = ":framework:rest:test --tests *AppChainGlobalsTest"
+SHORT_TTL_CLUSTER = (":framework:cardano:integrationTest --tests "
+                     "*AppChainIdleViewIntegrationTest.shortTtlChainReachesQuorumAndCarriesLocalSubmissions")
 
 MUTATIONS = [
     # E1 itself (T7)
@@ -45,12 +52,18 @@ MUTATIONS = [
      "        return expiresAt - ts <= maxTtlSeconds ? Verdict.ADMITTED : Verdict.TOO_FAR;",
      "        return expiresAt * 1000 - blockTimestampMs <= maxTtlSeconds * 1000 ? Verdict.ADMITTED : Verdict.TOO_FAR;",
      UNIT),
+    ("I12", "expiresAt = 0 admitted in block second 0", EXPIRY,
+     "        if (expiresAt == 0) {\n            return Verdict.EXPIRED;\n        }\n", "", UNIT),
     ("I12", "durable topics are not exempt", EXPIRY,
      "        if (durable(message.getTopic())) {\n            return Verdict.ADMITTED;\n        }\n", "", UNIT),
     # E1 in every path (T7, I12)
     ("I12", "E1 not applied on the validation paths (fresh votes, re-proposals, catch-up)", ENGINE,
      "            if (!EnvelopeExpiry.admits(message, block.timestamp(), maxTtlSeconds)) {",
      "            if (false) {", ENGINE_TESTS),
+    ("I12", "an envelope too far ahead takes a candidate slot", ENGINE,
+     "                blockBytes, message -> !awaitsMembership(message, candidateHeight)\n"
+     "                        && EnvelopeExpiry.judge(message, blockTime, maxTtlSeconds) != EnvelopeExpiry.Verdict.TOO_FAR);",
+     "                blockBytes, message -> !awaitsMembership(message, candidateHeight));", ENGINE_TESTS),
     ("I12", "the builder ignores E1 (selects envelopes expired or too far at the candidate's time)", ENGINE,
      "                    && expiry == EnvelopeExpiry.Verdict.ADMITTED\n", "", ENGINE_TESTS),
     # I6: the rule reads header fields, never a clock
@@ -102,6 +115,25 @@ MUTATIONS = [
      CONFIG_TEST),
     ("T7", "default-ttl-seconds may exceed max-ttl-seconds (own messages never carried)", CONFIG,
      "        if (defaultTtlSeconds > maxTtlSeconds)\n", "        if (false)\n", CONFIG_TEST),
+    ("T7", "local TTLs are stamped without the forward-skew headroom", RUNTIME,
+     "        return stampingClock.getAsLong() / 1000 + Math.min(ttlSeconds, localTtlCapSeconds());",
+     "        return stampingClock.getAsLong() / 1000 + ttlSeconds;", SHORT_TTL_CLUSTER),
+    ("T7", "the local cap ignores the forward skew", RUNTIME,
+     "        return Math.max(1L, config.maxTtlSeconds() - skewSeconds);",
+     "        return Math.max(1L, config.maxTtlSeconds());", INGRESS),
+    ("T7", "ingress admits an envelope that expired before the tip", RUNTIME,
+     "        if (!AppChainSystemTopics.isDiffusionOnly(topic) && message.getExpiresAt() < committedTipSeconds()) {",
+     "        if (false) {", INGRESS),
+    ("T7", "a local submission that expires before the tip is pooled", RUNTIME,
+     "                    && expiresAt < committedTipSecondsWithinGeneration()) {",
+     "                    && false) {", INGRESS),
+    ("T7", "shared ingress adds max-ttl-seconds to now (overflows)", MANAGER,
+     "        if (message.getExpiresAt() - now > config.maxTtlSeconds()) {",
+     "        if (message.getExpiresAt() > now + config.maxTtlSeconds()) {", INGRESS),
+    ("T7", "the default TTL is projected when not configured", GLOBALS,
+     "        appChainDefaultTtlSeconds.ifPresent(v -> globals.put(AppChainPropertyKeys.DEFAULT_TTL_SECONDS, v));",
+     "        globals.put(AppChainPropertyKeys.DEFAULT_TTL_SECONDS, appChainDefaultTtlSeconds.orElse(600L));",
+     GLOBALS_TEST),
 ]
 
 
