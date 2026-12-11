@@ -29,6 +29,7 @@ HISTORICAL_VALIDATOR = ONCHAIN + "HistoricalStateAnchorValidator.java"
 T5 = ":sdk:proof-onchain:test --tests *BlockOutcomeOnChainVerifierTest"
 T6 = ":sdk:proof-onchain:test --tests *HistoricalStateOnChainVerifierTest"
 MESSAGE = ":sdk:proof-onchain:test --tests *BlockMessageRoot*"
+ENTRY = ":sdk:proof-onchain:test --tests *EntryDecodingVectorsTest"
 ALL = ":sdk:proof-onchain:test --tests *BlockOutcomeOnChainVerifierTest --tests *HistoricalStateOnChainVerifierTest"
 
 MUTATIONS = [
@@ -44,6 +45,21 @@ MUTATIONS = [
     ("D1", "the decoder reads outcomesRoot from the wrong offset", LIB,
      "Builtins.sliceByteString(messageCount.next() + 2, 32, value);",
      "Builtins.sliceByteString(messageCount.next(), 32, value);", T5),
+    ("D2", "the decoder accepts an outcome count above 1,048,576", LIB,
+     "|| outcomeCount.value().compareTo(BigInteger.valueOf(MAX_OUTCOMES)) > 0) {",
+     "|| outcomeCount.value().signum() < 0) {", ENTRY),
+    ("D2", "the decoder refuses an outcome count of exactly 1,048,576", LIB,
+     "|| outcomeCount.value().compareTo(BigInteger.valueOf(MAX_OUTCOMES)) > 0) {",
+     "|| outcomeCount.value().compareTo(BigInteger.valueOf(MAX_OUTCOMES - 1)) > 0) {", ENTRY),
+    ("D2", "the decoder accepts a non-zero outcomes root with no outcomes", LIB,
+     "        if (outcomeCount.value().signum() == 0\n                && !Builtins.equalsByteString(outcomesRoot,",
+     "        if (outcomeCount.value().signum() < 0\n                && !Builtins.equalsByteString(outcomesRoot,", ENTRY),
+    ("D1", "the decoder accepts a message count above 10,000", LIB,
+     "        if (messageCount.value().compareTo(BigInteger.valueOf(MAX_MESSAGES)) > 0\n",
+     "        if (messageCount.value().signum() < 0\n", ENTRY),
+    ("D1", "the decoder refuses a message count of exactly 10,000", LIB,
+     "        if (messageCount.value().compareTo(BigInteger.valueOf(MAX_MESSAGES)) > 0\n",
+     "        if (messageCount.value().compareTo(BigInteger.valueOf(MAX_MESSAGES - 1)) > 0\n", ENTRY),
     ("T5", "the outcome verifier ignores the expected source", OUTCOME,
      "        return Builtins.equalsByteString(claim.source(), expectedSource)\n                && ",
      "        return ", T5),

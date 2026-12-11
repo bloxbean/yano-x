@@ -18,6 +18,10 @@ import java.math.BigInteger;
 @OnchainLibrary
 public final class BlockEntryOnChainLib {
     public static final long MAX_HEIGHT = 9223372036854775807L;
+    /** The largest message count of an entry, as {@code AppChainConfig.MAX_BLOCK_MESSAGES}. */
+    public static final long MAX_MESSAGES = 10000;
+    /** The largest outcome count of an entry, as {@code OutcomeKeys.MAX_OUTCOMES_PER_BLOCK}. */
+    public static final long MAX_OUTCOMES = 1048576;
     /** ASCII {@code ~yano/finalized-block-messages/v1/block/}: the entry namespace followed by {@code block/}. */
     static final byte[] ENTRY_KEY_PREFIX = new byte[] {
             0x7e, 0x79, 0x61, 0x6e, 0x6f, 0x2f, 0x66, 0x69, 0x6e, 0x61, 0x6c, 0x69,
@@ -59,7 +63,9 @@ public final class BlockEntryOnChainLib {
 
     /**
      * Decodes a canonical entry: a 7-item array of version 1, three 32-byte strings at positions 1, 3 and 6 and
-     * unsigned integers at 2, 4 and 5, with nothing after it.
+     * unsigned integers at 2, 4 and 5, with nothing after it. As the Java {@code BlockRecord} and the payments client,
+     * it refuses a message count above {@link #MAX_MESSAGES}, an outcome count above {@link #MAX_OUTCOMES}, and an
+     * outcome count of zero with an outcomes root other than 32 zero bytes.
      */
     public static Entry decode(byte[] value) {
         long length = Builtins.lengthOfByteString(value);
@@ -80,6 +86,14 @@ public final class BlockEntryOnChainLib {
                 || timestamp.value().signum() < 0
                 || !digestAt(value, timestamp.next())
                 || timestamp.next() + 34 != length) {
+            return invalid();
+        }
+        if (messageCount.value().compareTo(BigInteger.valueOf(MAX_MESSAGES)) > 0
+                || outcomeCount.value().compareTo(BigInteger.valueOf(MAX_OUTCOMES)) > 0) {
+            return invalid();
+        }
+        if (outcomeCount.value().signum() == 0
+                && !Builtins.equalsByteString(outcomesRoot, Builtins.integerToByteString(true, 32, 0))) {
             return invalid();
         }
         return new Entry(messagesRoot, messageCount.value(), outcomesRoot, outcomeCount.value(), timestamp.value(),

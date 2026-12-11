@@ -15,6 +15,10 @@ side 0 = left, 1 = right, 2 = pass-through (empty sibling).
 
 Historical vectors: stateRoot(H) is a one-leaf MPF holding an account key; entry(H+1) carries it as parentStateRoot;
 the anchored root is a one-leaf MPF holding entry(H+1).
+
+Entry vectors: entries at the bounds of the decoder's rules (message count at most 10,000, outcome count at most
+1,048,576, a zero outcome count only with 32 zero bytes as the outcomes root), each under a one-leaf anchored root,
+with "accept" saying whether every reader (Java, the payments client, the julc decoder) must decode it.
 """
 import hashlib
 import json
@@ -168,6 +172,41 @@ def historical_vector(height):
     }
 
 
+def entry_vector(name, message_count, outcomes_root, outcome_count, accept):
+    height = 77
+    messages_root = blake(b"adr071-entry-message-%s" % name.encode())
+    parent = blake(b"adr071-entry-parent-%s" % name.encode())
+    value = entry(messages_root, message_count, outcomes_root, outcome_count, 1_700_000_077_000, parent)
+    key = entry_key(height)
+    return {
+        "name": name,
+        "accept": accept,
+        "height": height,
+        "messagesRoot": messages_root.hex(),
+        "messageCount": message_count,
+        "parentStateRoot": parent.hex(),
+        "entryKey": key.hex(),
+        "entry": value.hex(),
+        "leafSuffix": leaf_suffix(key).hex(),
+        "anchoredRoot": single_leaf_mpf_root(key, value).hex(),
+    }
+
+
+def entry_vectors():
+    zero = bytes(32)
+    some = blake(b"adr071-entry-outcomes-root")
+    nonzero_last = bytes(31) + b"\x01"
+    return [
+        entry_vector("no-outcomes-zero-root", 1, zero, 0, True),
+        entry_vector("no-outcomes-nonzero-root", 1, nonzero_last, 0, False),
+        entry_vector("no-outcomes-random-root", 1, some, 0, False),
+        entry_vector("outcomes-at-limit", 1, some, 1_048_576, True),
+        entry_vector("outcomes-over-limit", 1, some, 1_048_577, False),
+        entry_vector("messages-at-limit", 10_000, zero, 0, True),
+        entry_vector("messages-over-limit", 10_001, zero, 0, False),
+    ]
+
+
 def main():
     outcomes = []
     heights = (1, 23, 24, 255, 256, 65535, 65536, 1 << 32)
@@ -175,8 +214,8 @@ def main():
         outcomes.append(outcome_vector(heights[i], count))
     outcomes.append(outcome_vector((1 << 63) - 1, 1, big_body=True))
     historical = [historical_vector(h) for h in (0, 1, 23, 255, 1 << 32, (1 << 63) - 2)]
-    print(json.dumps({"schema": "adr071-onchain-vectors-v1", "outcomes": outcomes, "historical": historical},
-                     indent=1))
+    print(json.dumps({"schema": "adr071-onchain-vectors-v1", "outcomes": outcomes, "historical": historical,
+                      "entries": entry_vectors()}, indent=1))
 
 
 if __name__ == "__main__":
