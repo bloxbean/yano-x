@@ -863,6 +863,8 @@ public final class AppChainEngine implements AutoCloseable {
      * bytes, serialized once per round) for intake's early echo drop. Diagnostics-grade: a failure publishes nothing.
      */
     private void publishEchoSnapshot() {
+        // A round discarded mid-task can drop one echo until the task ends: harmless, as locked proposals are
+        // re-gossiped every tick.
         try {
             PendingRound round = pendingRound;
             if (round != echoRound) {
