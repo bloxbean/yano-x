@@ -19,6 +19,7 @@ import org.yanoproject.x.framework.api.appchain.effects.FxKeys;
 import org.yanoproject.x.framework.api.appchain.effects.FxResultBody;
 import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
+import org.yanoproject.x.framework.api.appchain.transition.FinalizedBlockMessageRootIndexedStateMachine;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -150,6 +151,7 @@ final class FxKernel {
                 observationSession.advance(machine, machineWriter, rejectingEffects);
             }
             machine.apply(context, machineWriter, rejectingEffects, observations);
+            indexFrameworkState(machine, context, state);
             return Result.NONE;
         }
 
@@ -225,6 +227,7 @@ final class FxKernel {
         }
 
         machine.apply(context, machineWriter, emitter, observations);
+        indexFrameworkState(machine, context, state);
 
         // 4. Commitment leaves.
         byte[] effectsRoot = null;
@@ -323,6 +326,14 @@ final class FxKernel {
 
     private static long positionKey(long height, int ordinal) {
         return (height << 20) | (ordinal & 0xFFFFF); // ordinal < max-per-block << 2^20
+    }
+
+    /** Framework-owned index records live under {@code ~yano/} and are written past the application guard. */
+    private static void indexFrameworkState(AppStateMachine machine, AppBlockExecutionContext context,
+                                            AppStateWriter state) {
+        if (machine instanceof FinalizedBlockMessageRootIndexedStateMachine indexed) {
+            indexed.indexBlock(context, state);
+        }
     }
 
     private AppStateWriter guardedWriter(AppStateWriter state, boolean strict) {

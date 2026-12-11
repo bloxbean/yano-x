@@ -99,7 +99,7 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
                         "maximumWritesPerBlock", config.enabled() ? "1" : "0",
                         "retentionProfile", config.retentionProfile(),
                         "keyNamespace", FinalizedBlockMessageRootIndex.LOGICAL_NAMESPACE,
-                        "keyDerivation", "sha256(namespace || block/ || uint64-be height)"),
+                        "keyDerivation", "namespace || block/ || uint64-be height"),
                 AppCapabilityManifest.Origin.LAUNCHER_ENABLED));
         return config.enabled() ? manifest.withProofSubject(
                 new AppCapabilityManifest.ProofSubject(
@@ -121,14 +121,12 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
     public void apply(AppBlockExecutionContext context, AppStateWriter writer,
                       AppEffectEmitter effects) {
         delegate.apply(context, writer, effects);
-        index(context, writer, effects);
     }
 
     @Override
     public void apply(AppBlockExecutionContext context, AppStateWriter writer,
                       AppEffectEmitter effects, AppObservationEmitter observations) {
         delegate.apply(context, writer, effects, observations);
-        index(context, writer, effects);
     }
 
     @Override
@@ -145,8 +143,12 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
         delegate.onObservationResult(context, result, writer, effects, observations);
     }
 
-    private void index(AppBlockExecutionContext context, AppStateWriter writer,
-                       AppEffectEmitter effects) {
+    /**
+     * Writes this block's record and, at height 1, the profile record. The framework kernel calls this after the
+     * application transition with the framework state writer: the keys sit under the reserved {@code ~yano/}
+     * prefix, which the application state writer refuses.
+     */
+    public void indexBlock(AppBlockExecutionContext context, AppStateWriter writer) {
         if (!config.enabled()) return;
         if (context.block().height() == 1) {
             if (writer.get(FinalizedBlockMessageRootIndex.CONFIG_KEY).isPresent()) {
@@ -160,7 +162,8 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
         if (writer.get(key).isPresent()) {
             throw new IllegalStateException("finalized block-message height already exists");
         }
-        TransitionPlans.commit(FinalizedBlockMessageRootIndex.plan(context, config), writer, effects);
+        TransitionPlans.commit(FinalizedBlockMessageRootIndex.plan(context, config), writer,
+                AppEffectEmitter.rejecting("the finalized block-message index emits no effects"));
     }
 
     @Override public void onEffectResult(AppBlockExecutionContext context, EffectResult result,

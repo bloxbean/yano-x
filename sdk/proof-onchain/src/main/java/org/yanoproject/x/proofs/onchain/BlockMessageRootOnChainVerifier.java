@@ -12,8 +12,12 @@ public final class BlockMessageRootOnChainVerifier {
     public static final long MAX_MESSAGES = 10000;
     public static final long MAX_PATH_DEPTH = 14;
     public static final long MAX_HEIGHT = 9223372036854775807L;
-    /** Reserved index namespace followed by {@code block/}, as in {@code FinalizedBlockMessageRootIndex}. */
-    static final byte[] BLOCK_KEY_PREFIX = "~yano/finalized-block-messages/v1/block/".getBytes();
+    /** ASCII {@code ~yano/finalized-block-messages/v1/block/}: the index namespace followed by {@code block/}. */
+    static final byte[] BLOCK_KEY_PREFIX = new byte[] {
+            0x7e, 0x79, 0x61, 0x6e, 0x6f, 0x2f, 0x66, 0x69, 0x6e, 0x61, 0x6c, 0x69,
+            0x7a, 0x65, 0x64, 0x2d, 0x62, 0x6c, 0x6f, 0x63, 0x6b, 0x2d, 0x6d, 0x65,
+            0x73, 0x73, 0x61, 0x67, 0x65, 0x73, 0x2f, 0x76, 0x31, 0x2f, 0x62, 0x6c,
+            0x6f, 0x63, 0x6b, 0x2f};
 
     public record Claim(MpfOnChainVerifier.Proof blockRecordProof, BigInteger expectedHeight,
                         byte[] messageId, BigInteger messageIndex,
@@ -66,10 +70,9 @@ public final class BlockMessageRootOnChainVerifier {
         return valid && width == 1 && Builtins.equalsByteString(node, record.messagesRoot());
     }
 
-    /** Block-record key for {@code height}: SHA-256(namespace || "block/" || uint64-be height). */
+    /** Reserved block-record key for {@code height}: namespace || "block/" || uint64-be height. */
     public static byte[] blockKey(BigInteger height) {
-        return Builtins.sha2_256(Builtins.appendByteString(BLOCK_KEY_PREFIX,
-                Builtins.integerToByteString(true, 8, height)));
+        return Builtins.appendByteString(BLOCK_KEY_PREFIX, Builtins.integerToByteString(true, 8, height));
     }
 
     private static BlockRecord decodeRecord(byte[] value) {

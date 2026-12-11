@@ -60,6 +60,19 @@ class BlockMessageRootOnChainVerifierTest extends ContractTest {
     }
 
     @Test
+    void compiledVerifierRejectsHeightsOutsideTheKeyRange() {
+        JulcEval eval = JulcEval.forClass(BlockMessageRootOnChainVerifier.class);
+        byte[] messageId = filled(7);
+        byte[] key = FinalizedBlockMessageRootIndex.blockKey(9);
+        byte[] value = new FinalizedBlockMessageRootIndex.BlockRecord(9, messageId, 1).canonicalBytes();
+        byte[] root = singleLeafRoot(key, value);
+        for (BigInteger height : List.of(BigInteger.ZERO, BigInteger.ONE.shiftLeft(63))) {
+            assertThat(eval.call("verifyAtRoot", claimData(key, value, leafSuffix(key), height, messageId,
+                    0, 1, List.of()), root).asBoolean()).as("height %s", height).isFalse();
+        }
+    }
+
+    @Test
     void blockRecordMustSitAtTheHeightKey() {
         byte[] messageId = filled(7);
         byte[] value = new FinalizedBlockMessageRootIndex.BlockRecord(
@@ -132,6 +145,11 @@ class BlockMessageRootOnChainVerifierTest extends ContractTest {
     }
 
     private static PlutusData claimData(byte[] key, byte[] value, byte[] suffix, long height,
+                                        byte[] messageId, long index, long count, List<PlutusData> siblings) {
+        return claimData(key, value, suffix, BigInteger.valueOf(height), messageId, index, count, siblings);
+    }
+
+    private static PlutusData claimData(byte[] key, byte[] value, byte[] suffix, BigInteger height,
                                         byte[] messageId, long index, long count, List<PlutusData> siblings) {
         PlutusData proof = PlutusData.constr(0, PlutusData.bytes(key), PlutusData.bytes(value),
                 PlutusData.bytes(suffix), PlutusData.list());
