@@ -319,7 +319,7 @@ block-hash MMR or a second accumulator tree (excluded by the maintainer).
 
 - `FinalizedMessageIndexedStateMachine` and its three settings (`machines.finalized-message-index.*`) are deleted,
   with its wiring in `core/AppLedgerRuntime.java` (`:642` identity, `:733`, `:751`, `:1179-1192`).
-- `OrderedLogStateMachine` and `OrderedLogKernel` write no per-message key. The ordered log's state is its tip; each
+- `OrderedLogStateMachine` and `OrderedLogKernel` write no state: no per-message key and no tip key (r4.1). Each
   message's finality is the entry plus the message path, and its content is the block. The `ordered-log` event the
   kernel emits is unchanged.
 - `MessageProofPackageV1` drops `stateRecordProof`; `MessageProofVerifier` drops the `directRecorded` result;
@@ -566,7 +566,7 @@ contract can act on an application fact.
 
 | Machine | Per-event keys that go | Bounded replacement | Affected tools, SDK, on-chain |
 |---|---|---|---|
-| OrderedLog (standalone and kernel) | FMI record and tip writes | entry + message path (Q-B); tip only | `MessageProofVerifier`, `MessageProofPackageV1`, `ProofSubjects`, console `verification.ts`, showcase catalog and `showcase.sh`, devtools `ObservationQualificationConfig` / `ObservationQualificationMembership`, Studio fixtures |
+| OrderedLog (standalone and kernel) | FMI record and tip writes | entry + message path (Q-B); no state of its own (r4.1) | `MessageProofVerifier`, `MessageProofPackageV1`, `ProofSubjects`, console `verification.ts`, showcase catalog and `showcase.sh`, devtools `ObservationQualificationConfig` / `ObservationQualificationMembership`, Studio fixtures |
 | AuthenticatedMap | `receiptKey(msgId)` | receipt as outcome record (`source = authenticated-map`, `lookupKey = msgId`); replay guard is D5 (the envelope id cannot finalize twice). Receipt size (r3) follows the binding-receipt rule: a batch whose encoded receipt would exceed 16,384 bytes (`OutcomeKeys.MAX_BODY_BYTES`) is refused deterministically before any write; with `MAX_BATCH_ITEMS` = 128 and `MAX_APPLICATION_KEY_BYTES` = 128 (`AuthenticatedMapContract.java:56-58`) such batches exist (T23) | `AuthenticatedMapProofBundle` (receipt fact → outcome proof), `AuthenticatedMapDomainApi` receipt query, console panels, Studio fixtures |
 | AuthenticatedMap with direct authorizations | `directConsumptionKey(actor, authId)` | D6 window, `HEIGHT` domain, id = `statementDigest`, expiry = `deadlineHeight`; the `DirectConsumptionV1` fact becomes an outcome record | `AuthenticatedMapProofBundle` direct-consumption fact, `AuthenticatedMapAuthorizationCli` |
 | AuthenticatedMap approvals | none (`approvalConsumptionKey` stays: one per approval proposal, governance rate) | — | — |
@@ -886,3 +886,5 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   - §5 Q-A step 2: the `entry(H+1)` path is generated from the trie version of the trusted root used, not the tip;
     the serving wording is corrected; T6 adds the anchor-generated versus tip-generated pair.
   - Notation lines wrapped to 120 characters.
+- **r4.1** (2026-12-12; text alignment with M2, after acceptance): D4 and §6 say the ordered log writes no state; the
+  tip key goes with the per-message records.
