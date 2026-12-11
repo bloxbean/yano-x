@@ -3,6 +3,7 @@ package org.yanoproject.x.client;
 import com.bloxbean.cardano.client.crypto.config.CryptoConfiguration;
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
+import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.evidence.EvidenceBundle;
 import org.yanoproject.x.framework.api.appchain.evidence.EvidenceVerifier;
 import org.yanoproject.x.framework.api.appchain.evidence.MessageInclusionProof;
@@ -93,13 +94,14 @@ public final class MessageProofVerifier {
 
     /**
      * Certificate evidence counts only for the block the inclusion proof names: the evidence's first block, which
-     * carries the message, must have the proof's height, messages root and message count.
+     * carries the message, must have the proof's block hash, height, messages root and message count.
      */
     private static boolean evidenceCoversProvenBlock(EvidenceBundle evidence, MessageProofPackageV1 bundle) {
         MessageInclusionProof inclusion = bundle.messageInclusionProof();
         AppBlock block = evidence.blocks().getFirst();
         return evidence.chainId().equals(inclusion.chainId())
                 && HexFormat.of().formatHex(bundle.messageId()).equals(evidence.messageIdHex())
+                && Arrays.equals(AppBlockCodec.blockHash(block), inclusion.blockHash())
                 && block.height() == inclusion.blockHeight()
                 && block.messages().size() == inclusion.leafCount()
                 && Arrays.equals(block.messagesRoot(), inclusion.messagesRoot());

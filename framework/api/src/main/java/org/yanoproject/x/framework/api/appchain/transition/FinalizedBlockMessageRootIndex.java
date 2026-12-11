@@ -27,7 +27,7 @@ public final class FinalizedBlockMessageRootIndex {
     public static final String PRIMARY_RETENTION = "primary";
     private static final byte[] NAMESPACE = LOGICAL_NAMESPACE.getBytes(StandardCharsets.US_ASCII);
     private static final byte[] BLOCK_PREFIX = "block/".getBytes(StandardCharsets.US_ASCII);
-    public static final byte[] CONFIG_KEY = key("config".getBytes(StandardCharsets.US_ASCII));
+    private static final byte[] CONFIG_KEY = key("config".getBytes(StandardCharsets.US_ASCII));
 
     /** Immutable application-profile selection, including explicit disablement. */
     public record Config(boolean enabled, int maxMessagesPerBlock, String retentionProfile) {
@@ -99,6 +99,11 @@ public final class FinalizedBlockMessageRootIndex {
                 block.height(), block.messagesRoot(), block.messages().size());
         return TransitionPlan.mutations(List.of(
                 StateMutation.put(blockKey(block.height()), record.canonicalBytes())));
+    }
+
+    /** Reserved profile-record key: namespace || "config". Returns a copy. */
+    public static byte[] configKey() {
+        return CONFIG_KEY.clone();
     }
 
     /** Physical reserved key: namespace || "block/" || uint64-be height, under the reserved {@code ~yano/} prefix. */

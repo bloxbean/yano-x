@@ -188,10 +188,10 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
     public void indexBlock(AppBlockExecutionContext context, AppStateWriter writer) {
         if (!config.enabled()) return;
         if (context.block().height() == 1) {
-            if (writer.get(FinalizedBlockMessageRootIndex.CONFIG_KEY).isPresent()) {
+            if (writer.get(FinalizedBlockMessageRootIndex.configKey()).isPresent()) {
                 throw new IllegalStateException("finalized block-message config already exists");
             }
-            writer.put(FinalizedBlockMessageRootIndex.CONFIG_KEY, config.canonicalBytes());
+            writer.put(FinalizedBlockMessageRootIndex.configKey(), config.canonicalBytes());
         } else {
             verifyConfig(writer);
         }
@@ -212,7 +212,7 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
     }
 
     private void verifyConfig(AppStateReader state) {
-        byte[] retained = state.get(FinalizedBlockMessageRootIndex.CONFIG_KEY).orElseThrow(() ->
+        byte[] retained = state.get(FinalizedBlockMessageRootIndex.configKey()).orElseThrow(() ->
                 new IllegalStateException("finalized block-message config is absent"));
         if (!MessageDigest.isEqual(retained, config.canonicalBytes())) {
             throw new IllegalStateException("finalized block-message config is incompatible");
