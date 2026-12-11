@@ -1,10 +1,11 @@
 # ADR-069 — Pipelined block execution: build the next block while members verify this one
 
-- **Status:** Proposed (2026-12-10, r8). r2 answers the r1 review and r3 the r2 review (Fable decides, ready for
-  PR at r2; Codex). r4 records D2c, M1's entry task, done on the merged engine, and r5 answers its review. r6
-  records M1 as built (branch `feat/adr-069-m1`) and its review. r7 records M2 as built (branch
-  `feat/adr-069-m2`) and its review. r8 records M3 as built (branch `feat/adr-069-m3`) and its review; see the
-  revision history.
+- **Status:** Withdrawn (2026-12-11, r10) after measurement. Implementation PRs #175, #176 and #177 closed.
+  - Before r10 (kept as the record): Proposed (2026-12-10, r8). r2 answers the r1 review and r3 the r2 review
+    (Fable decides, ready for PR at r2; Codex). r4 records D2c, M1's entry task, done on the merged engine, and r5
+    answers its review. r6 records M1 as built (branch `feat/adr-069-m1`) and its review. r7 records M2 as built
+    (branch `feat/adr-069-m2`) and its review. r8 records M3 as built (branch `feat/adr-069-m3`) and its review.
+    r9 adds the `fast-commit` start barrier. See the revision history.
 - **Prerequisites.** Every one of these must be merged before M2 starts (M1's entry gate lists them again):
   - #144: no commit after a timeout.
   - #145: run a follower's view timer only while work is pending.
@@ -37,6 +38,56 @@
   069 is unused in both repositories, in every open pull request and in every remote branch (checked 2026-12-10).
 - **Risk:** high. It changes when a node executes a block and on which state. It changes no wire message, block
   header, block hash, vote, certificate, state root, consensus context, genesis or anchor datum.
+
+## Outcome (r10): measured and withdrawn
+
+WAN run 7 measured M1–M3 against `off` and found no setting in which `leader` was faster. The decision is
+withdrawn; the rest of this ADR is kept unchanged as the record of what was designed and built.
+
+**Evidence.** Run-7 harness `wan7/` (`STATUS.md`, `console/*-steps.log`, `console/*-sustain.log`, the `run-*/pilot-*`
+directories) and `yano-x-drill-evidence/m4a/wan-cluster/run7/`. Every phase below ran the third run-7 build
+(`6df5bb95b`, ZIP sha256 `84712e30…`), which predates the r9 `fast-commit` barrier. Step rates are finalized
+messages per second in a 90 s window; a step passes or fails by the run-5 rule, and every accepted message in
+every step reached FINAL.
+
+| Cluster | Phase | Result |
+| --- | --- | --- |
+| `wan-vm3-7b`: 3 nodes on one VM, threshold 2 | 1,400/s step | `off` 1,395.0/s, `leader` 1,305.4/s, exec+`leader` 1,291.5/s |
+| | block interval at 1,400/s | `off` 344 ms, `leader` 1,161 ms (exec+`leader` 1,400 ms) |
+| | `min-interval` 0, last good step | `off-mi0` 1,400/s, `leader-mi0` 400/s |
+| `wan-vm3l-7`: laptop member not in the quorum (3 of 4) | 1,400/s step | `off` 1,376.1/s, `leader` 1,331.9/s |
+| `wan-geo3-7`: laptop + 2 VM nodes, threshold 3 of 3, WAN round trip (~0.41 s) inside every quorum | last good step | `geo-off` 900/s, `geo-leader` 400/s |
+| | sustained 640/s for 300 s, submit-to-final p50 | `off` 2.68 s, `leader` 3.78 s |
+| `wan-geo3r-7`: as `wan-geo3-7`, rotating leader | last good step | `geo-rot-off` 900/s, `geo-rot-leader` pending (in progress at r10) |
+
+**Correctness held.** Zero divergence in every phase (the speculation and executor counters on every node, and the
+parity check of height, root and message root after every step). The shadow qualification phase (`Q`: `shadow`,
+executor off) passed with zero divergence and no trip on any node.
+
+**Why it did not pay off.**
+
+- **The lane was slower than the serial path.** The speculative build ran about 2× slower than a serial build: at
+  1,400/s the leader's lane spent 49,310 ms executing 77 blocks (about 640 ms each), while the members executed
+  the same blocks in about 310 ms each. The lane is serial and has no read-ahead, and speculative selection
+  serialised the engine thread.
+- **Early selection delays late messages.** A speculative child carries the messages selected at its start, during
+  the parent's round. Messages that arrive during that round wait one more block. Blocks came more often but held
+  fewer messages each (`wan-geo3-7` at 640/s: 195 blocks at 1,502 ms against `off`'s 172 at 1,729 ms; at
+  `min-interval` 0 and 400/s: 71 ms against 98 ms), so latency rose and the ceiling fell. On the VM at 1,400/s the
+  slow lane stretched the interval instead (1,161 ms against 344 ms).
+- **No round trip to hide.** Below about 2× the build time the commit round trip leaves nothing to overlap. The r9
+  `fast-commit` barrier bounds the loss there by not speculating, but it cannot create a gain, and where the
+  round trip is long (`wan-geo3-7`) the slow lane and late selection still lost.
+
+**What would be needed to revisit it.**
+
+- A lane build as fast as a serial build: parallel admission and read-ahead on the chained candidate.
+- Selection at publication time, not at the parent's proposal, so a child carries the messages that arrived
+  during the parent's round.
+- Evidence from a multi-VM WAN, not one VM plus a laptop.
+
+Compact block proposals (ADR-070) and the other run-7 fixes (the ADR-060 gossip priority lane and vote lane, #135,
+#137, #138, the selection cap, the early echo drop) do not depend on this ADR and stand without it.
 
 **Notation.** D1–D11 are decisions; r2 adds D2a–D2c, D3a and D6a–D6d. I1–I12 are invariants (I11 and I12 are new in
 r2), T1–T16 tests (T13–T15 new in r2, T16 in r3), V1–V3 WAN measurements, M1–M4 milestones and Q1–Q8
@@ -1525,3 +1576,9 @@ state size drifts across phases (run-6 problem 2).
 - **r9 (2026-12-11; WAN run 7: `leader` slowed a low-latency cluster, Fable's option (b)):** IDs stable. D2 gains the
   `fast-commit` start barrier: the leader speculates only when the commit round-trip exceeds the lane build time
   (D11 counts it). Documented operating rule: keep `off` on low-latency clusters.
+- **r10 (2026-12-11; WAN run 7 measured, decision withdrawn):** IDs stable; no decision text changed. Status set to
+  Withdrawn; implementation PRs #175, #176 and #177 closed. New "Outcome" section near the top: run 7's
+  measurements (`leader` never beat `off`, on the VM, with a laptop member outside the quorum, or with the WAN
+  round trip inside every quorum), zero divergence and a passed shadow qualification, why it did not pay off (a
+  lane about 2× slower than serial, early selection, no round trip to hide below about 2× the build time) and what
+  a revisit would need. ADR-070 and the other run-7 fixes stand without it. `geo-rot-leader` is pending.
