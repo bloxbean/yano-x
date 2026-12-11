@@ -1000,7 +1000,7 @@ class AssetPaymentsDomainApiTest {
         assertThat(newt.path("creditBlockedBy")).isEmpty();
         assertThat(info.path("openVault").path("gate").path("bootstrapped").asBoolean()).isTrue();
         assertThat(info.path("openVault").path("gate").path("anchored").asBoolean()).isTrue();
-        assertThat(info.path("openVault").path("gate").path("anchorBootstrapHeight").asLong()).isEqualTo(5);
+        assertThat(info.path("openVault").path("gate").path("anchorBootstrapHeight").asLong()).isEqualTo(1);
 
         // A paused lane, then the exit-mode freeze.
         chain.govern(new PaymentsGovernanceV1.AssetStatusChange(OpenVaultFixture.NEWT_LANE,
@@ -1212,8 +1212,10 @@ class AssetPaymentsDomainApiTest {
                         USDM_VAULT, tx, 0, 1_000, Hash32.of(OpenVaultFixture.L1_BLOCK), VaultOutputShape.DEPOSIT,
                         new org.yanoproject.x.assets.contracts.AssetDepositClaimV1.Account(beneficiary.accountId()),
                         quantity, BigInteger.valueOf(1_500_000), 0, Hash32.of(filled(32, 0xee)));
-        chain.block(deposit(new L1Observation(OBSERVER, new L1Observation.TransactionAnchor(tx.bytes()), 0, 1_000,
+        List<Message> messages = new java.util.ArrayList<>(List.of(chain.anchorIfNeeded()));
+        messages.add(deposit(new L1Observation(OBSERVER, new L1Observation.TransactionAnchor(tx.bytes()), 0, 1_000,
                 OpenVaultFixture.L1_BLOCK, claim.encode())));
+        chain.block(messages.toArray(Message[]::new));
         return tx;
     }
 
@@ -1569,7 +1571,7 @@ class AssetPaymentsDomainApiTest {
     void aDedicatedOnlyInfoPayloadIsByteForByteWhatItWasBeforeTheOpenVault() throws Exception {
         // The INFO view bytes of this chain after its first block: unchanged in shape since e122cb507 (before ADR-065
         // OV4); re-pinned at ADR-059 r28, whose settings digest (inside the domain record) always carries the
-        // data-availability settings.
+        // data-availability settings, and at the gateway readiness gates, whose observers join the digest.
         String baseline = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(
                 "src/test/resources/asset-payments/info-dedicated-only-r28.hex"))).strip();
         ledger.block(T0);
@@ -1579,6 +1581,7 @@ class AssetPaymentsDomainApiTest {
     @Test
     void instructionsWithoutAnAmountPromiseCreditOnlyIfItFitsAndDetectExhaustedHeadroom() throws Exception {
         OpenVaultFixture.Chain chain = openChain();
+        chain.block(chain.anchorIfNeeded()); // the dedicated vaults credit once the anchor gate holds
         JsonNode usdm = assetInstructions(USDM.toString().replace(".", ""), 200);
         assertThat(usdm.path("outcome").asText()).isEqualTo("CREDITED_IF_FITS");
         assertThat(texts(usdm.path("rules"))).noneMatch(rule -> rule.contains("credited at once"))
@@ -1647,6 +1650,7 @@ class AssetPaymentsDomainApiTest {
         useLedger(OpenVaultFixture.openSettings());
         OpenVaultFixture.Chain chain = new OpenVaultFixture.Chain(ledger);
         chain.block(chain.register(alice));
+        chain.block(chain.anchorIfNeeded()); // the dedicated vaults credit once the anchor gate holds
         JsonNode info = get(AssetPaymentsDomainApi.INFO, "info", Map.of());
         assertThat(info.path("vaults")).hasSize(3);
         JsonNode open = info.path("openVault");
@@ -1718,6 +1722,7 @@ class AssetPaymentsDomainApiTest {
     @Test
     void depositInstructionsResolveAnyAssetToItsVaultItsLaneOrTheOpenVaultWithAHeldWarning() throws Exception {
         OpenVaultFixture.Chain chain = openChain();
+        chain.block(chain.anchorIfNeeded()); // the dedicated vaults credit once the anchor gate holds
         chain.list(OpenVaultFixture.NEWT, "NEWT");
 
         JsonNode usdm = assetInstructions(USDM.toString().replace(".", ""), 200);
@@ -1773,6 +1778,7 @@ class AssetPaymentsDomainApiTest {
     @Test
     void theBuilderPaysAnUnlistedTokenToTheOpenVaultWhereTheLedgerHoldsIt() throws Exception {
         OpenVaultFixture.Chain chain = openChain();
+        chain.block(chain.anchorIfNeeded()); // the dedicated vaults credit once the anchor gate holds
         AssetId token = AssetId.ofHex("e3".repeat(28), "4f4e45");
         Map<String, Object> request = new LinkedHashMap<>();
         request.put("asset", Map.of("policyId", "e3".repeat(28), "assetName", "4f4e45"));

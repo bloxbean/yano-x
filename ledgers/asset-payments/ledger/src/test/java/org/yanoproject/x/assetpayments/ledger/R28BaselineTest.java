@@ -21,8 +21,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * block, the payment state, effects and receipts of {@link R28Scenario} as the ledger produced them before ADR-059
  * r28 ({@code ae0a399f0}, receipts at {@code ap/receipt/}). Running the same scenario now must give:
  * <ul>
- *   <li>the same payment state, apart from the removed {@code ap/receipt/} keys and the domain record's settings
- *       digest, which r28 extends with the data-availability settings (every other field of the record equal);</li>
+ *   <li>the same payment state, apart from the removed {@code ap/receipt/} keys, the readiness facts the chain starts
+ *       with ({@link #readiness}) and the domain record's settings digest, which r28 extends with the
+ *       data-availability settings (every other field of the record equal);</li>
  *   <li>the same effects;</li>
  *   <li>receipts as outcome records whose bodies are the baseline's {@code ap/receipt/} values byte for byte, keyed
  *       by the intent id; in a composite, under the component id, only for accepted intents.</li>
@@ -78,7 +79,7 @@ class R28BaselineTest {
             });
             TreeMap<String, String> now = new TreeMap<>();
             blocks.get(index).state().forEach((key, value) -> {
-                if (payment.apply(key) != null) now.put(key, value);
+                if (payment.apply(key) != null && !readiness(key)) now.put(key, value);
             });
             assertThat(now.keySet()).as("payment state keys at height %d", height).isEqualTo(before.keySet());
             now.forEach((key, value) -> {
@@ -101,6 +102,22 @@ class R28BaselineTest {
             });
             assertThat(emitted).as("receipts up to height %d", height).isEqualTo(receipts);
         }
+    }
+
+    /**
+     * Gateway readiness gates: the readiness facts every chain under test starts with ({@code ap/ready/} and the
+     * anchor gate's {@code ap/open-vault-gate}), which postdate the baseline and are set aside, standalone or under the
+     * payments component's namespace.
+     */
+    static boolean readiness(String key) {
+        for (String logical : List.of("ap/ready/", "ap/open-vault-gate")) {
+            byte[] bytes = logical.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            if (key.startsWith(HexFormat.of().formatHex(bytes))
+                    || key.startsWith(HexFormat.of().formatHex(CompositeStateKeys.componentKey("payments", bytes)))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
