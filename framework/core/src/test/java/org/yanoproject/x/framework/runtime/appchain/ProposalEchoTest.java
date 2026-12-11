@@ -79,8 +79,7 @@ class ProposalEchoTest {
 
     @Test
     void withNoRoundPendingAnEchoAtTheOpenHeightPasses() {
-        // ADR-069 D6a recovery: an echo of this leader's recorded block reaches the engine; so does a held next-height
-        // proposal (tip + 2).
+        // A re-gossiped proposal at the open height reaches the engine; so does a held next-height proposal (tip + 2).
         ProposalEcho.Snapshot noRound = new ProposalEcho.Snapshot(5, -1, -1, null);
         assertThat(ProposalEcho.judge(PROPOSE, block(6, 0, 1), noRound)).isEqualTo(ProposalEcho.Verdict.PASS);
         assertThat(ProposalEcho.judge(PROPOSE, block(7, 0, 1), noRound)).isEqualTo(ProposalEcho.Verdict.PASS);

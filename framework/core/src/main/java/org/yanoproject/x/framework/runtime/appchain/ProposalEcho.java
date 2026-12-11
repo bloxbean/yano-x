@@ -16,8 +16,8 @@ import java.util.Arrays;
  *   which fix the block hash.</li>
  * </ul>
  *
- * <p>With no round pending nothing but a finalized height is dropped, so an echo of a recorded block (ADR-069 D6a
- * recovery) and a held next-height proposal still reach the engine. Anything that cannot be read cheaply, and a stale
+ * <p>With no round pending nothing but a finalized height is dropped, so a re-gossiped proposal at the open height and
+ * a held next-height proposal still reach the engine. Anything that cannot be read cheaply, and a stale
  * snapshot, falls through to full validation ({@link Verdict#PASS}). Relay is not affected.</p>
  */
 final class ProposalEcho {
