@@ -5,6 +5,7 @@ import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AuthScheme;
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import org.rocksdb.WriteBatch;
 import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
@@ -29,13 +30,16 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
 import java.util.function.UnaryOperator;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -72,6 +76,22 @@ final class EngineCluster implements AutoCloseable {
     final AppChainEngine[] engines;
     final AppMsgPool[] pools;
     final Machine[] machines;
+    /** Each member's membership (governed chains append epochs to it). */
+    final MemberGroup[] groups;
+    /** Each member's engine logger: a mock, unless {@link #realLogs}. */
+    final Logger[] loggers;
+    /** Per member, the hand-back interval K its engine uses (0: the protocol constant). */
+    final long[] handBackIntervals;
+    /** Governed membership on every member, with A as the fixed proposer (ADR 008.3). */
+    boolean governed;
+    /** Members compute the real consensus context digest instead of the default zero digest. */
+    boolean realContext;
+    /** Each member's effective configuration, as its engine was last created with. */
+    final AppChainConfig[] configs = new AppChainConfig[MAX_SIZE];
+    /** Each member's sequencer mode (the fixed mode by default). */
+    volatile IntFunction<SequencerMode> modes = member -> new FixedMode();
+    /** Runs on every new engine, after the cluster wired it. */
+    volatile BiConsumer<Integer, AppChainEngine> engineSetup = (member, engine) -> { };
     final List<Sent> sent = new CopyOnWriteArrayList<>();
     final Set<String> members;
     final List<Map<String, String>> settings = new ArrayList<>();
@@ -84,6 +104,8 @@ final class EngineCluster implements AutoCloseable {
     final List<List<AppMessage>> relayed = new ArrayList<>();
     /** Members that are stopped: nothing is delivered to them and they send nothing. */
     final Set<Integer> down = ConcurrentHashMap.newKeySet();
+    /** Members that run but are cut off from the network: nothing reaches them or leaves them, no catch-up. */
+    final Set<Integer> isolated = ConcurrentHashMap.newKeySet();
     /** When each member committed each height (nanos), for the blocks-per-minute meter. */
     final List<Map<Long, Long>> commitNanos = new ArrayList<>();
     volatile Route dropRule = (from, to, envelope) -> false;
@@ -130,6 +152,9 @@ final class EngineCluster implements AutoCloseable {
         this.engines = new AppChainEngine[size];
         this.pools = new AppMsgPool[size];
         this.machines = new Machine[size];
+        this.groups = new MemberGroup[size];
+        this.loggers = new Logger[size];
+        this.handBackIntervals = new long[size];
         List<AppMessageSigner> created = new ArrayList<>();
         for (int member = 0; member < size; member++) {
             created.add(signer(FIRST_SEED + member));
@@ -180,24 +205,19 @@ final class EngineCluster implements AutoCloseable {
 
     void createEngine(int member) {
         AppMessageSigner self = signers.get(member);
-        AppChainConfig config = memberConfig.apply(member, configCustomizer.apply(AppChainConfig.builder(CHAIN)
-                        .signingKeyHex(HexUtil.encodeHexString(seed(seedOf(self))))
-                        .memberKeysHex(members)
-                        .proposerKeyHex(signers.get(A).publicKeyHex())
-                        .threshold(threshold)
-                        .blockIntervalMs(blockIntervalMs)
-                        .pluginSettings(new HashMap<>(settings.get(member)))
-                        .stateCommitmentIdentity(TestStateCommitments.MPF)))
-                .build();
+        groups[member] = new MemberGroup(members, threshold);
+        loggers[member] = realLogs ? LoggerFactory.getLogger("engine-" + member) : mock(Logger.class);
+        AppChainConfig config = config(member, UnaryOperator.identity());
+        configs[member] = config;
         blockMaxBytes = Math.max(blockMaxBytes, config.blockMaxBytes());
         pools[member] = new AppMsgPool(1_000);
         engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member], machines[member], self,
-                new MemberGroup(members, threshold), new FixedMode(), roundTimeoutMs, maxBlockMessages,
+                groups[member], modes.apply(member), roundTimeoutMs, maxBlockMessages,
                 config.blockMaxBytes(), (topic, body) -> {
                     AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
                     sent(member, envelope);
                     return envelope;
-                }, realLogs ? org.slf4j.LoggerFactory.getLogger("engine-" + member) : mock(Logger.class), () -> {
+                }, loggers[member], () -> {
                     WriteBatch batch = new WriteBatch();
                     batches.get(member).add(batch);
                     return batch;
@@ -209,6 +229,43 @@ final class EngineCluster implements AutoCloseable {
         });
         engines[member].setOnBlockFinalized((block, hash) ->
                 commitNanos.get(member).putIfAbsent(block.height(), System.nanoTime()));
+        if (handBackIntervals[member] > 0) {
+            engines[member].setHandBackIntervalForTesting(handBackIntervals[member]);
+        }
+        if (realContext) {
+            AppChainEngine engine = engines[member];
+            engine.setConsensusContextProvider(height -> engine.configuredConsensusContextDigest(height,
+                    new byte[32]));
+        }
+        if (governed) {
+            // ADR-073 D9: the fixed proposer whose governed removal is void is the committed one.
+            GovernedMembership governance = new GovernedMembership(groups[member],
+                    EffectsSettings.from(config).consensusProfile(config).fixedProposer(),
+                    GovernedMembership.DEFAULT_APPROVAL_WINDOW_BLOCKS, 0, mock(Logger.class));
+            governance.restore(ledgers.get(member));
+            engines[member].setGovernance(governance);
+        }
+        engineSetup.accept(member, engines[member]);
+    }
+
+    /** Every member uses hand-back interval {@code interval} (a test seam: the protocol constant is 1024). */
+    EngineCluster handBackInterval(long interval) {
+        Arrays.fill(handBackIntervals, interval);
+        return this;
+    }
+
+    /** {@code member}'s configuration, with {@code override} applied last (a test can derive another profile). */
+    AppChainConfig config(int member, UnaryOperator<AppChainConfig.Builder> override) {
+        AppMessageSigner self = signers.get(member);
+        return override.apply(memberConfig.apply(member, configCustomizer.apply(AppChainConfig.builder(CHAIN)
+                        .signingKeyHex(HexUtil.encodeHexString(seed(seedOf(self))))
+                        .memberKeysHex(members)
+                        .proposerKeyHex(signers.get(A).publicKeyHex())
+                        .threshold(threshold)
+                        .blockIntervalMs(blockIntervalMs)
+                        .pluginSettings(new HashMap<>(settings.get(member)))
+                        .stateCommitmentIdentity(TestStateCommitments.MPF))))
+                .build();
     }
 
     /** Stops {@code member}'s engine (its ledger stays open). */
@@ -236,6 +293,138 @@ final class EngineCluster implements AutoCloseable {
         createEngine(member);
         catchUp(member, source);
         down.remove(member);
+        catchUp(member, source); // the heights that finalized while it caught up
+    }
+
+    /**
+     * While running, every member that is up and behind the highest up member for more than a second and a half is
+     * fed the certified blocks it lacks, as the runtime's catch-up does.
+     */
+    void startAutoCatchUp() {
+        Map<Integer, Long> behindSince = new ConcurrentHashMap<>();
+        catchUpTicker.scheduleWithFixedDelay(() -> {
+            try {
+                int[] up = upMembers();
+                int highest = up[0];
+                for (int member : up) {
+                    if (engines[member].tipHeight() > engines[highest].tipHeight()) {
+                        highest = member;
+                    }
+                }
+                long top = engines[highest].tipHeight();
+                for (int member : up) {
+                    if (isolated.contains(member) || engines[member].tipHeight() >= top) {
+                        behindSince.remove(member);
+                        continue;
+                    }
+                    long since = behindSince.computeIfAbsent(member, ignored -> System.currentTimeMillis());
+                    if (System.currentTimeMillis() - since > 1_500) {
+                        feed(member, highest, engines[member].tipHeight() + 1, top);
+                        behindSince.remove(member);
+                    }
+                }
+            } catch (RuntimeException closing) {
+                // a member going down or the cluster closing
+            }
+        }, 200, 200, TimeUnit.MILLISECONDS);
+    }
+
+    private final ScheduledExecutorService catchUpTicker = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "engine-cluster-catch-up");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private void feed(int member, int source, long from, long to) {
+        List<byte[]> blocks = new ArrayList<>();
+        for (long height = from; height <= to; height++) {
+            blocks.add(AppBlockCodec.serialize(ledgers.get(source).block(height).orElseThrow()));
+        }
+        for (int index = 0; index < blocks.size(); index += 64) {
+            engines[member].onCertifiedBlocks(blocks.subList(index, Math.min(blocks.size(), index + 64)));
+        }
+    }
+
+    private final ScheduledExecutorService loader = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "engine-cluster-load");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicInteger nextMessage = new AtomicInteger(1);
+    private final AtomicBoolean loading = new AtomicBoolean();
+    private volatile ScheduledFuture<?> load;
+
+    /** Continuous load: every up member's pool is topped up to above {@code floor} messages. */
+    void startLoad(int floor) {
+        if (loading.compareAndSet(false, true)) {
+            load = loader.scheduleAtFixedRate(() -> {
+                try {
+                    int lowest = Arrays.stream(upMembers()).map(member -> pools[member].size()).min().orElse(0);
+                    if (lowest < floor) {
+                        fill(nextMessage.getAndAdd(floor), floor);
+                    }
+                } catch (RuntimeException closing) {
+                    // a pool replaced by a restart
+                }
+            }, 0, 20, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** Stops the load; the pools drain as blocks commit. */
+    void stopLoad() {
+        if (loading.compareAndSet(true, false)) {
+            load.cancel(false);
+        }
+    }
+
+    /** The next message index {@link #fillNext} uses: filled messages never repeat an index. */
+    int fillNext(int count) {
+        int first = nextMessage.getAndAdd(count);
+        fill(first, count);
+        return first;
+    }
+
+    /** Adds {@code count} new messages to the pools of {@code on} only. */
+    int fillNextOnly(int count, int... on) {
+        int first = nextMessage.getAndAdd(count);
+        fillOnly(first, count, on);
+        return first;
+    }
+
+    /** The committed block at {@code height} on {@code member}. */
+    AppBlock block(int member, long height) {
+        return ledgers.get(member).block(height).orElseThrow();
+    }
+
+    /** The member index whose key is {@code key}. */
+    int memberOf(byte[] key) {
+        String hex = HexUtil.encodeHexString(key);
+        for (int member = 0; member < size; member++) {
+            if (signers.get(member).publicKeyHex().equalsIgnoreCase(hex)) {
+                return member;
+            }
+        }
+        throw new IllegalArgumentException("not a member: " + hex);
+    }
+
+    /** The member that proposed (recorded in the header of) the block at {@code height}, as {@code member} holds it. */
+    int proposerOf(int member, long height) {
+        return memberOf(block(member, height).proposer());
+    }
+
+    /** {@code member}'s status field {@code key}. */
+    Object status(int member, String key) {
+        return engines[member].sequencerStatus().get(key);
+    }
+
+    /** The member index {@code member}'s status names as the leader of the open height and view. */
+    int leaderOf(int member) {
+        return memberOf(HexUtil.decodeHexString((String) status(member, "leader")));
+    }
+
+    /** The member index {@code member}'s status names as the sticky leader of the open height. */
+    int stickyOf(int member) {
+        return memberOf(HexUtil.decodeHexString((String) status(member, "stickyLeader")));
     }
 
     /** Feeds {@code member} every certified block {@code source} holds above {@code member}'s tip. */
@@ -261,10 +450,19 @@ final class EngineCluster implements AutoCloseable {
         createEngine(member);
     }
 
+    private volatile ScheduledFuture<?> ticks;
+
+    /** Stops the ticks (propose-on-commit still runs); {@link #startTicking} starts them again. */
+    void stopTicking() {
+        if (ticking.compareAndSet(true, false)) {
+            ticks.cancel(false);
+        }
+    }
+
     /** Ticks every engine every {@code periodMs}: the fixed proposer tick and every member's pacemaker. */
     void startTicking(long periodMs) {
         if (ticking.compareAndSet(false, true)) {
-            ticker.scheduleAtFixedRate(() -> {
+            ticks = ticker.scheduleAtFixedRate(() -> {
                 for (int member = 0; member < size; member++) {
                     if (down.contains(member)) {
                         continue;
@@ -295,7 +493,8 @@ final class EngineCluster implements AutoCloseable {
             return;
         }
         for (int to = 0; to < size; to++) {
-            if (to == from || down.contains(to) || dropRule.test(from, to, envelope)) {
+            if (to == from || down.contains(to) || isolated.contains(from) || isolated.contains(to)
+                    || dropRule.test(from, to, envelope)) {
                 continue;
             }
             int receiver = to;
@@ -306,7 +505,8 @@ final class EngineCluster implements AutoCloseable {
             long delay = deliveryDelayMs;
             if (delay > 0) {
                 delivery.schedule(() -> {
-                    if (!down.contains(receiver) && !dropRule.test(from, receiver, envelope)) {
+                    if (!down.contains(receiver) && !isolated.contains(receiver)
+                            && !dropRule.test(from, receiver, envelope)) {
                         engines[receiver].onConsensusMessage(envelope);
                     }
                 }, delay, TimeUnit.MILLISECONDS);
@@ -501,6 +701,8 @@ final class EngineCluster implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
+        loader.shutdownNow();
+        catchUpTicker.shutdownNow();
         ticker.shutdownNow();
         delivery.shutdownNow();
         for (int member = 0; member < size; member++) {
@@ -604,7 +806,7 @@ final class EngineCluster implements AutoCloseable {
         }
     }
 
-    /** Deterministic leaders: view 0 is the configured proposer. */
+    /** The fixed mode: the engine owns its leader rule (ADR-073). */
     static final class FixedMode implements SequencerMode {
         @Override
         public String id() {
@@ -613,16 +815,6 @@ final class EngineCluster implements AutoCloseable {
 
         @Override
         public void init(SequencerContext context) {
-        }
-
-        @Override
-        public boolean shouldProposeNow(long height) {
-            return false;
-        }
-
-        @Override
-        public ProposalEligibility checkProposal(byte[] proposerKey, long height) {
-            return ProposalEligibility.ACCEPT;
         }
     }
 }

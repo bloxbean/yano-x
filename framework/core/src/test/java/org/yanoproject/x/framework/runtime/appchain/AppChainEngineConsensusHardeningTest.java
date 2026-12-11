@@ -365,7 +365,7 @@ class AppChainEngineConsensusHardeningTest extends ThreeMemberEngineHarness {
         assertThat(ledgers.get(C).tipHash()).isEqualTo(AppBlockCodec.blockHash(ledgers.get(B).block(1).orElseThrow()));
         assertThat(currentView(C)).as("C leaves height 1's view 1").isZero();
         assertThat(pools[C].size()).as("y left C's pool").isZero();
-        finalizeHeightTwoWithAAndC();
+        finalizeHeightTwoWithBAndC();
         assertThat(ledgers.get(C).block(1).orElseThrow().messages()).isEqualTo(y.messages());
         assertThat(finalized).containsExactly(1L, 2L);
     }
@@ -380,7 +380,7 @@ class AppChainEngineConsensusHardeningTest extends ThreeMemberEngineHarness {
         await("C's durable tip is block 1", () -> engines[C].tipHeight() == 1);
         assertThat(failAfterDurableWrite).as("the fault fired").isEmpty();
         await("C leaves height 1's view 1", () -> currentView(C) == 0);
-        finalizeHeightTwoWithAAndC();
+        finalizeHeightTwoWithBAndC();
         assertThat(finalized).containsExactly(1L, 2L);
     }
 
@@ -477,7 +477,7 @@ class AppChainEngineConsensusHardeningTest extends ThreeMemberEngineHarness {
         engines[C].proposeTick();
         await("C finishes height 1 on its next tick", () -> currentView(C) == 0);
         assertThat(finalized).containsExactly(1L);
-        finalizeHeightTwoWithAAndC();
+        finalizeHeightTwoWithBAndC();
         assertThat(finalized).containsExactly(1L, 2L);
     }
 
