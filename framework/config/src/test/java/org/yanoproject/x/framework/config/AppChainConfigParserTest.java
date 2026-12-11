@@ -135,6 +135,25 @@ class AppChainConfigParserTest {
                 .isEqualTo(FinalityGate.L1_ANCHORED);
     }
 
+    /** ADR-071 D5 (T7): max-ttl-seconds is in the consensus profile, and zero or less is a configuration error. */
+    @Test
+    void maxTtlSecondsIsPositiveAndInTheConsensusProfile() {
+        Map<String, Object> values = base();
+        values.put("max-ttl-seconds", "60");
+        AppChainConfig sixty = AppChainConfigParser.parse(values);
+        assertThat(AppChainEffectsConfig.from(sixty).consensusProfile(sixty).maxTtlSeconds()).isEqualTo(60);
+        AppChainConfig unset = AppChainConfigParser.parse(base());
+        assertThat(AppChainEffectsConfig.from(unset).consensusProfile(unset).maxTtlSeconds())
+                .isEqualTo(AppChainConfig.DEFAULT_MAX_TTL_SECONDS);
+
+        for (String invalid : new String[] {"0", "-1"}) {
+            values.put("max-ttl-seconds", invalid);
+            assertThatThrownBy(() -> AppChainConfigParser.parse(values))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("max-ttl-seconds must be > 0");
+        }
+    }
+
     @Test
     void semanticFailuresIdentifyTheOffendingPublicProposer() {
         Map<String, Object> values = base();

@@ -19,7 +19,9 @@ import java.util.Set;
  *                          must be in this set for a message to be admitted
  * @param peers             app-group peers this node connects to for diffusion
  * @param maxMessageBytes   max opaque body size accepted/offered
- * @param maxTtlSeconds     upper bound on message time-to-live
+ * @param maxTtlSeconds     upper bound on message time-to-live, in seconds; positive. Part of the
+ *                          consensus profile: a block is invalid if it carries an envelope that
+ *                          expires before the block's time or more than this after it (ADR-071 D5)
  * @param defaultTtlSeconds TTL applied to locally submitted messages
  * @param proposerKeyHex    fixed sequencer's public key (hex); empty = sequencing
  *                          disabled (diffusion-only mode)
@@ -150,7 +152,8 @@ public record AppChainConfig(String chainId,
             throw new IllegalArgumentException("max-message-bytes must be <= "
                     + MAX_MESSAGE_BYTES);
         if (maxTtlSeconds <= 0)
-            maxTtlSeconds = DEFAULT_MAX_TTL_SECONDS;
+            throw new IllegalArgumentException("max-ttl-seconds must be > 0 (ADR-071 D5: it bounds every "
+                    + "envelope a block may carry)");
         if (defaultTtlSeconds <= 0)
             defaultTtlSeconds = DEFAULT_DEFAULT_TTL_SECONDS;
         proposerKeyHex = proposerKeyHex != null ? proposerKeyHex.trim() : "";

@@ -243,10 +243,11 @@ public final class AppChainPropertyRegistry {
                 null, (long) AppChainConfig.MAX_MESSAGE_BYTES,
                 PropertyScope.CONSENSUS_SHARED, ChangePolicy.NEW_CHAIN_REQUIRED,
                 "Maximum opaque application-message body size"));
-        definitions.add(plain(AppChainPropertyKeys.MAX_TTL_SECONDS, PropertyType.LONG,
-                Long.toString(AppChainConfig.DEFAULT_MAX_TTL_SECONDS),
-                PropertyScope.CONSENSUS_SHARED, ChangePolicy.NEW_CHAIN_REQUIRED, true,
-                "Maximum accepted message time-to-live"));
+        definitions.add(bounded(AppChainPropertyKeys.MAX_TTL_SECONDS, PropertyType.LONG,
+                Long.toString(AppChainConfig.DEFAULT_MAX_TTL_SECONDS), 1L, null,
+                PropertyScope.CONSENSUS_SHARED, ChangePolicy.NEW_CHAIN_REQUIRED,
+                "Maximum message time-to-live in seconds; a block may carry an envelope only if it expires no "
+                        + "earlier than the block's time and at most this long after it (consensus profile)"));
         definitions.add(plain(AppChainPropertyKeys.DEFAULT_TTL_SECONDS, PropertyType.LONG,
                 Long.toString(AppChainConfig.DEFAULT_DEFAULT_TTL_SECONDS),
                 PropertyScope.CONSENSUS_SHARED, ChangePolicy.NEW_CHAIN_REQUIRED, true,
