@@ -164,6 +164,27 @@ class OpenVaultObserversTest {
         wrongShard.put("open-vault.shard-address", SettlementFixtures.USDM_SHARD);
         assertThatThrownBy(() -> new AssetVaultPayoutObserver("payouts", wrongShard))
                 .isInstanceOf(IllegalArgumentException.class);
+        // The open shard is the native shard of its seed: another seed, or the other shard backend, is refused,
+        // with the observer's backend and, for the deposit observer, under either backend.
+        Map<String, String> otherSeed = withOpenVault(shardSettings());
+        otherSeed.put("open-vault.shard-seed", SettlementFixtures.seed(0xaa));
+        assertThatThrownBy(() -> new AssetVaultPayoutObserver("payouts", otherSeed))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shard of its seed");
+        Map<String, String> otherSeedDeposits = withOpenVault(depositSettings());
+        otherSeedDeposits.put("open-vault.shard-seed", SettlementFixtures.seed(0xaa));
+        assertThatThrownBy(() -> new AssetVaultDepositObserver("deposits", otherSeedDeposits))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("not a shard of");
+        byte[] aikenShard = ShardBackend.AIKEN.derive(ShardBackend.parseSeed(OPEN_SHARD_SEED, "seed"), false, 0)
+                .scriptHash();
+        Map<String, String> aikenPins = withOpenVault(shardSettings());
+        aikenPins.put("open-vault.shard-policy", HexFormat.of().formatHex(aikenShard));
+        aikenPins.put("open-vault.shard-address", enterprise(aikenShard));
+        assertThatThrownBy(() -> new AssetVaultPayoutObserver("payouts", aikenPins))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("julc native shard");
+        Map<String, String> aikenPinsDeposits = withOpenVault(depositSettings());
+        aikenPinsDeposits.put("open-vault.shard-policy", HexFormat.of().formatHex(aikenShard));
+        aikenPinsDeposits.put("open-vault.shard-address", enterprise(aikenShard));
+        new AssetVaultDepositObserver("deposits", aikenPinsDeposits);
         Map<String, String> wrongAddress = withOpenVault(depositSettings());
         wrongAddress.put("open-vault.address", SettlementFixtures.USDM_VAULT);
         assertThatThrownBy(() -> new AssetVaultDepositObserver("deposits", wrongAddress))

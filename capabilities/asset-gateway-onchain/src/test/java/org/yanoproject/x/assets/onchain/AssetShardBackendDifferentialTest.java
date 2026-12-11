@@ -782,6 +782,80 @@ class AssetShardBackendDifferentialTest extends GatewayTestBase {
         assertNoDisagreement();
     }
 
+    // ------------------------------------------------------------------ the bootstrap mint
+
+    /**
+     * Carrier-token provenance: the shard's one-shot bootstrap mint gets the same verdict from both backends, native
+     * and CIP-113, on every vector; each fresh carrier sits at the shard script and holds lovelace and its one token
+     * only, with no reference script.
+     */
+    @Test
+    void theBootstrapMintGetsTheSameVerdictFromBoth() {
+        Map<String, Boolean> expected = new TreeMap<>();
+        Map<String, PlutusData> cases = new TreeMap<>();
+        java.util.function.BiConsumer<String, Tx> vector = (label, tx) -> {
+            cases.put(label, tx.minting(SHARD_POLICY, PlutusData.integer(0)));
+            expected.put(label, label.startsWith("accept"));
+        };
+        vector.accept("accept: honest", bootstrap());
+        vector.accept("accept: more lovelace", withCarrier(bootstrap(), 3, carrier -> new TxOut(carrier.address(),
+                carrier.value().merge(lovelace(1_000_000)), carrier.datum(), Optional.empty())));
+        for (int index : new int[] {0, 15}) {
+            String at = " on carrier " + index;
+            vector.accept("reject: a foreign asset" + at, withCarrier(bootstrap(), index, carrier -> new TxOut(
+                    carrier.address(), carrier.value().merge(token(filled(0x7c, 28), new byte[] {1}, 1)),
+                    carrier.datum(), Optional.empty())));
+            vector.accept("reject: a reference script" + at, withCarrier(bootstrap(), index, carrier -> new TxOut(
+                    carrier.address(), carrier.value(), carrier.datum(), Optional.of(new ScriptHash(
+                            filled(0x5b, 28))))));
+            vector.accept("reject: its own script as reference script" + at, withCarrier(bootstrap(), index,
+                    carrier -> new TxOut(carrier.address(), carrier.value(), carrier.datum(), Optional.of(
+                            new ScriptHash(SHARD_POLICY)))));
+            vector.accept("reject: a key address" + at, withCarrier(bootstrap(), index, carrier -> new TxOut(
+                    GatewayFixtures.ledgerAddress(GatewayFixtures.enterpriseKeyAddress(filled(0xd1, 28))),
+                    carrier.value(), carrier.datum(), Optional.empty())));
+            vector.accept("reject: another script" + at, withCarrier(bootstrap(), index, carrier -> new TxOut(
+                    GatewayFixtures.scriptAddress(OTHER_SCRIPT), carrier.value(), carrier.datum(),
+                    Optional.empty())));
+            vector.accept("reject: a stake part" + at, withCarrier(bootstrap(), index, carrier -> new TxOut(
+                    GatewayFixtures.scriptAddressWithStake(SHARD_HASH, filled(0x99, 28)), carrier.value(),
+                    carrier.datum(), Optional.empty())));
+        }
+        Tx unseeded = bootstrap();
+        unseeded.inputs.clear();
+        unseeded.spend(keyInput(ref(0x6e, 2), 30_000_000L), null);
+        vector.accept("reject: the seed unspent", unseeded);
+
+        cases.forEach((label, context) -> {
+            boolean native_ = compare("bootstrap mint", label, context, shard(), aikenShard());
+            boolean programmable = compare("programmable: bootstrap mint", label, context, programmableShard(),
+                    aikenProgrammableShard());
+            assertThat(native_).as("native: %s", label).isEqualTo(expected.get(label));
+            assertThat(programmable).as("CIP-113: %s", label).isEqualTo(expected.get(label));
+        });
+        assertNoDisagreement();
+    }
+
+    /** The seed-spending mint of the 16 tokens {@code [i] ‖ VAULT_HASH}, each alone in a fresh shard. */
+    private static Tx bootstrap() {
+        Tx tx = new Tx();
+        tx.spend(keyInput(ref(0x6e, 1), 30_000_000L), null);
+        Value mint = Value.zero();
+        for (int i = 0; i < 16; i++) {
+            Value one = token(SHARD_POLICY, shardName(i, VAULT_HASH), 1);
+            mint = mint.merge(one);
+            tx.output(out(GatewayFixtures.scriptAddress(SHARD_HASH), lovelace(2_000_000).merge(one),
+                    shardDatum(i, new byte[32])));
+        }
+        tx.mint = mint;
+        return tx;
+    }
+
+    private static Tx withCarrier(Tx tx, int index, java.util.function.UnaryOperator<TxOut> change) {
+        tx.outputs.set(index, change.apply(tx.outputs.get(index)));
+        return tx;
+    }
+
     private static Map<String, PlutusData> shapeCases(String at, byte[] before, Inserts plan) {
         Map<String, PlutusData> cases = new TreeMap<>();
         PlutusData redeemer = plan.redeemer();
