@@ -78,6 +78,15 @@ describe('outcome proofs (shared vectors with OutcomeProofVerifier)', () => {
     expect(() => blockEntryKey(1n << 63n)).toThrow();
   });
 
+  it('keeps a leading U+FEFF in the source, so it never equals the source without it', () => {
+    // [1, 0, "\uFEFFpayments", h'01', h''] by hand: the text is EF BB BF followed by "payments" (11 bytes).
+    const bomSource = `8501006b efbbbf${toHex(new TextEncoder().encode('payments'))}410140`.replace(/ /g, '');
+    const record = decodeOutcomeRecord(fromHex(bomSource));
+    expect(record.source).toBe('\uFEFFpayments');
+    expect(record.source).not.toBe('payments');
+    expect(new TextEncoder().encode(record.source).length).toBe(11);
+  });
+
   it('checks the path shape for every ordinal of a five-record block', () => {
     for (let i = 0; i < 5; i++) {
       const proof = proofOf(i);
