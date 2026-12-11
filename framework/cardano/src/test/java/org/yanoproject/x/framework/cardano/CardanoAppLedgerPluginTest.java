@@ -110,6 +110,7 @@ class CardanoAppLedgerPluginTest {
     @Test
     void integratedStandaloneRetainsLegacyEffectFactoryWithoutRequestingL1Capabilities() {
         AtomicReference<AppChainEffectContext> createdContext = new AtomicReference<>();
+        AtomicReference<String> startupQuery = new AtomicReference<>();
         AtomicInteger closed = new AtomicInteger();
         AppEffectExecutorFactory factory = new AppEffectExecutorFactory() {
             public String scheme() { return "legacy"; }
@@ -119,6 +120,13 @@ class CardanoAppLedgerPluginTest {
             public List<AppEffectExecutor> create(String chainId, Map<String, String> settings,
                     AppChainEffectContext context) {
                 createdContext.set(context);
+                // Committed state is readable while executors start: a query is admitted and reaches the machine.
+                try {
+                    context.query("startup/probe", new byte[0]);
+                    startupQuery.set("answered");
+                } catch (org.yanoproject.x.framework.api.appchain.AppQueryException failure) {
+                    startupQuery.set(failure.code().name());
+                }
                 return List.of(new AppEffectExecutor() {
                     public String id() { return "legacy"; }
                     public boolean supports(String type) { return "legacy.test".equals(type); }
@@ -183,6 +191,7 @@ class CardanoAppLedgerPluginTest {
             assertThat(serviceLookups).hasValue(0);
             manager.start();
             assertThat(createdContext.get()).isNotNull();
+            assertThat(startupQuery.get()).isNotNull().isNotEqualTo("UNAVAILABLE");
             assertThat(createdContext.get().l1UtxoView().get()).isNull();
             assertThat(createdContext.get().protocolParams().get()).isNull();
             assertThatThrownBy(() -> createdContext.get().submitTx(new byte[0]))

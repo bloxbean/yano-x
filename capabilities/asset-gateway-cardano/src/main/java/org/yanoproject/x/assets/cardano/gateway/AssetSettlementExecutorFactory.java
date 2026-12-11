@@ -188,7 +188,8 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
      * never recorded refuses the start while the chain has no live anchor yet, so anchoring never begins on a domain
      * anyone can end by trigger (b); after launch it is a loud alert, here and in every reconciliation pass
      * ({@link ForcedInboxGuard}). Before launch a scan that cannot decide (the L1 view or committed state cannot be
-     * read) refuses the start too, so the anchor bootstrap never follows an unchecked inbox.
+     * read) refuses the start too, so the anchor bootstrap never follows an unchecked inbox. The chain is launched when
+     * L1 shows a live anchor or committed state has recorded the anchor bootstrap.
      */
     static Optional<ForcedInboxGuard> inboxGuard(Map<String, String> config, AssetSettlementSettings settings,
                                                  AppChainEffectContext context, NodeL1View l1,
@@ -215,8 +216,11 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         boolean launched;
         ForcedInboxGuard.Scan scan;
         while (true) {
-            launched = !settings.pins().isEmpty() && l1.anchor(settings.pins().getFirst())
-                    .filter(anchored -> anchored.datum().height() >= 1).isPresent();
+            // Launched: a live anchor on L1, or the anchor bootstrap already recorded in committed state (a restart
+            // whose L1 view is not readable yet).
+            launched = (!settings.pins().isEmpty() && l1.anchor(settings.pins().getFirst())
+                    .filter(anchored -> anchored.datum().height() >= 1).isPresent())
+                    || committed.openVaultGate().map(CommittedClaims.Gate::anchorBootstrap).orElse(false);
             // Before launch any unrecorded request is an orphan (L1 delivery has no baseline yet); after it, only one
             // unrecorded past the stability window plus the margin.
             scan = guard.scan(!launched);

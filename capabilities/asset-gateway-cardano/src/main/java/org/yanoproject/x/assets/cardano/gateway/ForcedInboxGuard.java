@@ -96,6 +96,7 @@ final class ForcedInboxGuard {
         long tipMs = slots.timeOf(tip.getAsLong());
         String policy = HexFormat.of().formatHex(inboxPolicy);
         List<Orphan> orphans = new ArrayList<>();
+        boolean complete = false;
         try {
             for (int page = 1; page <= NodeL1View.MAX_PAGES; page++) {
                 List<Utxo> utxos = state.getUtxosByAddress(inboxAddress, page, NodeL1View.PAGE);
@@ -112,10 +113,18 @@ final class ForcedInboxGuard {
                         }
                     }
                 }
-                if (utxos.size() < NodeL1View.PAGE) break;
+                if (utxos.size() < NodeL1View.PAGE) {
+                    complete = true;
+                    break;
+                }
             }
         } catch (RuntimeException unavailable) {
             return Scan.unknown("the inbox address cannot be read: " + unavailable.getMessage());
+        }
+        // Outputs past the last page read were never checked: the scan cannot decide.
+        if (!complete) {
+            return Scan.unknown("the inbox holds more than " + NodeL1View.MAX_PAGES * NodeL1View.PAGE
+                    + " outputs, past what one scan reads");
         }
         return new Scan(orphans, Optional.empty());
     }

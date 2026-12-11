@@ -484,6 +484,24 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
         }
 
+        /**
+         * {@link #tryAcquire(long)} for a committed-state query, which is also admitted while the generation is still
+         * starting (opened, not yet accepting), so a startup check run during construction can read committed state.
+         * A failed start seals the generation and waits for such a use like any other.
+         */
+        GenerationUse tryAcquireQuery(long expectedGenerationToken) {
+            if (localUse.get() != null) return tryAcquire(expectedGenerationToken);
+            synchronized (this) {
+                boolean starting = generationOpen && !accepting && lifecycleState == LifecycleState.STARTING;
+                if (!starting) return tryAcquire(expectedGenerationToken);
+                if (generationToken != expectedGenerationToken) return new GenerationUse(null, false);
+                activeRoots++;
+                UseDepth root = new UseDepth(generationToken);
+                localUse.set(root);
+                return new GenerationUse(root, true);
+            }
+        }
+
         CompletableFuture<Void> seal() {
             CompletableFuture<Void> result;
             CompletableFuture<Void> completion;
@@ -535,7 +553,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
 
         private CompletableFuture<Void> completionIfQuiescent() {
-            return !accepting && activeRoots == 0 ? quiescence : null;
+            // Only a sealed generation completes its quiescence: a query admitted while the generation is still
+            // starting (open, not yet accepting) releases without ending it.
+            return !accepting && !generationOpen && activeRoots == 0 ? quiescence : null;
         }
 
         private final class UseDepth {
@@ -3486,7 +3506,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
 
         private AppQueryResult execute(String path, byte[] request, QueryTask task) {
-            var generationUse = generationUseGate.tryAcquire(generationToken);
+            var generationUse = generationUseGate.tryAcquireQuery(generationToken);
             try (generationUse) {
                 if (!generationUse.admitted()) {
                     throw queryUnavailable();
@@ -5539,10 +5559,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
             createAnchorServices(ledgerStore);
             buildSinks(ledgerStore);
-            buildEffectRuntime(ledgerStore);
-            startIntegrationInputs(generationToken, ledgerStore);
+            // Committed state is readable while effect executors start (a startup check may read it); the lane
+            // depends only on the ledger store and the engine, both built above.
             this.queryLane = new QueryLane(generationToken, ledgerStore,
                     this.engine != null ? this.engine.authenticatedSnapshotRuntime() : null);
+            buildEffectRuntime(ledgerStore);
+            startIntegrationInputs(generationToken, ledgerStore);
         }
 
         ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
