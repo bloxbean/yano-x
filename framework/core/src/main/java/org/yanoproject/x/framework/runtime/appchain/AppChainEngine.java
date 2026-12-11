@@ -4215,7 +4215,6 @@ public final class AppChainEngine implements AutoCloseable {
         timeoutVotes.clear();
         pool.removeFinalized(block.messages());
         viewHeight = block.height() + 1;
-        finishCompactHeight(block.height());
         BiConsumer<AppBlock, byte[]> callback = onBlockFinalized;
         if (callback != null) {
             try {
@@ -4226,6 +4225,9 @@ public final class AppChainEngine implements AutoCloseable {
                 rethrowIfJvmFatal(e);
             }
         }
+        // After the finalized listener, which releases the block's own messages: the compact cleanup writes to the
+        // store, and nothing waiting on the new tip should wait for it.
+        finishCompactHeight(block.height());
         // Held proposals for the new next height go back to the event loop, and the next leader may propose at
         // once (#155), after a live commit, a certified catch-up block and a reconciled height alike. A multi-block
         // catch-up batch queues one task per height; each runs only if its height is still tip + 1, so only the
