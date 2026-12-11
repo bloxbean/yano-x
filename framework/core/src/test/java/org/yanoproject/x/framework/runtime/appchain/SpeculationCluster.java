@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -120,7 +121,12 @@ final class SpeculationCluster implements AutoCloseable {
     volatile Consumer<Sent> onSend = ignored -> { };
     /** A signed envelope this is true for is not relayed: the send fails after signing, like a crash before relay. */
     volatile Route failSend = (from, to, envelope) -> false;
+    /** True to keep the D2 fast-commit barrier's own timing decision (r9); false lets speculation always start. */
+    boolean timedSpeculation;
     long roundTimeoutMs = 10_000;
+    private final List<CompletableFuture<Integer>> prunes = new CopyOnWriteArrayList<>();
+    private java.util.concurrent.ExecutorService pruner =
+            Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "speculation-cluster-pruner"));
     long blockIntervalMs = 2_000;
     int maxBlockMessages = 10;
     int threshold = 2;
@@ -201,6 +207,15 @@ final class SpeculationCluster implements AutoCloseable {
                     return batch;
                 });
         engines[member].setWallClock(() -> System.currentTimeMillis() + clockOffset[member].get());
+        if (!timedSpeculation) {
+            // These tests exercise speculation itself: the D2 fast-commit barrier always lets it start.
+            engines[member].setFastCommitGate(new FastCommitGate() {
+                @Override
+                synchronized boolean speculate() {
+                    return true;
+                }
+            });
+        }
         engines[member].setSystemWorkProbe(() -> systemWorkPending.contains(member));
         engines[member].setMandatoryInputDue(slot -> mandatoryInputDue.contains(member));
         engines[member].setEnvelopeRelay(envelope -> {
@@ -221,6 +236,7 @@ final class SpeculationCluster implements AutoCloseable {
     /** Stops {@code member} and starts a new engine on the same ledger, as a restart does. */
     void restart(int member) throws Exception {
         stop(member);
+        awaitPrunes();
         ledgers.get(member).close();
         openLedger(member);
         createEngine(member);
@@ -505,11 +521,43 @@ final class SpeculationCluster implements AutoCloseable {
                 engine.closeCompletion().toCompletableFuture().get(10, TimeUnit.SECONDS);
             }
         }
+        awaitPrunes(); // the closed engines released their stamps: a queued prune can finish
         for (AppLedgerStore ledger : ledgers) {
             if (ledger != null) {
                 ledger.close();
             }
         }
+    }
+
+    /**
+     * Prunes {@code member}'s MPF proofs below {@code height} on another thread. The cluster joins it before it closes
+     * that store, also when the test failed first: a store closed under a running sweep crashes the JVM in RocksDB.
+     */
+    CompletableFuture<Integer> pruneAsync(int member, long height) {
+        MpfAuthenticatedStateBackend backend = (MpfAuthenticatedStateBackend) ledgers.get(member).stateBackend();
+        return pruneAsync(() -> backend.pruneBefore(height));
+    }
+
+    /** {@link #pruneAsync(int, long)} for a prune that records more than its result. */
+    CompletableFuture<Integer> pruneAsync(java.util.function.Supplier<Integer> prune) {
+        CompletableFuture<Integer> future = CompletableFuture.supplyAsync(prune, pruner);
+        prunes.add(future);
+        return future;
+    }
+
+    /** Waits for every prune this cluster started; refuses to let a store close under one still running. */
+    private void awaitPrunes() throws InterruptedException {
+        for (CompletableFuture<Integer> prune : prunes) {
+            try {
+                prune.get(30, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.ExecutionException failed) {
+                // the test reports it; the sweep has ended either way
+            } catch (java.util.concurrent.TimeoutException stuck) {
+                throw new AssertionError("a prune is still running: its store must not close (I12)", stuck);
+            }
+        }
+        pruner.shutdown();
+        pruner = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "speculation-cluster-pruner"));
     }
 
     static void await(String what, BooleanSupplier condition) throws InterruptedException {

@@ -156,6 +156,8 @@ public final class AppChainEngine implements AutoCloseable {
     private final ExecutorService lane;
     /** ADR-069 D11: speculation counters, read from any thread. */
     private final SpeculationMetrics speculationMetrics = new SpeculationMetrics();
+    /** ADR-069 D2 start barrier {@code fast-commit} (r9): speculate only while the commit round-trip is the longer. */
+    private volatile FastCommitGate fastCommitGate = new FastCommitGate();
     /** ADR-069 D9: set when a divergence stops speculation on this node until it restarts. */
     private volatile boolean speculationTripped;
     /**
@@ -945,6 +947,11 @@ public final class AppChainEngine implements AutoCloseable {
         return compactMetrics;
     }
 
+    /** Test seam: the D2 fast-commit barrier's history (engine thread; before the first block in practice). */
+    void setFastCommitGate(FastCommitGate gate) {
+        executor.execute(() -> fastCommitGate = Objects.requireNonNull(gate, "gate"));
+    }
+
     /**
      * True on this engine's event-loop thread, where finalized-block listeners run. Work that waits for the state
      * backend's write lock must not run there: a speculative child may hold a read stamp that only this thread can
@@ -1271,6 +1278,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             long timestamp = Math.max(now, parentTimestamp);
             L1Ref ref = l1Ref;
+            long serialBuildStart = System.nanoTime();
             List<AppMessage> candidates = withoutFloorBreakingApprovals(height,
                     selectMessages(height, timestamp, mandatoryInputs, observationResults,
                             freshProposalMaxBytes(height)),
@@ -1301,6 +1309,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
 
             AppliedBlock applied = applyBlock(candidate);
+            fastCommitGate.recordSerialBuild(System.nanoTime() - serialBuildStart); // D2 fast-commit
             proposeApplied(applied.block, applied, null, false, false);
         } catch (Throwable e) {
             Throwable outcome = discardRoundAfterFailure(e);
@@ -1354,6 +1363,7 @@ public final class AppChainEngine implements AutoCloseable {
                 CertifiedConsensusCodec.Phase.PREPARE, round));
         round.prepares.put(signer.publicKeyHex(), signature);
 
+        round.sentNanos = System.nanoTime(); // D2 fast-commit: the round-trip starts at the send
         AppMessage proposalEnvelope = recorded ? resendRecordedEnvelope(record) : null;
         boolean resent = proposalEnvelope != null;
         if (!resent) {
@@ -2085,6 +2095,8 @@ public final class AppChainEngine implements AutoCloseable {
         final long startedNanos = System.nanoTime();
         /** The lane's execution time, once it finished (D11). */
         volatile long executionNanos = -1;
+        /** The engine thread's selection time for this child (D2 fast-commit). */
+        volatile long selectionNanos;
         SpeculativeTask<AppliedBlock> task;
         /**
          * Engine thread: announced before its parent committed (D6a, {@code full}). Its publication record binds: at
@@ -2447,6 +2459,11 @@ public final class AppChainEngine implements AutoCloseable {
             speculationMetrics.barrier(precondition);
             return;
         }
+        if (!fastCommitGate.speculate()) {
+            // D2 (r9): this leader's rounds commit faster than the lane would build; the serial path is faster.
+            speculationMetrics.barrier("fast-commit");
+            return;
+        }
         Optional<PipelineBarrier.Reason> barrier = speculationBarrier(parent, round.applied.systemInputs);
         if (barrier.isPresent()) {
             speculationMetrics.barrier(barrier.get().label());
@@ -2474,6 +2491,7 @@ public final class AppChainEngine implements AutoCloseable {
         CandidateState candidate = opened.get();
         boolean held = false;
         try {
+            long selectionStart = System.nanoTime();
             SpeculativeSelection selection = selectSpeculative(parent, readOnly(candidate, parent.height()),
                     timestamp, freshProposalMaxBytes(height));
             if (!selection.speculates()) {
@@ -2487,6 +2505,7 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
             HeldSpeculation speculative = new HeldSpeculation(round, child, selection.deferredRemovals(), candidate);
+            speculative.selectionNanos = System.nanoTime() - selectionStart;
             // A lane that refuses the task (it is stopping) leaves a finished task; the candidate is then closed by
             // the discard, as it was never handed over. Under full, a finished build is judged for an early
             // announcement on the engine thread (D6a).
@@ -2730,6 +2749,7 @@ public final class AppChainEngine implements AutoCloseable {
             AppliedBlock applied = applyOn(held.block, context, held.candidate);
             held.executionNanos = System.nanoTime() - start;
             speculationMetrics.built(held.executionNanos);
+            fastCommitGate.recordLaneBuild(held.selectionNanos + held.executionNanos);
             return applied;
         } catch (RuntimeException | Error failure) {
             speculationMetrics.laneFailed(System.nanoTime() - start);
@@ -3518,6 +3538,7 @@ public final class AppChainEngine implements AutoCloseable {
         ledger.putVoteLock(height, round.view, blockHash);
         round.prepares.put(signer.publicKeyHex(),
                 signer.sign(certifiedVoteDigest(CertifiedConsensusCodec.Phase.PREPARE, round)));
+        round.sentNanos = System.nanoTime(); // D2 fast-commit: the round-trip starts at the send
         AppMessage envelope = broadcast.apply(ConsensusCodec.TOPIC_REPROPOSE,
                 CertifiedConsensusCodec.encodeRepropose(currentView, currentJustification,
                         AppBlockCodec.serialize(block)));
@@ -5851,6 +5872,9 @@ public final class AppChainEngine implements AutoCloseable {
             reconcileAfterFailedCommit(failure);
             throw failure;
         }
+        if (round.proposedHere && round.sentNanos != 0) {
+            fastCommitGate.recordCommit(System.nanoTime() - round.sentNanos); // D2 fast-commit
+        }
         // Only once the block is durable, as on the catch-up path: a failed write leaves this member in its view
         // with its timeout votes, so it can still time out toward a view a peer answers with the finality evidence.
         finishHeight(finalBlock, round.blockHash);
@@ -6810,6 +6834,11 @@ public final class AppChainEngine implements AutoCloseable {
         final Map<String, byte[]> commits = new LinkedHashMap<>();
         CertifiedConsensusCodec.QuorumCertificate preparedQc;
         final long startedAt = System.currentTimeMillis();
+        /**
+         * When this node sent the proposal or re-proposal (or relayed its recorded envelope), or 0: the D2 fast-commit
+         * round-trip starts here, after the record, vote-lock and envelope writes that precede the send.
+         */
+        long sentNanos;
         /** This node proposed or re-proposed the round's block in the round view (ADR-069 D2 item 2). */
         boolean proposedHere;
         /** ADR-070 D8: this node sent the round's block as a compact proposal, so a need-full may be answered. */

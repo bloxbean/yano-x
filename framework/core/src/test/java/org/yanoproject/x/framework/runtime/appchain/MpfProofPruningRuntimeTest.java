@@ -67,16 +67,17 @@ class MpfProofPruningRuntimeTest {
                     8, ledger.stateRoot(), 9);
             candidate.put(bytes("candidate"), bytes("prepared"));
             StagedStateCommit prepared = (StagedStateCommit) candidate.prepare();
-            var executor = Executors.newSingleThreadExecutor();
-            try {
-                var pruning = executor.submit(() -> ledger.pruneStateProofsBefore(6));
-                Thread.sleep(100);
-                assertThat(pruning).isNotDone();
-                prepared.close();
-                assertThat(pruning.get(10, TimeUnit.SECONDS)).isGreaterThanOrEqualTo(0);
-            } finally {
-                prepared.close();
-                executor.shutdownNow();
+            // close() waits for the prune: the store is never cleaned up under a running sweep, even after a failure.
+            try (var executor = Executors.newSingleThreadExecutor()) {
+                try {
+                    var pruning = executor.submit(() -> ledger.pruneStateProofsBefore(6));
+                    Thread.sleep(100);
+                    assertThat(pruning).isNotDone();
+                    prepared.close();
+                    assertThat(pruning.get(10, TimeUnit.SECONDS)).isGreaterThanOrEqualTo(0);
+                } finally {
+                    prepared.close(); // first: the prune waits for this stamp
+                }
             }
 
             // CCL's mark-set names: 0.8.0-pre7 onwards, and 0.8.0-pre6.

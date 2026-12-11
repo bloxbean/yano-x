@@ -243,7 +243,7 @@ class SpeculationRecoveryTest {
                 && cluster.machines[A].laneExecutions.get() == 2 && cluster.machines[A].concurrent.get() == 1);
         MpfAuthenticatedStateBackend backend =
                 (MpfAuthenticatedStateBackend) cluster.ledgers.get(A).stateBackend();
-        CompletableFuture<Integer> prune = CompletableFuture.supplyAsync(() -> backend.pruneBefore(1));
+        CompletableFuture<Integer> prune = cluster.pruneAsync(A, 1);
         await("the prune is queued", () -> backend.prunePending() || prune.isDone());
         cluster.awaitAll("three heights", 3);
         prune.get(10, TimeUnit.SECONDS);
