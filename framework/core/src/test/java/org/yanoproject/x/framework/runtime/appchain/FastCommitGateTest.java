@@ -79,6 +79,88 @@ class FastCommitGateTest {
     }
 
     /**
+     * No lock-in on a stale lane mean: the lane measured 900 ms against 600 ms rounds, then the build got cheaper (a
+     * 100 ms serial build). Skipped rounds never refresh the lane window; after 8 consecutive serial builds it is
+     * dropped and the gate resumes on twice the fresh serial mean.
+     */
+    @Test
+    void aStaleLaneMeanIsDroppedAfterAWindowOfSerialBuilds() {
+        FastCommitGate gate = new FastCommitGate();
+        for (int round = 0; round < 8; round++) {
+            gate.recordCommit(600 * MS);
+            gate.recordLaneBuild(900 * MS);
+        }
+        assertThat(gate.speculate()).isFalse();
+        for (int round = 0; round < 7; round++) {
+            gate.recordSerialBuild(100 * MS);
+            gate.recordCommit(600 * MS);
+            assertThat(gate.speculate()).as("serial build %d: the lane window still stands", round + 1).isFalse();
+        }
+        gate.recordSerialBuild(100 * MS);
+        assertThat(gate.speculate()).as("the eighth serial build drops the stale lane mean").isTrue();
+        gate.recordLaneBuild(200 * MS); // the lane is fast now too
+        gate.recordCommit(600 * MS);
+        assertThat(gate.speculate()).as("a fresh lane mean decides").isTrue();
+    }
+
+    /** A lane that really is slower than the rounds is re-probed at most once in nine blocks. */
+    @Test
+    void aSlowLaneIsProbedAtMostOnceInNineBlocks() {
+        FastCommitGate gate = new FastCommitGate();
+        for (int round = 0; round < 8; round++) {
+            gate.recordCommit(600 * MS);
+            gate.recordLaneBuild(900 * MS);
+        }
+        int probes = 0;
+        for (int block = 0; block < 90; block++) {
+            if (gate.speculate()) {
+                probes++;
+                gate.recordLaneBuild(900 * MS);
+            } else {
+                gate.recordSerialBuild(100 * MS);
+            }
+            gate.recordCommit(600 * MS);
+        }
+        assertThat(probes).isEqualTo(10);
+    }
+
+    /**
+     * The round-trip starts at the send: time spent before it (here 400 ms in the in-flight hook, which runs between
+     * the publication-record write and the vote-lock write, standing in for slow durable writes) is not consensus
+     * latency. With 100 ms builds and millisecond rounds, the leader must keep building serially.
+     */
+    @Test
+    void slowWritesBeforeTheSendDoNotMakeAFastRoundQualify() throws Exception {
+        cluster = new SpeculationCluster(directory);
+        cluster.timedSpeculation = true;
+        cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
+        cluster.set("block.speculation", "leader", A);
+        cluster.start();
+        FastCommitGate gate = new FastCommitGate();
+        for (int round = 0; round < FastCommitGate.WINDOW; round++) {
+            gate.recordCommit(5 * MS);
+            gate.recordSerialBuild(100 * MS);
+        }
+        cluster.engines[A].setFastCommitGate(gate);
+        cluster.machines[A].engineSleepMs = 100;
+        cluster.machines[A].laneSleepMs = 100;
+        cluster.engines[A].setBlockInFlightHook(block -> {
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        cluster.fill(1, 100);
+        cluster.engines[A].proposeTick();
+        SpeculationCluster.await("ten heights", 60_000, () -> java.util.Arrays.stream(cluster.engines)
+                .allMatch(engine -> engine.tipHeight() >= 10));
+        assertThat(cluster.metrics(A).barrierCount("fast-commit")).isPositive();
+        assertThat(cluster.metrics(A).publishedCount()).as("no fast round qualified").isZero();
+        cluster.sameChain();
+    }
+
+    /**
      * On the engine: rounds on an in-memory network commit in milliseconds while every block takes 150 ms to build
      * (on either thread), so the leader never speculates and counts the barrier; with slow members (300 ms per member
      * execution, so rounds take longer than the leader's quick builds) it speculates. The gate starts from a fast

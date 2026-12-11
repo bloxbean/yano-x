@@ -1319,6 +1319,7 @@ public final class AppChainEngine implements AutoCloseable {
                 CertifiedConsensusCodec.Phase.PREPARE, round));
         round.prepares.put(signer.publicKeyHex(), signature);
 
+        round.sentNanos = System.nanoTime(); // D2 fast-commit: the round-trip starts at the send
         AppMessage proposalEnvelope = recorded ? resendRecordedEnvelope(record) : null;
         boolean resent = proposalEnvelope != null;
         if (!resent) {
@@ -3458,6 +3459,7 @@ public final class AppChainEngine implements AutoCloseable {
         ledger.putVoteLock(height, round.view, blockHash);
         round.prepares.put(signer.publicKeyHex(),
                 signer.sign(certifiedVoteDigest(CertifiedConsensusCodec.Phase.PREPARE, round)));
+        round.sentNanos = System.nanoTime(); // D2 fast-commit: the round-trip starts at the send
         AppMessage envelope = broadcast.apply(ConsensusCodec.TOPIC_REPROPOSE,
                 CertifiedConsensusCodec.encodeRepropose(currentView, currentJustification,
                         AppBlockCodec.serialize(block)));
@@ -5181,8 +5183,8 @@ public final class AppChainEngine implements AutoCloseable {
             reconcileAfterFailedCommit(failure);
             throw failure;
         }
-        if (round.proposedHere) {
-            fastCommitGate.recordCommit(System.nanoTime() - round.startedNanos); // D2 fast-commit
+        if (round.proposedHere && round.sentNanos != 0) {
+            fastCommitGate.recordCommit(System.nanoTime() - round.sentNanos); // D2 fast-commit
         }
         // Only once the block is durable, as on the catch-up path: a failed write leaves this member in its view
         // with its timeout votes, so it can still time out toward a view a peer answers with the finality evidence.
@@ -6123,7 +6125,11 @@ public final class AppChainEngine implements AutoCloseable {
         final Map<String, byte[]> commits = new LinkedHashMap<>();
         CertifiedConsensusCodec.QuorumCertificate preparedQc;
         final long startedAt = System.currentTimeMillis();
-        final long startedNanos = System.nanoTime();
+        /**
+         * When this node sent the proposal or re-proposal (or relayed its recorded envelope), or 0: the D2 fast-commit
+         * round-trip starts here, after the record, vote-lock and envelope writes that precede the send.
+         */
+        long sentNanos;
         /** This node proposed or re-proposed the round's block in the round view (ADR-069 D2 item 2). */
         boolean proposedHere;
         /** The block's state root came from a speculative execution on the lane (ADR-069 D9). */
