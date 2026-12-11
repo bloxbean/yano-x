@@ -22,6 +22,13 @@ Tests (all in `framework/core/src/test/java/.../runtime/appchain/`):
 | T9 governance, D6 latency case | `StickyViewGovernanceTest` |
 | T11 history (D5) | `StickyViewHistoryTest` |
 | T11 profile binding (D9), tip-0 records | `StickyViewProfileTest`, `ConsensusProfileGuardTest`, `AppChainConsensusProfileCommitmentTest` |
+| D9 atomic lock record | `AppChainEngineConsensusHardeningTest.failedLockedEnvelopeWriteLeavesNeitherTheLockNorTheEnvelope` |
+| D9 fixed proposer is a member | `AppChainConfigParserTest.theFixedProposerMustBeAMemberWhereverItIsConfigured` (`framework/config`) |
+| D9 geneses commit the sequencer | `GovernedGenesisSequencerRuntimeTest` (`state-machines/stdlib`, starts through `AppChainSubsystem`), `TrustRegistryGenesisTest`, `ShowcaseAuthenticatedMapConfigTest`, `DeploymentRendererTest.passesTheSelectedSequencerToTheGenesisGenerator` |
+
+Mutants: `YANO_VERSION=... YANO_JVM_DIST=... USE_MAVEN_LOCAL=true GRADLE_FLAGS=--offline
+python3 qa/adr073/mutants/run.py <clean worktree> [M1,M2,...]`, then `python3 qa/adr073/mutants/report.py <commit>
+qa/adr073/mutations.md` (the runner keeps its results next to itself in `results.json`).
 
 The cluster scenarios lower the hand-back interval to 8 through a package-private test seam
 (`AppChainEngine.setHandBackIntervalForTesting`); T1 and T3 use the protocol constant 1024.
