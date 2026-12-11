@@ -58,7 +58,7 @@ every step reached FINAL.
 | `wan-vm3l-7`: laptop member not in the quorum (3 of 4) | 1,400/s step | `off` 1,376.1/s, `leader` 1,331.9/s |
 | `wan-geo3-7`: laptop + 2 VM nodes, threshold 3 of 3, WAN round trip (~0.41 s) inside every quorum | last good step | `geo-off` 900/s, `geo-leader` 400/s |
 | | sustained 640/s for 300 s, submit-to-final p50 | `off` 2.68 s, `leader` 3.78 s |
-| `wan-geo3r-7`: as `wan-geo3-7`, rotating leader | last good step | `geo-rot-off` 900/s, `geo-rot-leader` pending (in progress at r10) |
+| `wan-geo3r-7`: as `wan-geo3-7`, rotating leader | last good step | `geo-rot-off` 900/s, `geo-rot-leader` 400/s; sustained 640/s p50 3.12 s vs 3.98 s, p95 5.92 s vs 9.52 s; with rotation about 72 % of attempts stop at the `not-leader` barrier, since the next height belongs to another node |
 
 **Correctness held.** Zero divergence in every phase (the speculation and executor counters on every node, and the
 parity check of height, root and message root after every step). The shadow qualification phase (`Q`: `shadow`,
