@@ -276,6 +276,42 @@ public final class AppLedgerStore implements AutoCloseable {
                 : Optional.empty();
     }
 
+    /**
+     * A RocksDB integer property ({@code rocksdb.total-sst-files-size}, {@code rocksdb.estimate-pending-compaction-bytes}
+     * and the like) of each column family, by family name; a family that does not report it is left out. Measurement
+     * only (ADR-071 M0).
+     */
+    Map<String, Long> rocksLongProperty(String property) {
+        Map<String, Long> values = new LinkedHashMap<>();
+        for (ColumnFamilyHandle handle : cfHandles) {
+            try {
+                values.put(new String(handle.getName(), StandardCharsets.UTF_8), db.getLongProperty(handle, property));
+            } catch (RocksDBException unavailable) {
+                // a property this family does not report
+            }
+        }
+        return values;
+    }
+
+    /** A RocksDB string property ({@code rocksdb.cfstats} and the like) of the MPF node column family. */
+    String mpfNodesRocksProperty(String property) {
+        for (ColumnFamilyHandle handle : cfHandles) {
+            try {
+                if (Arrays.equals(handle.getName(), CF_MPF_NODES)) {
+                    return db.getProperty(handle, property);
+                }
+            } catch (RocksDBException unavailable) {
+                return "";
+            }
+        }
+        return "";
+    }
+
+    /** The MPF backend's cost counters (ADR-071 M0); empty on another state commitment profile. */
+    Optional<MpfCostCounters> mpfCost() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf ? Optional.of(mpf.cost()) : Optional.empty();
+    }
+
     /** Bounds the MPF node cache ({@code state.mpf-node-cache.max-bytes}, node-local); {@code 0} disables it. */
     void mpfNodeCacheMaxBytes(long maxBytes) {
         mpfNodeCache().ifPresent(cache -> cache.resize(maxBytes));

@@ -797,10 +797,14 @@ public class AppChainResource {
                 optionalStateIdentity(gateway).ifPresent(identity -> {
                     Map<String, Object> view = commitmentView(identity, gateway.tipHeight(),
                             gateway.stateRoot(), safeOldestProvableHeight(gateway));
-                    // The view replaces the runtime section; keep its node-local MPF node-cache counters.
-                    if (runtimeCommitment instanceof Map<?, ?> runtime
-                            && runtime.get("mpfNodeCache") instanceof Map<?, ?> nodeCache) {
-                        view.put("mpfNodeCache", nodeCache);
+                    // The view replaces the runtime section; keep its node-local MPF node-cache and cost counters.
+                    if (runtimeCommitment instanceof Map<?, ?> runtime) {
+                        if (runtime.get("mpfNodeCache") instanceof Map<?, ?> nodeCache) {
+                            view.put("mpfNodeCache", nodeCache);
+                        }
+                        if (runtime.get("mpfCost") instanceof Map<?, ?> cost) {
+                            view.put("mpfCost", cost);
+                        }
                     }
                     status.put("stateCommitment", view);
                 });
