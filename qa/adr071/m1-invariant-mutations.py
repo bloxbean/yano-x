@@ -8,10 +8,9 @@ mutation whose tests still pass is reported as SURVIVED. Run from the repository
 
 The edit must match exactly once, so a refactoring that moves the rule makes the script fail loudly.
 
-Two I15 mutations are controls that survive by design: the certificate path compares the evidence block's hash with
-the inclusion proof's, and the hash commits the header's height and messages root, so dropping either of those two
-comparisons alone changes no verdict. Dropping the hash comparison, or the whole binding, is killed.
-The recorded run is m1-invariant-mutations.log.
+Every I15 comparison (block hash, height, messages root, leaf count) is its own mutation: the certificate test holds
+the evidence block and its hash fixed and varies one field of the inclusion proof at a time, so each comparison alone
+decides a verdict. The recorded run is m1-invariant-mutations.log.
 """
 import pathlib
 import subprocess
@@ -73,12 +72,20 @@ MUTATIONS = [
     ("I15", "the evidence block's hash is not compared", CLIENT,
      "                && Arrays.equals(AppBlockCodec.blockHash(block), inclusion.blockHash())\n", "",
      ":sdk:client:test --tests *MessageProofVerifierCertificateTest"),
-    ("I15", "the evidence block's height is not compared (the hash still binds it)", CLIENT,
+    ("I15", "the evidence block's height is not compared", CLIENT,
      "                && block.height() == inclusion.blockHeight()\n", "",
      ":sdk:client:test --tests *MessageProofVerifierCertificateTest"),
-    ("I15", "the evidence block's messages root is not compared (the hash still binds it)", CLIENT,
+    ("I15", "the evidence block's leaf count is not compared", CLIENT,
+     "                && block.messages().size() == inclusion.leafCount()\n", "",
+     ":sdk:client:test --tests *MessageProofVerifierCertificateTest"),
+    ("I15", "the evidence block's messages root is not compared", CLIENT,
      "                && Arrays.equals(block.messagesRoot(), inclusion.messagesRoot());",
      "                ;", ":sdk:client:test --tests *MessageProofVerifierCertificateTest"),
+    ("I15", "the portable bundle ignores the certified message count",
+     "sdk/client/src/main/java/org/yanoproject/x/client/PortableProofBundle.java",
+     "                trustedBlock.messagesRoot(), messageProof.messageId())\n                && messageProof.leafCount() == trustedBlock.messageCount();",
+     "                trustedBlock.messagesRoot(), messageProof.messageId());",
+     ":sdk:client:test --tests *PortableProofBundleTest"),
 ]
 
 

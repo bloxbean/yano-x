@@ -594,13 +594,14 @@ receipt_route() { # <node> <intentId> [height ordinal]
 }
 
 ret_prune() {
-  local id h r code tip frozen offset=$(( 366 * 86400000 ))
+  local id h o r code tip frozen offset=$(( 366 * 86400000 ))
   id=$(cat "$RUN/payment.id"); h=$(jq -r .height < "$RUN/payment-receipt.json")
   note "R9: criterion 16: app-block time moved a year and a day (devnet clock offset); the receipt stays provable"
   start_members a b c
   until_true 300 ledger_frozen && pass "the ledger recorded the freeze: $(api a info | jq -c '.exitMode | {frozen, frozenHeight}')" || fail "freeze not recorded"
   frozen=$(api a info | jq -r .exitMode.frozenHeight)
   r=$(receipt_route a "$id"); echo "$r" | sed "\$d" > "$RUN/receipt-before.json"
+  o=$(jq -r .proof.ordinal < "$RUN/receipt-before.json") # the saved receipt's position in its block
   note "    before: $(echo "$r" | sed "\$d" | jq -c '{found, status, height: .proof.height, ordinal: .proof.ordinal, stateHeight: .proof.stateHeight}') HTTP $(echo "$r" | tail -1)"
   stop_members a b c
   EXTRA_APP_ARGS="-Dyano.app-chain.consensus.devnet-clock-offset-ms=$offset" start_members a b c
@@ -613,7 +614,7 @@ ret_prune() {
   r=$(receipt_route a "$id"); code=$(echo "$r" | tail -1)
   note "    id-only lookup: $(echo "$r" | sed "\$d" | jq -c '{found, status}') HTTP $code"
   echo "$r" | sed "\$d" | jq -e '.status == "AVAILABLE"' >/dev/null && pass "a year and a day later the receipt is still proved by id" || fail "id lookup a year later: $r"
-  r=$(receipt_route a "$id" "$h" 0); code=$(echo "$r" | tail -1)
+  r=$(receipt_route a "$id" "$h" "$o"); code=$(echo "$r" | tail -1)
   [ "$code" = 200 ] && echo "$r" | sed "\$d" | jq -e '.status == "AVAILABLE"' >/dev/null \
     && pass "with the saved height and ordinal: AVAILABLE" || fail "saved-position lookup: $r"
   note "    the entry of block $h at the tip: $(state_proof a "$(entry_key "$h")" | jq -c '{presence, committedHeight}'); at the frozen height $frozen: $(state_proof a "$(entry_key "$h")" "$frozen" | jq -c '{presence, committedHeight}')"
