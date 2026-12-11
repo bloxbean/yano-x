@@ -14,6 +14,7 @@ import org.yanoproject.runtime.chain.InMemoryChainState;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
+import org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures;
 
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
@@ -44,6 +45,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  *   <li>with {@code full}: the leader announces blocks early, {@code b} votes with pre-executed blocks, the serial
  *       member {@code c} raises no alert, and {@code b} is restarted while it holds a pre-executed block.</li>
  * </ul>
+ *
+ * <p>Each node's fast-commit start barrier (D2 r9) is held open, so the lane path runs whatever the loopback
+ * timing.</p>
  *
  * <p>Anchoring needs an L1 and is not part of this harness; the release-QA cluster ids cover it (M4).</p>
  */
@@ -310,6 +314,9 @@ class AppChainSpeculationClusterIntegrationTest {
         thread.start();
         Thread.sleep(800);
         node.start();
+        // T12 exercises speculation itself, not the node-local fast-commit timing (D2 r9), which on loopback rounds
+        // would mostly build serially.
+        AppLedgerTestFixtures.openFastCommitGate(node);
     }
 
     private boolean fullyConnected(AppChainSubsystem node) {
