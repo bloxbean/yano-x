@@ -1720,6 +1720,23 @@ class AssetPaymentsDomainApiTest {
     }
 
     @Test
+    void aLaneDepositBeforeTheThreadIsPlacedIsHeldNotNeverCredited() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        chain.list(OpenVaultFixture.NEWT, "NEWT");
+        chain.block(chain.topUp(OpenVaultFixture.NEWT_LANE, OpenVaultFixture.FLOOR).message());
+        chain.openGate();
+        // Every other gate holds; the readiness fact of the exit-mode thread is not committed yet.
+        ledger.writer().delete(AssetPaymentsContract.readyThreadKey());
+        String unit = HEX.formatHex(OpenVaultFixture.NEWT.policyId()) + "4e455754";
+        JsonNode newt = assetInstructions(unit, 200);
+        assertThat(newt.path("held").asBoolean()).isTrue();
+        assertThat(texts(newt.path("warnings"))).singleElement(STRING).startsWith("HELD_UNTIL_CREDITABLE");
+        assertThat(newt.path("error").isMissingNode()).isTrue();
+        assertThat(newt.path("outcome").asText()).isEqualTo("HELD");
+        assertThat(texts(newt.path("heldBy"))).containsExactly("THREAD_NOT_PLACED");
+    }
+
+    @Test
     void depositInstructionsResolveAnyAssetToItsVaultItsLaneOrTheOpenVaultWithAHeldWarning() throws Exception {
         OpenVaultFixture.Chain chain = openChain();
         chain.block(chain.anchorIfNeeded()); // the dedicated vaults credit once the anchor gate holds
