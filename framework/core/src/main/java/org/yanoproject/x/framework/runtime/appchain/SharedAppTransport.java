@@ -114,6 +114,12 @@ class SharedAppTransport {
         }
     }
 
+    /** The shared session's protocol-100 agent for {@code endpointKey}, or null when it is not armed. */
+    com.bloxbean.cardano.yaci.core.protocol.appmsg.n2n.AppMsgSubmissionAgent agent(String endpointKey) {
+        Handle handle = handles.get(endpointKey);
+        return handle == null ? null : handle.manager().getAppMsgSubmissionAgent();
+    }
+
     boolean isUp(String endpointKey) {
         Handle handle = handles.get(endpointKey);
         return handle != null && handle.isUp();
@@ -125,8 +131,9 @@ class SharedAppTransport {
         if (handle == null || !handle.isUp()) {
             return AgentOffer.Result.RETRY;
         }
+        // The shared agent's ordinary lane is sized by the union configuration (ADR-060 D1).
         return AgentOffer.offer(handle.manager().getAppMsgSubmissionAgent(), message,
-                AgentOffer.DEFAULT_AGENT_QUEUE_LIMIT);
+                unionConfig.getMaxPendingMessages());
     }
 
     /**

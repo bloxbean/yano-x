@@ -1334,11 +1334,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         // ADR-068 D7: until a cutover's legacy height finalizes, its re-proposal body may reach P + R(n) + 64.
         long limit = Math.max(config.blockMaxBytes() + TRANSPORT_ENVELOPE_MARGIN, legacyReproposeBound());
         int maxSize = (int) Math.min(Integer.MAX_VALUE, Math.max(config.maxMessageBytes(), limit));
-        return AppMsgSubmissionConfig.builder()
+        return AppGossipTransport.sized(config)
                 .chainIds(Set.of(config.chainId()))
                 .maxMessageSize(maxSize)
                 .maxTtlSeconds(config.maxTtlSeconds())
-                .validator(this::verifyEnvelope)
+                .validator(AppGossipTransport.parallel(this::verifyEnvelope))
                 .build();
     }
 
@@ -1388,7 +1388,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             return AppMsgValidator.Result.reject("missing signature");
         }
 
-        if (!AppMessageSigner.verify(proof, message.signedBodyBytes(), sender)) {
+        if (!AppMessageSigner.verifyEnvelope(message)) {
             countDrop("bad_auth");
             return AppMsgValidator.Result.reject("signature verification failed");
         }
@@ -1820,8 +1820,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
             receivedCount.incrementAndGet();
             afterInboundSightingForTesting.accept(message);
+            // A copy of a message an earlier full pool dropped is re-admitted but not relayed again: this node
+            // relayed the first copy already (ADR-060 D5).
+            boolean retry = seenMessageIds.consumeRetry(messageIdHex);
             pooled = admitToPool(message, knownFloor);
-            relay(message);
+            if (!retry) {
+                relay(message);
+            }
         } finally {
             order.unlock();
         }
@@ -1955,7 +1960,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             return false;
         }
         if (added == AppMsgPool.AddResult.FULL) {
-            // Gossip is best-effort; the drop is surfaced via counters, not errors
+            // Gossip is best-effort; the drop is surfaced via counters, not errors. Forget the sighting so a copy
+            // relayed by another peer or re-offered after a reconnect is admitted once there is room (ADR-060 D5).
+            seenMessageIds.forgetForRetry(message.getMessageIdHex(), message.getExpiresAt());
             countDrop("pool_full");
             AppMessageLog.LOG.debug("App-chain '{}' pool full ({}): dropped inbound message {}",
                     config.chainId(), pool.capacity(), message.getMessageIdHex());
@@ -4764,6 +4771,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         status.put("peers", peers);
         status.put("peerTransports", peerTransports);
+        // ADR-060: per-peer outbound queue depths (agent ordinary lane, priority lane, held back, replay cache).
+        Map<String, Object> peerQueues = new LinkedHashMap<>();
+        for (AppPeerLink peerClient : peerClients) {
+            try {
+                peerQueues.put(peerClient.peerId(), peerClient.queueStatus().toStatus());
+            } catch (RuntimeException failure) {
+                peerQueues.put(peerClient.peerId(), AppPeerLink.QueueStatus.EMPTY.toStatus());
+            }
+        }
+        status.put("peerQueues", peerQueues);
         CatchUpReply reply = lastCatchUpReply;
         status.put("catchUp", Map.of("lastReplyPeer", reply.peer(), "lastReplyBlocks", reply.blocks(),
                 "emptyReplies", emptyCatchUpReplies.get()));
@@ -4795,6 +4812,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         status.put("submissionsPaused", submissionsPaused.get());
         status.put("peers", Map.of());
         status.put("peerTransports", Map.of());
+        status.put("peerQueues", Map.of());
         // Consensus-affecting configuration remains observable before the
         // first start and between generations. This branch must stay
         // resource-free because the ledger and plugin products may already be

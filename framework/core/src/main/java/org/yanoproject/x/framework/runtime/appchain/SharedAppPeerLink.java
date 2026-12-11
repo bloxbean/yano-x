@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.Iterator;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -32,13 +33,18 @@ import java.util.function.Supplier;
  * flush, the hand-off to the shared agent and the drain into a new fallback
  * all happen under the {@link #replayQueue} monitor, and a message waits behind
  * every older one still queued, so a later sender-seq never overtakes an
- * earlier one on this link. Only loss (queue bound, expiry) remains possible.
+ * earlier one on this link. Only loss (queue bound, expiry) remains possible. Consensus and anchor envelopes are
+ * the exception (ADR-060 D2): while the shared session is up they go straight to its priority lane and never wait
+ * behind ordinary messages; they carry no sender-seq order.
  */
 final class SharedAppPeerLink implements AppPeerLink {
 
     /** Shared-session outage before a dedicated fallback connection is dialed. */
     static final long DEFAULT_FALLBACK_GRACE_MS = 15_000;
-    private static final int REPLAY_QUEUE_LIMIT = 200;
+    /** As a dedicated link's replay cache (ADR-060 D1): a short outage must not lose the backlog. */
+    private static final int REPLAY_QUEUE_LIMIT = AppPeerClient.REPLAY_QUEUE_LIMIT;
+    /** And its byte bound: messages up to a whole block each must not pin unbounded heap per peer. */
+    private static final long REPLAY_QUEUE_MAX_BYTES = AppPeerClient.REPLAY_QUEUE_MAX_BYTES;
 
     private final SharedAppTransport transport;
     private final String endpointKey;
@@ -52,6 +58,10 @@ final class SharedAppPeerLink implements AppPeerLink {
      * Its monitor also guards every hand-off and {@link #fallback} installation.
      */
     private final Deque<AppMessage> replayQueue = new ArrayDeque<>();
+    /** Priority-topic entries in {@link #replayQueue}; guarded by its monitor. */
+    private int queuedPriority;
+    /** Sum of {@link #replayQueue}'s message sizes, bounded by {@link #REPLAY_QUEUE_MAX_BYTES}; guarded by it. */
+    private long queuedBytes;
 
     private volatile long sharedDownSince;
     private volatile AppPeerLink fallback;
@@ -103,10 +113,20 @@ final class SharedAppPeerLink implements AppPeerLink {
             if (shutdown) {
                 return;
             }
-            if (replayQueue.size() >= REPLAY_QUEUE_LIMIT) {
-                replayQueue.pollFirst();
+            // ADR-060 D2: a consensus or anchor envelope bypasses the FIFO into the shared agent's priority lane while
+            // the session is up; it waits in the FIFO only for the grace window or the fallback.
+            if (AppChainSystemTopics.isPriorityDiffusion(message.getTopic()) && transport.isUp(endpointKey)
+                    && transport.enqueue(endpointKey, message) != AgentOffer.Result.RETRY) {
+                return;
             }
             replayQueue.addLast(message);
+            queuedBytes += message.getSize();
+            if (isPriority(message)) {
+                queuedPriority++;
+            }
+            while (replayQueue.size() > REPLAY_QUEUE_LIMIT || queuedBytes > REPLAY_QUEUE_MAX_BYTES) {
+                pollHeadLocked(); // the oldest make room, by count and by bytes
+            }
             pumpLocked();
         }
     }
@@ -118,10 +138,14 @@ final class SharedAppPeerLink implements AppPeerLink {
      */
     private void pumpLocked() {
         long now = System.currentTimeMillis() / 1000;
+        if (transport.isUp(endpointKey)) {
+            // Priority envelopes queued while the session was down go first, ahead of the ordinary backlog.
+            offerQueuedPriorityLocked();
+        }
         while (!replayQueue.isEmpty()) {
             AppMessage head = replayQueue.peekFirst();
             if (head.isExpired(now)) {
-                replayQueue.pollFirst();
+                pollHeadLocked();
                 continue;
             }
             if (!transport.isUp(endpointKey)) {
@@ -130,19 +154,58 @@ final class SharedAppPeerLink implements AppPeerLink {
             AgentOffer.Result offered = transport.enqueue(endpointKey, head);
             if (offered == AgentOffer.Result.RETRY) {
                 if (transport.isUp(endpointKey)) {
-                    return; // full shared queue: retried, in order, on the next enqueue or tick
+                    // Full ordinary lane: the head is retried, in order, on the next enqueue or tick.
+                    offerQueuedPriorityLocked();
+                    return;
                 }
                 break; // the session died between the check and the hand-off
             }
-            replayQueue.pollFirst(); // accepted, or refused for good
+            pollHeadLocked(); // accepted, or refused for good
         }
         AppPeerLink current = fallback;
         if (current != null) {
             AppMessage queued;
-            while ((queued = replayQueue.pollFirst()) != null) {
+            while ((queued = pollHeadLocked()) != null) {
                 current.enqueue(queued);
             }
         }
+    }
+
+    /**
+     * Priority topics in the FIFO are never held back behind ordinary entries (ADR-060 D1): they go to the shared
+     * agent now, in queue order, leaving the ordinary entries in place. Caller owns the {@link #replayQueue} monitor.
+     */
+    private void offerQueuedPriorityLocked() {
+        long now = System.currentTimeMillis() / 1000;
+        Iterator<AppMessage> it = replayQueue.iterator();
+        while (queuedPriority > 0 && it.hasNext()) {
+            AppMessage queued = it.next();
+            if (!isPriority(queued)) {
+                continue;
+            }
+            if (!queued.isExpired(now) && transport.enqueue(endpointKey, queued) == AgentOffer.Result.RETRY) {
+                return; // the session went down: the rest waits for the fallback or the next pump
+            }
+            it.remove();
+            queuedPriority--;
+            queuedBytes -= queued.getSize();
+        }
+    }
+
+    /** Caller owns the {@link #replayQueue} monitor. */
+    private AppMessage pollHeadLocked() {
+        AppMessage head = replayQueue.pollFirst();
+        if (head != null) {
+            queuedBytes -= head.getSize();
+            if (isPriority(head)) {
+                queuedPriority--;
+            }
+        }
+        return head;
+    }
+
+    private static boolean isPriority(AppMessage message) {
+        return AppChainSystemTopics.isPriorityDiffusion(message.getTopic());
     }
 
     @Override
@@ -230,7 +293,25 @@ final class SharedAppPeerLink implements AppPeerLink {
         retireFallback();
         synchronized (replayQueue) {
             replayQueue.clear();
+            queuedPriority = 0;
+            queuedBytes = 0;
         }
+    }
+
+    @Override
+    public QueueStatus queueStatus() {
+        int heldBack;
+        synchronized (replayQueue) {
+            heldBack = replayQueue.size();
+        }
+        AppPeerLink current = fallback;
+        if (!transport.isUp(endpointKey) && current != null) {
+            QueueStatus dedicated = current.queueStatus();
+            return new QueueStatus(dedicated.agentQueue(), dedicated.priorityLane(), heldBack + dedicated.heldBack(),
+                    dedicated.replayQueue(), dedicated.rejectedQueueFull());
+        }
+        // The shared agent carries every chain on the session: its depths are the session's, not this chain's.
+        return QueueStatus.ofAgent(transport.isUp(endpointKey) ? transport.agent(endpointKey) : null, heldBack, 0);
     }
 
     @Override

@@ -52,6 +52,9 @@ import java.util.concurrent.TimeUnit;
  *   yano_appchain_peers_connected{chain}     gauge
  *   yano_appchain_engine_slow_tasks_total{chain} function counter (engine tasks over 1 s, each logged at WARN)
  *   yano_appchain_engine_slowest_task_ms{chain} gauge
+ *   yano_appchain_peer_agent_queue{chain,peer} gauge (protocol-100 agent ordinary lane; ADR-060)
+ *   yano_appchain_peer_priority_queue{chain,peer} gauge (consensus/anchor priority lane; ADR-060 D2)
+ *   yano_appchain_peer_held_back{chain,peer} gauge (ordinary messages waiting for agent room, in order)
  *   yano_appchain_stalled{chain}             gauge (0/1 — peer ahead, no progress)
  *   yano_appchain_anchor_lag_blocks{chain}   gauge (tip − last anchored height)
  *   yano_appchain_sink_lag_blocks{chain,sink} gauge (tip − sink cursor)
@@ -188,6 +191,9 @@ public class AppChainMetrics {
      * runtime-owned snapshot exposed by {@link AppChainGateway#effectStats()}.
      */
     void refreshExecutorMeters() {
+        for (StatusSnapshot snapshot : snapshots) {
+            registerPeerQueueMetrics(snapshot);
+        }
         for (EffectStatsSnapshot snapshot : effectSnapshots) {
             List<EffectStatsSnapshot.ExecutorDescriptor> descriptors =
                     snapshot.executorDescriptorsToRegister();
@@ -335,6 +341,8 @@ public class AppChainMetrics {
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "CALLBACK_FAILED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "STATE_UNAVAILABLE");
 
+        registerPeerQueueMetrics(snapshot);
+
         // Per-sink lag gauges for sinks known at startup (config-defined)
         Object sinks = snapshot.get().get("sinks");
         if (sinks instanceof Map<?, ?> sinkMap) {
@@ -435,6 +443,31 @@ public class AppChainMetrics {
             "prefilled-id", "fresh-limit", "judged");
 
     /** Registers only host-defined codes; neither status keys nor plugin prose create tags. */
+    /**
+     * Per-peer outbound queue gauges (ADR-060, Fable's run-7 request): the protocol-100 agent's ordinary lane, its
+     * priority lane and the ordered hold-back. Peers appear in the status once the chain runs, so this registers
+     * whatever peers are new at registration and on every refresh; registering a known gauge again is a no-op.
+     */
+    private void registerPeerQueueMetrics(StatusSnapshot snapshot) {
+        String chain = snapshot.gateway.chainId();
+        for (String peer : snapshot.queuedPeers()) {
+            if (!snapshot.peerGauges.add(peer)) {
+                continue;
+            }
+            Gauge.builder("yano.appchain.peer.agent.queue", snapshot, s -> s.peerQueue(peer, "agentQueue"))
+                    .tag("chain", chain).tag("peer", peer)
+                    .description("Ordinary-lane messages queued on the peer's protocol-100 agent")
+                    .register(registry);
+            Gauge.builder("yano.appchain.peer.priority.queue", snapshot, s -> s.peerQueue(peer, "priorityLane"))
+                    .tag("chain", chain).tag("peer", peer)
+                    .description("Consensus and anchor envelopes queued in the peer's priority lane")
+                    .register(registry);
+            Gauge.builder("yano.appchain.peer.held.back", snapshot, s -> s.peerQueue(peer, "heldBack"))
+                    .tag("chain", chain).tag("peer", peer)
+                    .description("Ordinary messages held back, in order, until the peer's agent has room")
+                    .register(registry);
+        }
+    }
     private void registerAdmissionCounter(String chain, StatusSnapshot snapshot,
                                           String outcome, String statusKey, String code) {
         FunctionCounter.builder("yano.appchain.admission." + outcome, snapshot,
@@ -730,6 +763,8 @@ public class AppChainMetrics {
 
         /** Three fixed series retain their last total across missing or failed status reads. */
         private final Map<String, Double> admissionTotals = new ConcurrentHashMap<>();
+        /** Peers whose queue gauges are registered (ADR-060). */
+        private final java.util.Set<String> peerGauges = ConcurrentHashMap.newKeySet();
 
         StatusSnapshot(AppChainGateway gateway) {
             this.gateway = gateway;
@@ -819,6 +854,18 @@ public class AppChainMetrics {
                 return n.doubleValue();
             }
             return 0d;
+        }
+
+        /** {@code peerQueues[peer][key]} from the status (ADR-060); 0 when absent. */
+        double peerQueue(String peer, String key) {
+            return get().get("peerQueues") instanceof Map<?, ?> queues && queues.get(peer) instanceof Map<?, ?> link
+                    && link.get(key) instanceof Number n ? n.doubleValue() : 0d;
+        }
+
+        /** Peer ids in the status's {@code peerQueues}. */
+        List<String> queuedPeers() {
+            return get().get("peerQueues") instanceof Map<?, ?> queues
+                    ? queues.keySet().stream().map(String::valueOf).toList() : List.of();
         }
 
         double connectedPeers() {

@@ -1698,6 +1698,12 @@ Standard Quarkus Prometheus endpoint `/q/metrics`, per-chain `chain` tag:
 `yano_appchain_messages_finalized_total` (counters),
 `yano_appchain_block_interval` (timer).
 
+Per peer (`chain`, `peer` tags, ADR-060): `yano_appchain_peer_agent_queue` (messages queued on the
+protocol-100 agent's ordinary lane), `yano_appchain_peer_priority_queue` (consensus and anchor envelopes in
+its priority lane) and `yano_appchain_peer_held_back` (ordinary messages waiting, in order, for room in the
+agent). The same depths, with the reconnect cache size and the copies a full lane refused, are in each chain's
+`status` under `peerQueues`.
+
 Chains on the MPF state backend add the node-local MPF node cache
 (`state.mpf-node-cache.max-bytes`, §7): `yano_appchain_mpf_node_cache_hits_total`,
 `yano_appchain_mpf_node_cache_misses_total` and
@@ -1710,7 +1716,6 @@ near `max_bytes` and evictions rising, means the working set does not fit; raise
 the bound if the heap allows. The default is 256 MiB, or an eighth of the heap
 if less, so a 2 GB heap gets about 256 MiB (the JVM's usable heap varies by
 garbage collector).
-
 Effects add `yano_appchain_effects_open`, `queue_depth`, `in_flight`,
 `runtime_status{status}`, `result_backlog`,
 `result_backlog_by_type{type}`, `oldest_pending_age_blocks`, and

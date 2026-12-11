@@ -9,17 +9,20 @@ import java.util.Set;
  * Offers one message to a protocol-100 agent and tells a full queue, which the link retries in order before
  * anything newer (ADR 008.1.1), from a refusal the agent would repeat forever, which the link drops so it
  * cannot block the messages behind it.
+ *
+ * <p>The bound applies to the agent's ordinary lane only (ADR-060 D2). A consensus or anchor envelope goes to the
+ * priority lane and is never held back behind ordinary messages: if that lane is full the copy is refused, and the
+ * link's replay cache and the engine's re-gossip recover it.</p>
  */
 final class AgentOffer {
-    /** The bound of {@code new AppMsgSubmissionAgent(config)}, which the L1 session's shared agent uses. */
-    static final int DEFAULT_AGENT_QUEUE_LIMIT = 1000;
 
     enum Result {
         /** Queued on the agent. */
         ACCEPTED,
-        /** Not queued now (full queue, or the session is down); offer it again before anything newer. */
+        /** Not queued now (full ordinary queue, or the session is down); offer it again before anything newer. */
         RETRY,
-        /** Never accepted: expired, outside the negotiated chains or the size limit, or already queued. */
+        /** Never accepted: expired, outside the negotiated chains or the size limit, already queued, or a priority
+         *  envelope whose lane is full. */
         REJECTED
     }
 
@@ -34,7 +37,10 @@ final class AgentOffer {
         if (negotiated != null && !negotiated.contains(message.getChainId())) {
             return Result.REJECTED;
         }
-        if (agent.getQueueSize() >= queueLimit) {
+        if (AppChainSystemTopics.isPriorityDiffusion(message.getTopic())) {
+            return agent.enqueueMessage(message) ? Result.ACCEPTED : Result.REJECTED;
+        }
+        if (ordinaryQueueSize(agent) >= queueLimit) {
             return Result.RETRY;
         }
         if (agent.enqueueMessage(message)) {
@@ -42,6 +48,11 @@ final class AgentOffer {
         }
         // Refused below the bound: a duplicate still queued, an oversized message or an unconfigured chain.
         // Only a queue another link filled meanwhile (the shared agent) is worth another offer.
-        return agent.getQueueSize() >= queueLimit ? Result.RETRY : Result.REJECTED;
+        return ordinaryQueueSize(agent) >= queueLimit ? Result.RETRY : Result.REJECTED;
+    }
+
+    /** Messages in the agent's ordinary lane: its queue size counts both lanes. */
+    static int ordinaryQueueSize(AppMsgSubmissionAgent agent) {
+        return Math.max(0, agent.getQueueSize() - agent.getPriorityQueueSize());
     }
 }
