@@ -1,6 +1,6 @@
 # ADR-072 — Deploying the asset gateway with the app-ledger ceremony
 
-- **Status:** Proposed (2026-12-12, r4). Design only; no implementation. r2 answers the review of r1
+- **Status:** Accepted (2026-12-12, by the maintainer). Proposed (2026-12-12, r4). Design only; no implementation. r2 answers the review of r1
   (`d5049bb0f`), r3 the re-review of r2 (`5d9379861`) and r4 the check of r3 (`181a54fc3`), by Fable
   and Codex as triaged by Fable
   (revision history).
