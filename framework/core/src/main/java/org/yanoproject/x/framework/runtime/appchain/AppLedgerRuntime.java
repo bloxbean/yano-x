@@ -275,6 +275,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     volatile Consumer<AppMessage> afterInboundSightingForTesting = ignored -> { };
     /** Tests only (ADR-070): inbound ordinary messages this selects never reach this node's pool or its relay. */
     private volatile java.util.function.Predicate<AppMessage> droppedInboundForTesting = ignored -> false;
+    /** Tests only (ADR-070): inbound consensus messages this selects are kept back from the engine (never released). */
+    private volatile java.util.function.Predicate<AppMessage> withheldConsensusForTesting = ignored -> false;
     protected volatile AppLedgerStore ledger;
     protected volatile AppChainEngine engine;
     private final AppStateMachine stateMachine;
@@ -1432,6 +1434,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         droppedInboundForTesting = which;
     }
 
+    /** Tests only (ADR-070): inbound consensus messages on {@code topics} no longer reach this node's engine. */
+    protected final void withholdConsensusForTesting(Set<String> topics) {
+        Set<String> withheld = Set.copyOf(topics);
+        withheldConsensusForTesting = message -> withheld.contains(message.getTopic());
+    }
+
     int pruneBodiesBelowForTesting(long horizon) {
         return requireGenerationUse(() -> {
             AppLedgerStore currentLedger = ledger;
@@ -1843,6 +1851,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private void route(AppMessage message, ReceivedAppMessage.Source source) {
         String topic = message.getTopic() != null ? message.getTopic() : "";
         if (topic.startsWith(AppChainSystemTopics.CONSENSUS_DIFFUSION_PREFIX)) {
+            if (withheldConsensusForTesting.test(message)) {
+                return;
+            }
             AppChainEngine currentEngine = engine;
             if (currentEngine != null) {
                 currentEngine.onConsensusMessage(message);
