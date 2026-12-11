@@ -110,6 +110,25 @@ class SharedAppPeerLinkOrderTest {
         assertThat(transport.accepted()).containsExactly(vote, first, second);
     }
 
+    /**
+     * Codex/Fable triage: a proposal queued while the session was down, then a prepare once it is back (before any
+     * pump drained the queue). The prepare is appended behind the queued proposal, so they reach the agent in order.
+     */
+    @Test
+    void aPriorityEnvelopeAfterReconnectNeverPassesOneQueuedWhileDown() {
+        BlockingTransport transport = new BlockingTransport();
+        SharedAppPeerLink link = link(transport, () -> new RecordingLink(null));
+        AppMessage proposal = priority("~consensus/propose");
+        AppMessage prepare = priority("~consensus/prepare");
+        transport.up = false;
+        link.enqueue(proposal);
+        assertThat(transport.accepted()).isEmpty();
+
+        transport.up = true;
+        link.enqueue(prepare);
+        assertThat(transport.accepted()).as("oldest first").containsExactly(proposal, prepare);
+    }
+
     /** Run 7: the shared FIFO is bounded by bytes (64 MiB) as well as by count. */
     @Test
     void theSharedFifoIsBoundedByBytes() {
