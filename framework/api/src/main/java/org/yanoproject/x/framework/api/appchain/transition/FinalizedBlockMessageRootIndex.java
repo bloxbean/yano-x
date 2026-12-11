@@ -13,8 +13,6 @@ import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.List;
 import java.util.Objects;
 
@@ -103,7 +101,7 @@ public final class FinalizedBlockMessageRootIndex {
                 StateMutation.put(blockKey(block.height()), record.canonicalBytes())));
     }
 
-    /** Physical reserved key: SHA-256(namespace || "block/" || uint64-be height). */
+    /** Physical reserved key: namespace || "block/" || uint64-be height, under the reserved {@code ~yano/} prefix. */
     public static byte[] blockKey(long height) {
         if (height < 1) throw new IllegalArgumentException("block height must be positive");
         byte[] suffix = ByteBuffer.allocate(BLOCK_PREFIX.length + Long.BYTES)
@@ -135,13 +133,7 @@ public final class FinalizedBlockMessageRootIndex {
     }
 
     private static byte[] key(byte[] suffix) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            digest.update(NAMESPACE);
-            return digest.digest(suffix);
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("SHA-256 is unavailable", impossible);
-        }
+        return ByteBuffer.allocate(NAMESPACE.length + suffix.length).put(NAMESPACE).put(suffix).array();
     }
 
     private static IllegalArgumentException invalid() {
