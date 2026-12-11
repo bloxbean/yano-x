@@ -2015,7 +2015,8 @@ public final class AppChainEngine implements AutoCloseable {
             // The transport never re-delivers an acked message id in a session,
             // so dropping here would lose the proposal PERMANENTLY (catch-up
             // cannot fetch unfinalized heights) — defer and retry instead.
-            if (block.height() == expectedHeight + 1 && Arrays.equals(block.proposer(), envelope.getSender())) {
+            if (block.height() == expectedHeight + 1 && Arrays.equals(block.proposer(), envelope.getSender())
+                    && leadsHeldHeight(block)) {
                 holdNextHeightProposal(block.height(), envelope);
             }
             deferProposal(envelope, block, "ahead of local tip (expected " + expectedHeight + ")");
@@ -3041,6 +3042,14 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     private String leaderFor(long height, long view) {
+        return leaderFor(height, view, ledger.tipHash());
+    }
+
+    /**
+     * The leader of {@code (height, view)} with {@code parentHash}, the hash of the block at {@code height - 1}, as the
+     * seed of the non-fixed modes. The #155 hold asks it for the child of a block that has not committed here yet.
+     */
+    private String leaderFor(long height, long view, byte[] parentHash) {
         List<String> members = group.membersAt(height).stream().sorted().toList();
         int initial;
         if ("fixed".equals(sequencerMode.id()) && !config.proposerKeyHex().isBlank()) {
@@ -3048,7 +3057,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (initial < 0) throw new IllegalStateException("Fixed proposer is not a member");
         } else {
             byte[] context = consensusContextProvider.apply(height);
-            byte[] parent = ledger.tipHash();
+            byte[] parent = parentHash;
             ByteBuffer seed = ByteBuffer.allocate(context.length + parent.length);
             seed.put(context).put(parent);
             byte[] digest = Blake2bUtil.blake2bHash256(seed.array());
@@ -3060,6 +3069,38 @@ public final class AppChainEngine implements AutoCloseable {
 
     private boolean usesCustomSequencerMode() {
         return !"fixed".equals(sequencerMode.id()) && !"rotating".equals(sequencerMode.id());
+    }
+
+    /**
+     * The #155 hold keeps a proposal for the height after the open one only from the member that leads that height
+     * and view, judged with the block's own parent hash as the seed. While this member has a round open, the parent
+     * must also be that round's block: an honest leader only builds on the round in flight. A faulty member can then
+     * not push the leader's held proposal out of the bounded hold. Custom sequencer modes at view 0 are judged by
+     * their mode only once the height opens, so they are held as before.
+     */
+    private boolean leadsHeldHeight(AppBlock block) {
+        if (block.view() == 0 && usesCustomSequencerMode()) {
+            return true;
+        }
+        if (pendingRound != null && pendingRound.block.height() + 1 == block.height()
+                && !Arrays.equals(pendingRound.blockHash, block.prevHash())) {
+            return false;
+        }
+        try {
+            return HexUtil.encodeHexString(block.proposer())
+                    .equalsIgnoreCase(leaderFor(block.height(), block.view(), block.prevHash()));
+        } catch (RuntimeException unknownMembership) {
+            return false;
+        }
+    }
+
+    /** Test seam: the ids of the proposals the #155 hold keeps (read on the engine thread). */
+    List<String> heldNextHeightProposalIds() {
+        try {
+            return executor.submit(() -> List.copyOf(nextHeightProposals.keySet())).get(10, TimeUnit.SECONDS);
+        } catch (Exception failure) {
+            throw new IllegalStateException("The engine did not answer", failure);
+        }
     }
 
     /** Keep a proposal for the height after the open one, to handle it again the moment that height commits. */
