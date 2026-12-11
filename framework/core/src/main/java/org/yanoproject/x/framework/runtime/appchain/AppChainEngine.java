@@ -2349,10 +2349,10 @@ public final class AppChainEngine implements AutoCloseable {
                 ledger.putVoteLockWithValue(block.height(), round.view, blockHash,
                         ConsensusCodec.encodeEnvelope(envelope), blockBytes);
             } else {
-                ledger.putVoteLock(block.height(), round.view, blockHash);
-                // Persist the original proposer-signed envelope for partial-round
-                // re-gossip (ADR 008.2 §2.3)
-                ledger.putVoteLockEnvelope(block.height(), ConsensusCodec.encodeEnvelope(envelope));
+                // The lock and the original proposer-signed envelope (partial-round re-gossip, ADR 008.2 §2.3) in
+                // one synced batch: at tip 0 the envelope carries the lock's consensus context (ADR-073 D9).
+                ledger.putVoteLockWithEnvelope(block.height(), round.view, blockHash,
+                        ConsensusCodec.encodeEnvelope(envelope));
             }
 
             byte[] signature = signer.sign(certifiedVoteDigest(
@@ -3151,8 +3151,7 @@ public final class AppChainEngine implements AutoCloseable {
         PendingRound round = publishPendingRound(block, blockHash, applied, targetView);
         try {
             blockInFlightHook.accept(block);
-            ledger.putVoteLock(height, round.view, blockHash);
-            ledger.putVoteLockEnvelope(height, ConsensusCodec.encodeEnvelope(envelope));
+            ledger.putVoteLockWithEnvelope(height, round.view, blockHash, ConsensusCodec.encodeEnvelope(envelope));
             round.prepares.put(signer.publicKeyHex(),
                     signer.sign(certifiedVoteDigest(CertifiedConsensusCodec.Phase.PREPARE, round)));
             broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
@@ -3880,9 +3879,9 @@ public final class AppChainEngine implements AutoCloseable {
      * against a parent this member holds for the open height whose block hash is the proposal's parent hash: its open
      * round's block, or its open compact round's header. With neither, the fixed mode does not hold it (the envelope
      * is still deferred, and the leader re-gossips its locked proposal); the rotating mode, whose rule needs only the
-     * parent hash, judges it with the proposal's own parent hash unless a round on another parent is open. A faulty
-     * member can then not push the leader's held proposal out of the bounded hold. Custom sequencer modes at view 0
-     * are judged by their mode only once the height opens, so they are held as before.
+     * parent hash, judges it with the proposal's own parent hash unless a round (full or compact) on another parent is
+     * open. A faulty member can then not push the leader's held proposal out of the bounded hold. Custom sequencer
+     * modes at view 0 are judged by their mode only once the height opens, so they are held as before.
      */
     private boolean leadsHeldHeight(AppBlock block) {
         if (block.view() == 0 && usesCustomSequencerMode()) {
@@ -3890,7 +3889,8 @@ public final class AppChainEngine implements AutoCloseable {
         }
         ParentHeader parent = heldParent(block.height() - 1, block.prevHash());
         if (parent == null) {
-            if (fixedMode || pendingRound != null && pendingRound.block.height() + 1 == block.height()) {
+            if (fixedMode || pendingRound != null && pendingRound.block.height() + 1 == block.height()
+                    || compactRound != null && compactRound.height + 1 == block.height()) {
                 return false;
             }
             parent = new ParentHeader(block.prevHash(), null);

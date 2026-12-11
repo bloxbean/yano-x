@@ -1609,9 +1609,10 @@ override and returns to the configured list).
    {"threshold":N}` on every node if the effective member count changed.
 4. **Retire the old key everywhere** —
    `POST /app-chain/admin/members/remove {"publicKey":"<oldPub>"}` on each
-   node. Guard rails: the configured proposer can't be removed (rotate the
-   fixed proposer through an identical config/restart rollout, or select
-   rotating sequencing) and the set can't drop below the threshold.
+   node. Guard rails: the fixed proposer F can't be removed and the set can't
+   drop below the threshold. F and the sequencer mode are part of the consensus
+   profile and fixed for the chain's life: they cannot be changed or removed on
+   a live chain, and a new F means a new chain (§14.7).
 
 `GET /app-chain/admin/members` shows the effective set + threshold. Use static
 mode only when the deployment accepts this operator-coordinated procedure;
