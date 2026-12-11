@@ -40,7 +40,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * profile, state commitment and capability manifest, which declares the per-block entry and no finalized-message
  * index; every block carries a certificate of at least the threshold. Every node serves, for every message, a
  * message-proof package that {@link MessageProofVerifier} accepts on the block entry under a root taken from another
- * node. T10 on every node: neither a record of the removed finalized-message index nor its tip is in the state.
+ * node. T10 on every node: neither a record of the removed finalized-message index nor its tip is in the state;
+ * and, from the MPF cost counters, no block wrote a key per message (I4).
  */
 @Timeout(240)
 class OrderedLogEntryClusterIntegrationTest {
@@ -51,6 +52,8 @@ class OrderedLogEntryClusterIntegrationTest {
     private static final String TOPIC = "orders";
     /** The removed index's namespace (ADR-071 §1.2), spelled here rather than taken from code. */
     private static final byte[] REMOVED_NAMESPACE = "~yano/finalized-message/v1/".getBytes(StandardCharsets.US_ASCII);
+    /** A bound on the keys the framework writes once, at height 1, beyond the entry (the topic registry's). */
+    private static final int GENESIS_KEYS = 8;
     private static final byte[] KEY_A = seed(81);
     private static final byte[] KEY_B = seed(82);
     private static final byte[] KEY_C = seed(83);
@@ -112,6 +115,14 @@ class OrderedLogEntryClusterIntegrationTest {
                 assertThat(entry.messageCount()).isEqualTo(block.messages().size());
             }
             assertThat(node.stateValue(removedKey("tip".getBytes(StandardCharsets.US_ASCII)))).isEmpty();
+            // I4 from the MPF cost counters (ADR-071 M0): each flush writes the block's entry and nothing per
+            // message, so beyond one key per flush only the framework's one-time genesis keys appear. A key per
+            // message would add one for each of the 60 messages.
+            Map<?, ?> cost = (Map<?, ?>) ((Map<?, ?>) node.status().get("stateCommitment")).get("mpfCost");
+            long updates = ((Number) cost.get("updates")).longValue();
+            long flushes = ((Number) cost.get("flushes")).longValue();
+            log.info("ordered-log node: tip {}, {} MPF flushes, {} keys written", node.tipHeight(), flushes, updates);
+            assertThat(updates - flushes).as("MPF keys beyond one per flush").isBetween(0L, (long) GENESIS_KEYS);
             for (String id : ids) {
                 assertThat(node.stateValue(removedKey(HexUtil.decodeHexString(id)))).as("record of %s", id)
                         .isEmpty();
