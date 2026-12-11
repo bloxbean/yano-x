@@ -1,8 +1,8 @@
 # ADR-070 — Compact block proposals: send message IDs, not bodies
 
-- **Status:** Proposed (2026-12-11, r4). r2 answers the r1 review; r3 records the first release as built; r4 removes
-  every interaction with ADR-069, which was withdrawn, and records the release's new base (§17); see the revision
-  history.
+- **Status:** Proposed (2026-12-11, r5). r2 answers the r1 review; r3 records the first release as built; r4 removes
+  every interaction with ADR-069, which was withdrawn, and records the release's new base; r5 makes compact the only
+  proposal format and removes the rollout setting (§17); see the revision history.
 - **Builds on:** ADR-060 (app-message gossip throughput and the protocol-100 priority lane), ADR-068 (a recovered
   value keeps its block identity; `~consensus/repropose`; the D11 size bounds), ADR-036 (certified view change).
 - **Base (r4):** the first release is on `feat/adr-070-compact-proposals-v2`, based on PR #182
@@ -113,7 +113,7 @@ blocks are defined over exact block bytes, so the compact form also commits to t
    gossip asks for today's full proposal.
 3. The leader's egress per block is at most today's plus one compact proposal per member (I8).
 4. Correctness, safety and liveness are unchanged: same vote rule, same view change, same stored blocks.
-5. No stop-all cutover and no Yaci change in the first release; a rolling upgrade and a node-local switch.
+5. No Yaci change in the first release. (r5: the upgrade from a full-only build is stop-all, §9.)
 
 **Non-goals.**
 
@@ -206,7 +206,8 @@ step if run 8 shows that ordering bandwidth, not body dissemination, is still th
 A compact proposal travels as a protocol-100 envelope on the new topic `~consensus/propose-compact`, signed by the
 proposer like a proposal today. `~consensus/propose` (full body) is unchanged and remains:
 
-- the leader's format when `block.proposal-format` is `full` (the default, D13);
+- the leader's fallback when the compact form would not be smaller than the block (r5: compact is the only format
+  a leader chooses; D13);
 - the fallback a member asks for when it cannot rebuild (D8), handled by today's code and relayed as today;
 - the format any node on an older build understands, for mixed clusters (§9).
 
@@ -505,13 +506,13 @@ ago (the pool already records arrival time, `AppMsgPool.arrivedAt`), so gossip h
 
 | Setting | Values | Default | Scope |
 |---|---|---|---|
-| `block.proposal-format` | `full`, `compact` | `full` | node-local, leader side |
 | `block.compact.gossip-wait-fraction` (W) | 0–1 of the round timeout | 0.25 | node-local, member side |
 | `block.settle-age-ms` | ms | 0 | node-local, leader side |
 
-The names are illustrative. r1's `block.fetch.*` settings move to M6 with D7. None of these is in the consensus
-profile, the genesis or the commitment identity: a block's validity never depends on the format it arrived in.
-Every node of a new build always accepts both formats.
+The names are illustrative. r1's `block.fetch.*` settings move to M6 with D7. r5 removes the rollout setting
+`block.proposal-format` (r1–r4): a leader always sends compact, and full only as the fallback of D2. None of these
+is in the consensus profile, the genesis or the commitment identity: a block's validity never depends on the format
+it arrived in. Every node of a new build always accepts both formats.
 
 ### D14. Observability
 
@@ -584,25 +585,20 @@ or Yano change in the first release.
 **New:** the `~consensus/propose-compact` and `~consensus/need-full` topics (protocol 100); the
 `consensus_locked_value_<h>` record; node-local settings.
 
-**Rollout, no stop-all:**
+**Upgrade, stop-all (r5).** Compact is the only format a leader chooses, so an older member would not vote on its
+proposals, and an older relay drops a compact proposal larger than its `maxMessageBytes` (D2). The upgrade from a
+build without compact proposals therefore stops every node, upgrades them all and starts them again. That is
+acceptable before the app-chain feature's first public release. (r1–r4 described a rolling upgrade behind the
+`block.proposal-format` setting; r5 removes it.)
 
-1. **Upgrade every node** to the new build, one at a time, with `block.proposal-format = full`. New nodes accept
-   both formats and answer need-full; no leader sends compact yet, so old and new nodes mix freely.
-2. **Check** that every node reports the new build in its status.
-3. **Switch** `block.proposal-format = compact` node by node, only after step 2. A leader's format only changes what
-   it sends.
-4. **Roll back** by switching to `full`, on any node, at any time.
-
-**Mixed clusters.** If a compact leader has an older member, that member ignores the compact proposal and does not
+**Mixed clusters.** If an older member does run beside a compact leader, it ignores the compact proposal and does not
 vote. If the remaining members reach the threshold the block still finalizes, and the older member catches up by
-protocol 103; otherwise the view times out. An older relay also drops a compact proposal larger than its
-`maxMessageBytes` (D2), so in a partial topology a compact proposal may not cross an older node. Step 2 exists to
-avoid both.
+protocol 103; otherwise the view times out.
 
 **Downgrade.** An older binary cannot decode a compact vote-lock envelope as a block: `preparedBytes` would find no
-prepared value and the node would time out like a follower (ADR-068 D3), a liveness cost only. The downgrade runbook
-requires `full` on every node and no outstanding compact vote lock; on the stopped store,
-`appchain cutover downgrade-check --store <dir>` (new in this release) exits 2 while one is outstanding.
+prepared value and the node would time out like a follower (ADR-068 D3), a liveness cost only. On each stopped store,
+`appchain cutover downgrade-check --store <dir>` exits 2 while a vote lock above the tip has a compact envelope; it
+decides by the envelope's topic, because a leader keeps the full bytes with its lock for a full fallback as well.
 
 **M6 only.** Targeted fetch (D7) adds a Yaci mini-protocol and handshake version, a release and a re-pin, and needs
 the Yano host to pass a third app-layer protocol registration through (`AppLedgerManager` registers 100 and 103,
@@ -623,7 +619,7 @@ the Yano host to pass a third app-layer protocol registration through (`AppLedge
 | I9 | **Size bounds hold.** The ADR-068 D11 fresh-value limit `P − R(n)` and `proposalMaxBytes` apply to the rebuilt full block, so every compact value fits its full re-proposal within `P + 64`. | D4, D9 | T14 |
 | I10 | **Bounded member resources.** At most one rebuild per `(height, view)`; at most one need-full per `(height, view, blockHash)` per member; the early-vote buffer holds at most `n` votes per phase and one prepared QC, matching the block being rebuilt. | D4, D8 | T18, T20 |
 | I11 | **Bounded proposer work.** The proposer answers need-full at most once per `(height, view, blockHash)`, only for a block it sent compact and holds in full. (r2: replaces r1's responder bounds, which move to M6.) | D8 | T20 |
-| I12 | **Format is not consensus.** Every new-build node accepts both formats at all times; the format setting changes only what a leader sends. | D2, D13, §9 | T11 |
+| I12 | **Format is not consensus.** Every node accepts both formats at all times; the format a proposal arrives in never changes a block's validity. (r5: a leader always sends compact, full only as the D2 fallback.) | D2, D13, §9 | T11 |
 
 ## 11. Verification
 
@@ -686,7 +682,7 @@ reported, not gated: run 7 suggests execution and gossip also limit it.
 | M2 | (r2: was the fetch mini-protocol) Need-full and the proposer's single answer, gossip wait, one rebuild per `(height, view)`, the pacemaker work rule, the early-vote buffer | M1 | T8–T10, T17–T20 green; I6, I8, I10, I11 shown |
 | M3 | Leader sends compact, prefilled inputs, settings, metrics, old-node behaviour; `full` stays the default | M2; vote-lane ADR or design note written; the vote lane merged, or the #135 re-measure shows votes do not wait behind proposal bytes | T11, T13, T15, T16 green; §11.2 cluster tests pass; I12 shown |
 | M4 | Withdrawn in r4 (ADR-069 withdrawn). The downgrade check is part of the first release | — | — |
-| M5 | Measurement and defaults: V1 and V2, tune `W` and settle age; decide whether `compact` becomes the default and whether M6 is needed | M3 | V1 pass rule met; defaults and the M6 decision recorded in an ADR revision |
+| M5 | Measurement and defaults: V1 and V2, tune `W` and settle age; decide whether `compact` becomes the default (r5: decided, it is the only format) and whether M6 is needed | M3 | V1 pass rule met; defaults and the M6 decision recorded in an ADR revision |
 | M6 | (new in r2) Targeted fetch (D7): Yaci mini-protocol and handshake version, client and responder, budgets | V1 shows frequent partial misses (proposed: need-full sent for more than 5% of blocks below the knee, an estimate to confirm at M5); Q1, Q8 settled; Yaci change reviewed | T6, T7 green; I8 tightened back to `(n − 1)·B` per block; vote delay behind a reply chunk measured |
 
 ## 13. Risks
@@ -772,9 +768,18 @@ PR #182 → PR #173, with no ADR-069 code. It follows D2–D6, D8–D11, D13 and
 - **The early echo drop covers compact proposals (r4).** #182 drops, at intake, a proposal the engine would discard
   anyway. It also judges `~consensus/propose-compact`, by the same rules: a finalized height, or the pending round
   matched by height, view and the header, proposer and justification bytes (which fix the block hash).
-- **`block.proposal-format` stays for now (r4).** Compact becomes the default, and the only format, once the
-  compact-against-full measurement of run 7 is good. Until then the setting remains; it is read into one engine
-  field, so removing it is a small change.
+- **Compact is the only format (r5).** Measured on the WAN cluster with a remote member: compact sustained
+  1,000 msg/s against 400 msg/s for full, twice, with 30–40× less leader egress per block and no need-full sent.
+  `block.proposal-format` is removed. A leader always sends compact, and full only when the compact form would not
+  be smaller (D2). `~consensus/propose` stays accepted (the need-full answer and the fallback use it), as do full
+  re-proposals (D9), D10 and need-full; `block.compact.gossip-wait-percent` stays. A leader always writes its lock
+  with the full bytes. At start a node deletes every `consensus_locked_value_<h>` at or below its tip (the delete at
+  commit is not synced). The upgrade from a full-only build is stop-all (§9).
+- **Known limitation: the #155 hold at a membership change (r5).** The hold judges the held proposal's leader with
+  the membership it knows before the parent commits. When a governed membership change takes effect exactly at the
+  held height, that judgement can differ from the leader the height will have, so the hold refuses the proposal; it
+  is then handled through the deferral retry or the view times out once. The cost is one view, only at such a
+  height.
 
 ## Revision history
 
@@ -803,3 +808,7 @@ PR #182 → PR #173, with no ADR-069 code. It follows D2–D6, D8–D11, D13 and
   rule on the new base, with the #155 hold fixed to the leader of the held height and view (§14); the downgrade check
   is new in this release (§9); §17 restates the base as PR #182 → PR #173 and records the early-vote buffer inside the
   rebuild, the echo drop for compact proposals and the kept format setting.
+- **r5** (2026-12-11): compact is the only proposal format. `block.proposal-format` is removed (D2, D13, I12, §17);
+  the upgrade from a full-only build is stop-all, and `downgrade-check` decides by the vote-lock envelope's topic
+  (§9); a start sweeps committed `consensus_locked_value_<h>` records; the #155 hold at a membership change is
+  recorded as a known limitation (§17).
