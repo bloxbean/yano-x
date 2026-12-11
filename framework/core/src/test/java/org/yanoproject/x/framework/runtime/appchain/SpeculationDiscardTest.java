@@ -190,7 +190,7 @@ class SpeculationDiscardTest {
         MpfAuthenticatedStateBackend backend =
                 (MpfAuthenticatedStateBackend) cluster.ledgers.get(A).stateBackend();
         AtomicLong prunedAt = new AtomicLong();
-        CompletableFuture<Integer> prune = CompletableFuture.supplyAsync(() -> {
+        CompletableFuture<Integer> prune = cluster.pruneAsync(() -> {
             int pruned = backend.pruneBefore(1);
             prunedAt.set(System.nanoTime());
             return pruned;
@@ -242,9 +242,7 @@ class SpeculationDiscardTest {
         await("A catches up", () -> cluster.engines[A].tipHeight() == 1);
         assertThat(cluster.metrics(A).discardedCount("catch-up")).isEqualTo(1);
         assertThat(cluster.machines[A].laneExecutions.get()).as("the child never executed").isZero();
-        MpfAuthenticatedStateBackend backend =
-                (MpfAuthenticatedStateBackend) cluster.ledgers.get(A).stateBackend();
-        CompletableFuture<Integer> prune = CompletableFuture.supplyAsync(() -> backend.pruneBefore(1));
+        CompletableFuture<Integer> prune = cluster.pruneAsync(A, 1);
         try {
             prune.get(5, TimeUnit.SECONDS);
         } finally {
