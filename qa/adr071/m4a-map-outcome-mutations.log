@@ -1,0 +1,20 @@
+baseline: 6 test selections pass on the unmutated tree
+
+T23  KILLED        admission ignores the receipt cap  [:state-machines:stdlib:test --tests *AuthenticatedMapStateMachineTest]
+T23  KILLED        apply ignores the receipt cap (a receipt over one outcome body)  [:state-machines:stdlib:test --tests *AuthenticatedMapStateMachineTest]
+T23  KILLED        the cap check writes the batch before rejecting it  [:state-machines:stdlib:test --tests *AuthenticatedMapStateMachineTest]
+D6   KILLED        the direct window has no span cap  [:state-machines:stdlib-contracts:test --tests *ReplayWindowStatementIdTest]
+D6   KILLED        a direct statement is never inserted in the window  [:state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+D6   KILLED        the window's markers are left out of the plan  [:state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+D6   KILLED        the window's bucket, meta and sweep are left out of the plan  [:state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+D6   KILLED        the window is never closed (no bucket, no sweep)  [:state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+T10  KILLED        an applied or plan-rejected receipt is not an outcome record  [:state-machines:stdlib:test --tests *AuthenticatedMapStateMachineTest :state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+T10  KILLED        a receipt rejected before planning is not an outcome record  [:state-machines:stdlib:test --tests *AuthenticatedMapStateMachineTest :state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+T10  KILLED        a direct consumption is not an outcome record  [:state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+T10  KILLED        the proof bundle skips its outcome proofs  [:sdk:client:test --tests *AuthenticatedMapProofBundleTest]
+T10  KILLED        the client accepts an outcome proof that fails verification  [:sdk:client:test --tests *StdlibAppChainClientTest]
+T26  KILLED        the statement digest omits deadlineHeight  [:state-machines:stdlib-contracts:test --tests *ReplayWindowStatementIdTest]
+T26  KILLED        the window id is the caller's authorization id, not the statement digest  [:state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+
+15 of 15 mutations killed by their tests; 0 expected survivors; 0 unexpected
+EXIT=0
