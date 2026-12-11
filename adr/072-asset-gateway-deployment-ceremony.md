@@ -1,7 +1,8 @@
 # ADR-072 — Deploying the asset gateway with the app-ledger ceremony
 
-- **Status:** Proposed (2026-12-12, r2). Design only; no implementation. r2 answers the review of r1
-  (`d5049bb0f`) by Fable and Codex, as triaged by Fable (revision history).
+- **Status:** Proposed (2026-12-12, r3). Design only; no implementation. r2 answers the review of r1
+  (`d5049bb0f`) and r3 the re-review of r2 (`5d9379861`), both by Fable and Codex as triaged by Fable
+  (revision history).
 - **Extends:** ADR-059 (the Cardano asset gateway and the `asset-payments` ledger), ADR-065 (the open
   vault) and ADR-056 (simple app-chain setup: `new`, `request`, `seal`, `join`, `start`, `anchor`).
 - **Amends:** ADR-056 D2 (how a payments chain's genesis id is computed, and that `join` re-derives
@@ -142,7 +143,8 @@ genesis id commits to none of the chain's settings; 056-D2 requires that it does
   distribution's bundles at seal (`AppChainProjectResolver.java:254, 328-…`).
 - **Exit timing.** The escape hatch's timeouts have script-enforced minimums (24 h heartbeat and
   forced deadline, 72 h maximum pause) and the exit delay is at least 6 h; DevKit runs on the wall
-  clock (`qa/harness/asset-gateway/DEVKIT_EXIT_MODE_DEMO.md`).
+  clock, so the exit-mode drills run on a private Yano devnet L1 that advances time on request
+  (`qa/harness/asset-gateway/devkit-exit-mode-demo.sh:1-10`).
 
 ## 2. Goals and non-goals
 
@@ -199,8 +201,8 @@ or sent.
    ready; the remedy is a new ceremony (D9).
 4. Seeds are spent only by their role's bootstrap (I74). A seed spent otherwise leaves the gateway
    not ready; as 3.
-5. The 059-R5 launch rule holds: `anchor` refuses to bootstrap while the forced-inbox scan has no
-   answer (D5), and the existing start check covers a recorded scan.
+5. The 059-R5 launch rule holds: `anchor` bootstraps only on a fresh, conclusive scan that finds no
+   unrecorded forced request (D5), and the existing start check covers a recorded scan.
 6. Users find vaults through their own organization's node, which shows vault addresses only once
    the gateway is ready (D8). The exit app pins the manifest digest and re-derives every script.
 7. Exits can always reference the scripts they need (an applied vault is 15,452 bytes, near the
@@ -338,8 +340,8 @@ chains:
   bundle contributes a seal-time derivation, and `AppChainSealResolver` asks every selected bundle for
   one. The generic seal code knows nothing about payments (AGENTS.md: optional behavior crosses the
   plugin catalog).
-- `GatewayDevnet derive` and the exit app's manifest checks call the same library; the harness keeps
-  only user-side drill commands (D10).
+- `GatewayDevnet derive` and `boot-*`, and the exit app's manifest checks, call the same library
+  (D10).
 
 ### D4. Four independent checks of the derived values
 
@@ -352,7 +354,7 @@ different value refuses. No layer may override a derived key: not the draft (I67
 |---|---|---|
 | `seal` | `G_cfg`, `G_eff`, `Derive`, the derivation digest; that no draft key lies in a derived namespace; the plan's bounds | refuses to seal |
 | `join` (every operator, offline) | the same, from the sealed file and its own distribution's bundles (whose digests `join` already checks, 056-D2); on the lead, also `seed-tx` against its prepare record | refuses to join |
-| node start | the gateway bundle recomputes `Derive` from the runtime's `G_eff` and the sealed plan and compares the derived namespaces as sets; the runtime identity must equal `G_eff`; the ledger checks `domain.genesis-id = G_eff` | refuses to start |
+| node start, when a gateway plan is sealed (*r3*) | the gateway bundle recomputes `Derive` from the runtime's `G_eff` and the sealed plan and compares the derived namespaces as sets; the runtime identity must equal `G_eff`; the ledger checks `domain.genesis-id = G_eff` | refuses to start |
 | `gateway verify` (every operator, against its own node's L1 view) | the bootstrap transactions on L1 (D5) | reports, and `status` shows the gateway not verified |
 
 `join` re-deriving extends 056-D2's "join never re-resolves": it re-resolves nothing, it checks a pure
@@ -371,16 +373,21 @@ A new verb group, `yano.sh appchain gateway`, plus small changes to `new`, `seal
 | 4 | coordinator | `seal paydemo.draft.yaml` | D1, D4; prints the gateway summary (assets, vault addresses, deployer, seed transaction, timeouts, derivation digest) after the fingerprint |
 | 5 | each operator | `join paydemo.chain --expect-fingerprint …` | D4; on the call, operators also read out the summary's vault addresses |
 | 6 | each operator | `start` | unchanged; nodes follow L1 from now on (the launch rule's precondition) |
-| 7 | lead | `anchor paydemo --chain pay` | the existing step, with the pinned identity: the bootstrap consumes seed output 0 only. It refuses while the forced-inbox scan has no answer (*r2*), and on any other node until the thread exists |
+| 7 | lead | `anchor paydemo --chain pay` | the existing step, with the pinned identity: the bootstrap consumes seed output 0 only. It bootstraps only on a fresh, conclusive forced-inbox scan that finds no unrecorded request (*r2*, *r3*): an unknown or stale scan waits, and a found request refuses (059-R5's remedy). It refuses on any other node until the thread exists |
 | 8 | lead | `gateway deploy paydemo --chain pay` | mints the exit-mode thread and each shard set, publishes the reference scripts at the unspendable address, pays each vault's floor top-up; each step first checks L1 and persists its signed transaction before broadcast (D9); writes the public deploy record `paydemo.pay.gateway.json` (the seed, bootstrap and reference-script outpoints) |
 | 9 | each operator | `gateway verify paydemo.pay.gateway.json` | with its own node, checks the **bootstrap transactions**, which are immutable, as the observers do (*r2*): each seed spent by its role's transaction; each shard mint producing 16 tokens `[i] ‖ vaultHash` at the derived shard address with the empty root; the thread mint producing the token named with the exit-mode validator hash at that validator's address with `NORMAL`; the anchor bootstrap with the genesis roster and threshold; each reference output holding exactly the derived script bytes at the unspendable address; the floor top-ups. It does not read current datums, which change after first use. Then it waits for the ledger's readiness (D6) and writes the reference-script outpoints into this node's local configuration |
 | 10 | operators | `gateway role owner` (one operator), `gateway role relayer` (one or more) | writes the executor role into `config/local.yaml` (and the reference-script outpoints, when `verify` has not), creates the fee wallet in `secrets/`, funds it (DevKit) or waits; every member co-signs by default |
 | 11 | anyone | `status` | adds `gateway: ready` (from committed facts), the manifest digest to compare, and the roles |
 | 12 | anyone | `gateway manifest paydemo --chain pay` | writes the `yano-x-exit-manifest/v1` for the exit app (the node serves the same, D8) |
 
-**Reference-script outpoints are node-local** (*r2*). They exist only after `deploy`, are not part of
-the sealed file or consensus, and reach each node's configuration through `gateway verify` or
-`gateway role`.
+**Reference-script outpoints are node-local** (*r2*, *r3*). They exist only after `deploy`, are not
+part of the sealed file or consensus, and reach each node's configuration through `gateway verify` or
+`gateway role`. They are optional executor settings: a node started without them (as every node is
+at step 6) runs the forced-inbox guard, reconciliation and anchoring only, and its settlement
+(`Settle`, `Accept`, exit relaying) starts once `verify` or `role` has written them. This needs one
+code change: `AssetSettlementSettings.parse` requires `vaults.N.script-ref`, `vaults.N.shard-script-ref`
+and the open vault's refs (`AssetSettlementSettings.java:353-354, 521`), and accepts their absence
+after M3.
 
 **Who signs and who pays**
 
@@ -414,21 +421,25 @@ together make a single deployer sufficient. Members sign only what they sign tod
 
 ### D6. One readiness gate for every vault, in consensus
 
-A vault is **ready** when the ledger has committed, at a height no greater than the applying height,
-all of (*r2*):
+A vault is **ready** when the ledger has committed all of (*r2*, *r3*):
 
-1. the anchor bootstrap with the genesis roster and threshold (the 059-D8b anchor gate, from
-   `asset-anchor-v1`);
+1. the 059-D8b anchor gate, from `asset-anchor-v1`: the stable anchor bootstrap with the genesis
+   roster and threshold, whose datum's anchored height is no greater than the applying height, **and**
+   the first stable anchor advance at a strictly higher height that carries the genesis roster. Credit
+   therefore never opens on a bootstrap root alone;
 2. a `VERIFIED` `asset-shard-bootstrap-v1` observation of the vault's 16 shards;
 3. the exit-mode thread verified as placed: a stable `asset-exit-mode-v1` observation of the token
    named with the exit-mode validator hash at that validator's address with `NORMAL`.
 
 The gate applies to dedicated vaults and the open vault alike, and to both ways a deposit becomes a
-balance: direct credit at observation, and a claim of a held deposit (`CLAIM_DEPOSIT`, 065-D8).
+balance: direct credit at observation, and a claim of a held deposit (`CLAIM_DEPOSIT`, 065-D8). For
+the open vault, 065-D6's per-lane conditions still apply on both paths: the lane's floor is funded and
+its status enables deposits (*r3*).
 Until a vault is ready:
 
 - `payments/info` omits the vault's address and script hash and reports `depositsEnabled: false`,
-  with the gateway `ready: false` and its unmet facts; `deposits/build` refuses.
+  with the gateway `ready: false` and its unmet facts; `deposits/build` refuses. (A node adds a
+  node-local condition of its own before offering deposits, D8.)
 - A deposit observed at a dedicated vault is recorded `UNCREDITED` with the unmet fact as its reason
   (`NOT_ANCHORED`, `NOT_BOOTSTRAPPED`, `EXIT_THREAD_NOT_PLACED`); it leaves as any uncredited
   dedicated-vault deposit does: a governed sweep, or `RefundUncredited` in exit mode
@@ -464,7 +475,11 @@ withdrawn). Proof availability for exits stays as ADR-059 defines it.
   at a new domain route `payments/deployment`. The node builds it from its sealed plan, the derived
   values and its node-local reference-script outpoints. It holds no secret. Operators compare its
   digest in `status`.
-- **The payments client** offers a deposit for a vault that `payments/info` lists as ready, shows the
+- **Offering deposits is a node-local rule** (*r3*). A node reports `depositsEnabled: true` and serves
+  `deposits/build` for a vault only when the vault is ready (D6) **and** its own manifest has verified
+  reference-script outpoints (D5). This is not a consensus gate: it decides what this node offers,
+  not what the ledger credits.
+- **The payments client** offers a deposit for a vault whose `depositsEnabled` is true, shows the
   manifest digest, and links the exit app with that digest as `manifestPin`.
 - **Third parties** re-derive every script from the manifest (the exit app's builder does at startup)
   and can recompute `G_cfg` and `G_eff` from the sealed file if the operators publish it; the manifest
@@ -477,9 +492,11 @@ withdrawn). Proof availability for exits stays as ADR-059 defines it.
   made. A one-shot mint cannot repeat: its seed is gone.
 - **Signed bytes before broadcast** (*r2*). Each step persists its signed transaction before
   broadcasting it, and a retry rebroadcasts the same bytes until the transaction is on L1 or its
-  inputs are spent by another, never a rebuilt transaction. The journal is just that: one entry per
-  step with the signed transaction (`gateway/<app>/<chain>.journal.json` in the lead's node
-  directory).
+  inputs are spent by another. Once the L1 tip is past the transaction's TTL by the stability depth
+  and it has not landed, it can never land: the step then builds, persists and broadcasts a
+  replacement (*r3*). A one-shot mint's replacement spends the same seed, so at most one of them
+  lands. The journal is just that: one entry per step with its current signed transaction
+  (`gateway/<app>/<chain>.journal.json` in the lead's node directory).
 - **Seeds are reserved.** No CLI wallet operation selects a seed output as an input, and the deployer
   wallet holds nothing else (I74).
 - **What needs a new ceremony** (a new draft or reseal, with fresh seeds; nothing is deleted): a seed
@@ -493,9 +510,11 @@ withdrawn). Proof availability for exits stays as ADR-059 defines it.
 
 `devkit-demo.sh` becomes a script of standard commands (`new` … `gateway role`) on `network:
 devkit`. `GatewayDevnet` keeps the user-side commands it drills (deposits, transfers, exits, forced
-requests, publication) and reads the deployment from the node's manifest instead of
-`deploy.properties`; `derive`, `distribute`, `publish-refs`, `boot-shards`, `boot-exit` and
-`floor-topup` are removed. The exit-mode drills keep their time-advanced private L1.
+requests, publication). It also keeps `derive`, `distribute`, `publish-refs`, `boot-*` and
+`floor-topup` (*r3*), now calling `GatewayDerivation`, for the exit-mode drills on the
+time-advanced private L1 (`devkit-exit-mode-demo.sh`), which the ceremony does not target. Those
+chains are configured directly and seal no gateway plan, so D4's node-start check does not apply to
+them.
 
 ### D11. Interaction with ADR-071
 
@@ -517,9 +536,9 @@ Exits keep needing proofs at the latest L1-stable anchor height (059-D8b), which
 | I70 | `Derive` is deterministic and offline: the same inputs and bundles give the same bytes on every machine; it reads no clock, network or environment. | D3 |
 | I71 | No vault, dedicated or open, turns a deposit into a balance (by direct credit or by a claim of a held deposit) before it is ready (D6), and `payments/info` shows no address for it until then. | D6, D8 |
 | I72 | *(withdrawn in r2)* Clients trust their own organization's node; I71 carries readiness. | — |
-| I73 | From readiness on, every credited deposit has a way out that needs no operator: pinned anchor, verified shards, placed exit-mode thread, the forced inbox, permanent reference scripts and a published manifest. | D5, D6, D8 |
+| I73 | *(reworded in r3)* A node offers deposits to a vault (`depositsEnabled`, `deposits/build`) only when the vault is ready and the node's manifest has verified reference-script outpoints; from then on every credited deposit has a way out that needs no operator: pinned anchor, verified shards, placed exit-mode thread, the forced inbox, the reference scripts and a published manifest. The reference scripts are not part of the D6 gate, because anyone can publish them; this node-local rule is what protects deposits. | D5, D8 |
 | I74 | A seed output is spent only by its role's bootstrap transaction; no tooling selects it for anything else. | D2, D9 |
-| I75 | Re-running any gateway step after an interruption broadcasts only the bytes persisted for that step, never mints twice and never pays twice for a confirmed step. | D9 |
+| I75 | Re-running any gateway step after an interruption broadcasts only the bytes persisted for that step, or, once that transaction can no longer land (its TTL past by the stability depth), a persisted replacement; it never mints twice and never pays twice for a confirmed step. | D9 |
 | I76 | No step submits a preprod or mainnet transaction without the operator's explicit confirmation of the network and the cost; on mainnet `--yes` does not imply it. | D5 |
 | I77 | A new seed set gives a new `G_cfg`: two deployments never share a genesis id. | D1, D2 |
 
@@ -548,8 +567,8 @@ Exits keep needing proofs at the latest L1-stable anchor height (059-D8b), which
 |---|---|---|---|
 | M0 | Nothing but the base for M1, M3 and M4 | This ADR accepted; ADR-071 M5 merged into the payments stack | The branch for M1 is cut from that merge |
 | M1 | `GatewayDerivation` (D3) in #193's order with the derivation digest; the plan format (D2); the shared settings-only `Effective`; seal's catalog contribution, the genesis-id rule, I67 and the set comparison; `join`'s re-derivation and the lead's `seed-tx` check; the node-start check | M0 | T1–T4; `test`, `verifyArtifactInventory`, `verifyJvmOnlyBuild`; I66–I70, I77 |
-| M2 | D6, in the readiness-gates PR: the gate for dedicated and open vaults (direct credit and held-deposit claims), the exit-thread placement fact, the reason codes and recovery vectors, the omission of unready addresses from `payments/info` | #193 merged; independent of M0 and ADR-071 | T5, T6, T12; I71, I73 |
-| M3 | `network: devkit` (D7); `gateway prepare`, `deploy`, `verify`, `role`, `manifest` (D5); `anchor` with the pinned identity and the forced-inbox scan rule; the journal (D9); D8's `gateway` section and `payments/deployment` | M1, M2 | T7–T9; T10 without the exit soak; I74–I76 |
+| M2 | D6, in the readiness-gates PR: the gate for dedicated and open vaults (direct credit and held-deposit claims), the exit-thread placement fact, the reason codes and recovery vectors, the omission of unready addresses from `payments/info` | #193 merged; independent of M0 and ADR-071 | T5, T6's validator-boundary cases, T12; I71 |
+| M3 | `network: devkit` (D7); `gateway prepare`, `deploy`, `verify` (with its diagnostics), `role`, `manifest` (D5); optional reference outpoints in `AssetSettlementSettings`; `anchor` with the pinned identity and the forced-inbox scan rule; the journal (D9); D8's `gateway` section, node-local deposit rule and `payments/deployment` | M1, M2 | T6's DevKit cases, T7–T9; T10 without the exit soak; I73–I76 |
 | M4 | Payments client and exit app (D8); docs: `payments-chain.md` describes the ceremony; QA harness on the ceremony (D10); release-QA test `appchain-payments-gateway` | M3 | T10 in full (T11's soak run once), T13, T14; smoke of the built ZIP |
 | M5 | The preview/preprod rehearsal runbook and the mainnet gates (design; running them needs the maintainer's authorization) | M4 | Runbook reviewed |
 
@@ -576,21 +595,34 @@ Values in vectors come from an independent path, never from the code under test.
   id, the vault parameters' `chainGenesisId` and `GET …/state/identity` are equal.
 - **T5 Readiness gate (I71).** For a dedicated vault and the open vault: a deposit before each gate
   fact is not credited (dedicated: `UNCREDITED` with that reason; open: held, and a `CLAIM_DEPOSIT`
-  refused with that reason); after all three, credit and claims succeed; an anchor bootstrap at a
-  height above the applying height does not count; `payments/info` omits the address and
-  `deposits/build` refuses until ready; recovery guidance vectors cover the new reasons.
-- **T6 Placement (*r2*, aligned with #193).** The gate opens only for the derived placement. It stays
-  closed for: a valid shard mint whose tokens name another vault (`[i] ‖ otherVaultHash`); a valid
-  thread mint whose token names another thread validator; shards or the thread at any other address;
-  the thread with any datum other than `NORMAL`. `gateway verify` names each case.
+  refused with that reason); after all three, credit and claims succeed; a bootstrap datum whose
+  anchored height is above the applying height does not count, and a stable bootstrap without the
+  strictly higher advance carrying the genesis roster does not open the gate; `payments/info` omits the
+  address and `deposits/build` refuses until ready; recovery guidance vectors cover the new reasons.
+  *(r3)* After every vault-wide fact has committed, an open-vault deposit on an unfunded lane, or on a
+  lane whose status does not enable deposits, is still not credited and its `CLAIM_DEPOSIT` is refused;
+  a held claim succeeds only on a funded, enabled lane.
+- **T6 Placement (*r2*, aligned with #193; split in *r3*).** The gate opens only for the derived
+  placement.
+  - *Validator boundary (M2, script evaluation):* every placement the scripts make impossible is
+    refused there: a thread or shard mint to any other address, with any other datum, with a
+    reference script or extra assets in the carrier, or with a token name other than the derived one.
+  - *Valid wrong-name mints on DevKit (M3):* a valid shard mint for another vault
+    (`[i] ‖ otherVaultHash`) and a valid thread mint for another thread validator, each a real L1
+    transaction: the gate stays closed and `gateway verify` names each case.
 - **T7 Idempotency (I75).** Kill `prepare` and `deploy` after persisting, after broadcasting and after
   confirmation of each step; re-run; the L1 state equals an uninterrupted run, each retry broadcasts
-  the persisted bytes, and there is no second mint and no duplicate reference output.
+  the persisted bytes, and there is no second mint and no duplicate reference output. *(r3)* A
+  persisted transaction held back until the tip is past its TTL by the stability depth is replaced by
+  a rebuilt, persisted one that lands; for a one-shot mint, the expired and the replacement spend the
+  same seed.
 - **T8 Recovery.** Each case of D9's "new ceremony" list, on DevKit: the tool names the remedy and
   deletes nothing.
 - **T9 Launch rule.** A forced request minted between `seal` and `start` makes the settling and
-  anchoring nodes refuse to start (existing check), and `anchor` refuses while the scan has no answer;
-  a fresh ceremony then starts.
+  anchoring nodes refuse to start (existing check); a fresh ceremony then starts. *(r3)* The
+  transition: a node starts with an unknown scan (the L1 view not yet conclusive), a request is
+  minted, and `anchor` then runs: its fresh scan finds the unrecorded request and the bootstrap is
+  refused; with an unknown or stale scan it waits and submits nothing.
 - **T10 End-to-end on DevKit, standard commands only.** Three operators on one machine, Yaci DevKit
   running:
   1. `new` with `--network devkit` and `--gateway` for ADA and one token vault; `request` ×3.
@@ -609,7 +641,8 @@ Values in vectors come from an independent path, never from the code under test.
   8. Restart every member; catch-up; the gateway stays ready; a second deposit credits.
 - **T11 Exit timing.** DevKit cannot advance time, so T10 step 7 is a soak run, nightly and before a
   release (Q8). The exit-mode triggers and `BalanceExit` from a frozen snapshot stay in the existing
-  time-advanced drills (`DEVKIT_EXIT_MODE_DEMO.md`).
+  drills on the time-advanced private L1 (`qa/harness/asset-gateway/devkit-exit-mode-demo.sh`), with
+  `GatewayDevnet derive` and `boot-*` calling `GatewayDerivation` (D10).
 - **T12 Multi-node.** As AGENTS.md requires for runtime changes: identical height, root, profile,
   genesis and capability-manifest digest; finality certificates; proof retrieval; restart and
   catch-up; anchor state.
@@ -633,7 +666,7 @@ Values in vectors come from an independent path, never from the code under test.
 
 | ID | Risk | Mitigation |
 |---|---|---|
-| R1 | A deposit sent to a vault that never becomes ready cannot leave. | D6: no node lists the address (it is omitted from `payments/info` until ready, *r2*), no vault credits and `deposits/build` refuses; `deploy` runs right after `anchor`. The address is known before readiness only to the operators, from the sealed file. |
+| R1 | A deposit sent to a vault that never becomes ready cannot leave. | D6: no node lists the address (it is omitted from `payments/info` until ready, *r2*) and no vault credits; D8: a node offers deposits only once the vault is ready and its reference outpoints are verified (*r3*); `deploy` runs right after `anchor`. The address is known before readiness only to the operators, from the sealed file. |
 | R2 | The reference scripts lock tens of ADA each for good (§4 estimates). | Shown before every paying step. |
 | R3 | Public-network `prepare` needs an L1 view before the lead's node has synced. | One `--l1` URL, any Blockfrost-compatible API; it is not trusted for safety (§3). |
 | R4 | A lead that stalls holds up launch. | A new draft with another lead; D9. |
@@ -717,3 +750,24 @@ All resolved in r2 by the maintainer's triage.
     removed, M5 is the public-network runbook); no reserved plan fields; no `join --check-seeds`; a
     minimal journal.
   - Q1–Q9 resolved as triaged.
+- **r3** (2026-12-12; responds to the re-review of `5d9379861` by Fable and Codex, triaged by Fable):
+  - D6 item 1: the 059-D8b anchor gate in full: the stable bootstrap with the genesis roster, whose
+    datum's anchored height is no greater than the applying height, and the first stable, strictly
+    higher advance carrying the genesis roster. The open vault keeps 065-D6's lane floor and enabled
+    status on both credit paths. T5 adds the unfunded and disabled lane cases after every vault-wide
+    fact.
+  - D5: reference outpoints are optional executor settings; without them a node runs the forced-inbox
+    guard, reconciliation and anchoring, and settlement starts once `gateway verify` or `gateway role`
+    writes them; `AssetSettlementSettings.parse` accepts their absence (M3).
+  - D5 step 7, §3, T9: `anchor` bootstraps only on a fresh, conclusive, orphan-free forced-inbox scan;
+    T9 covers an unknown scan at start followed by a request found at bootstrap.
+  - D8, I73: a node offers deposits (`depositsEnabled`, `deposits/build`) only when the vault is ready
+    and its manifest has verified reference outpoints, a node-local rule; I73 reworded to match, says
+    the reference scripts stay ungated because anyone can publish them, and moves to M3.
+  - D9, I75, T7: once a transaction's TTL is past by the stability depth it is replaced by a rebuilt,
+    persisted one.
+  - T6 split: impossible placements at the validator boundary (M2); valid wrong-name mints on DevKit
+    and `gateway verify` diagnostics (M3).
+  - D10, D3, T11, D4: the harness keeps `derive` and `boot-*` on `GatewayDerivation` for the
+    time-advanced exit-mode drills (`devkit-exit-mode-demo.sh`); the node-start check applies only when
+    a gateway plan is sealed; §1.4 and T11 cite the drill script.
