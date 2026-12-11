@@ -378,7 +378,6 @@ final class BindingAuthoringLanguage {
         code(codes, "MAPPING_MISSING_FIELD", "evaluation-error", "condition-or-mapping", "ambiguous");
         code(codes, "MAPPING_TYPE_ERROR", "evaluation-error", "mapping", "never");
         code(codes, "CONSUMPTION_CONFLICT", "replay-or-conflict", "step", "never");
-        code(codes, "REPLAY_OR_CONFLICT", "replay-or-conflict", "source", "never");
         code(codes, "RESERVED_ACCOUNTING_KEY", "contract-violation", "step", "never");
         code(codes, "RESERVED_AFTER_QUEUE_KEY", "contract-violation", "step", "never");
         code(codes, "RESERVED_EVENT_ID", "contract-violation", "step", "never");

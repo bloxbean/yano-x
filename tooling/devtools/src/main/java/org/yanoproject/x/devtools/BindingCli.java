@@ -13,10 +13,10 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.exc.ValueInstantiationException;
 import org.yanoproject.x.composite.CompositeProfile;
 import org.yanoproject.x.composite.CompositeProfileCodec;
-import org.yanoproject.x.composite.CompositeStateKeys;
 import org.yanoproject.x.composite.bindings.BindingValidationException;
 import org.yanoproject.x.composite.bindings.EventBindingWorkflow;
 import org.yanoproject.x.composite.contracts.BindingIrV1;
+import org.yanoproject.x.composite.contracts.BindingReceiptV1;
 import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
 import org.yanoproject.x.framework.api.appchain.AppQueryContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
@@ -110,12 +110,13 @@ public final class BindingCli {
                 byte[] id = HexFormat.of().parseHex(args[1]);
                 if (id.length != 32) throw new IllegalArgumentException("source message id must contain 32 bytes");
                 String canonical = HexFormat.of().formatHex(id);
+                // ADR-071 D2: a binding receipt is an outcome record, looked up by its source and the message id.
                 out.println(JSON.writerWithDefaultPrettyPrinter().writeValueAsString(Map.of(
                         "workflowId", EventBindingWorkflow.ID,
-                        "stateKeyHex", HexFormat.of().formatHex(
-                                CompositeStateKeys.workflowStateKey(EventBindingWorkflow.ID, id)),
-                        "receiptQueryPath", "composite/binding-receipt-v1/" + canonical,
-                        "keyQueryPath", "composite/binding-receipt-key-v1/" + canonical)));
+                        "outcomeSource", BindingReceiptV1.OUTCOME_SOURCE,
+                        "lookupKeyHex", canonical,
+                        "outcomeProofPath", "app-chain/outcomes/" + BindingReceiptV1.OUTCOME_SOURCE + "/"
+                                + canonical + "/proof")));
                 return AppChainDevtoolsCli.EXIT_OK;
             }
             Arguments parsed = Arguments.parse(args);

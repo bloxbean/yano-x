@@ -1,16 +1,14 @@
 package org.yanoproject.x.devtools;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
-import org.yanoproject.x.composite.CompositeStateKeys;
-import org.yanoproject.x.composite.bindings.EventBindingWorkflow;
 import org.yanoproject.x.composite.contracts.BindingCbor;
 import org.yanoproject.x.composite.contracts.BindingReceiptV1;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile;
 import org.yanoproject.x.framework.api.appchain.AppChainInfo;
-import org.yanoproject.x.framework.api.appchain.AppQueryContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine.AdmissionResult;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
@@ -33,7 +31,8 @@ import java.util.TreeMap;
  *
  * <p>This is an execution rehearsal, not a node or cryptographic verifier. Source envelopes, base state/root,
  * membership, and consensus context are caller-supplied assumptions; no message signature, finality certificate,
- * state proof, or L1 anchor is authenticated. The engine's queried receipt bytes are returned unchanged. No
+ * state proof, or L1 anchor is authenticated. The receipt bytes the engine emits as outcome records are returned
+ * unchanged. No
  * external effect is delivered, and no post-state commitment root is invented. A fresh machine must be supplied
  * for every run so operational caches cannot leak between fixtures.
  */
@@ -70,9 +69,9 @@ final class BindingDryRun {
 
     /**
      * JSON-ready rehearsal output, with canonical receipt bytes and decoded diagnostic fields.
-     * {@code dispositions} is report-only metadata aligned with fixture message order: {@code executed},
-     * {@code replay-existing-receipt} (the receipt already existed before this block, so the returned receipt is not
-     * this block's outcome) or {@code duplicate-in-fixture}. It is never part of the legacy standard output.
+     * {@code dispositions} is report-only metadata aligned with fixture message order; every fixture message is
+     * {@code executed}: message ids are unique in a block and finalize once (ADR-071 D5), so a fixture repeating
+     * one is refused. It is never part of the legacy standard output.
      */
     record Result(String assurance, List<Map<String, Object>> receipts, List<Map<String, Object>> effects,
                   List<Entry> stateChanges, List<Entry> postState, List<String> dispositions) { }
@@ -99,16 +98,14 @@ final class BindingDryRun {
                     .authProof(input.authProofHex() == null ? new byte[0]
                             : hex(input.authProofHex(), 0, 4096)).build());
         }
-        // Replays return the original receipt without executing; record that before the block runs.
-        List<String> dispositions = new ArrayList<>();
+        // ADR-071 D5: a message id finalizes once, so a block never repeats one.
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (AppMessage message : messages) {
-            String id = HexFormat.of().formatHex(message.getMessageId());
-            if (!seen.add(id)) dispositions.add("duplicate-in-fixture");
-            else if (state.get(CompositeStateKeys.workflowStateKey(EventBindingWorkflow.ID, message.getMessageId()))
-                    .isPresent()) dispositions.add("replay-existing-receipt");
-            else dispositions.add("executed");
+            if (!seen.add(HexFormat.of().formatHex(message.getMessageId()))) {
+                throw new IllegalArgumentException("fixture message ids must be unique");
+            }
         }
+        List<String> dispositions = java.util.Collections.nCopies(messages.size(), "executed");
         String member = context.membership().members().getFirst();
         machine.init(state, new AppChainInfo(context.chainId(), member, context.membership().members().size()));
         for (AppMessage message : messages) {
@@ -137,26 +134,29 @@ final class BindingDryRun {
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, context.chainId(), fixture.height(),
                 new byte[32], 0, new byte[0], fixture.timestamp(), new byte[32], new byte[32], messages,
                 hex(member, 32, 32), FinalityCert.empty());
-        // ADR-071 D2: components emit outcome records (authenticated-map receipts); collect them as the runtime would.
-        machine.apply(AppBlockExecutionContext.fromValidatedBlock(block)
-                .withOutcomes(new OutcomeBuffer(fixture.height()), machine.id()), state, emitter);
-        List<Map<String, Object>> receipts = new ArrayList<>();
-        AppQueryContext query = new AppQueryContext() {
-            @Override public Optional<byte[]> get(byte[] key) { return state.get(key); }
-            @Override public byte[] stateRoot() {
-                throw new UnsupportedOperationException("dry-run does not calculate a post-state commitment root");
+        // ADR-071 D2: binding receipts are the block's outcome records, collected as the runtime would.
+        OutcomeBuffer outcomes = new OutcomeBuffer(fixture.height());
+        machine.apply(AppBlockExecutionContext.fromValidatedBlock(block).withOutcomes(outcomes, machine.id()), state,
+                emitter);
+        Map<String, byte[]> emitted = new LinkedHashMap<>();
+        for (OutcomeRecordV1 record : outcomes.records()) {
+            if (record.source().equals(BindingReceiptV1.OUTCOME_SOURCE)) {
+                emitted.put(HexFormat.of().formatHex(record.lookupKey()), record.body());
             }
-            @Override public long committedHeight() { return fixture.height(); }
-        };
+        }
+        List<Map<String, Object>> receipts = new ArrayList<>();
         for (AppMessage message : messages) {
-            byte[] encoded = machine.query("composite/binding-receipt-v1/"
-                    + HexFormat.of().formatHex(message.getMessageId()), new byte[0], query);
+            byte[] encoded = emitted.get(HexFormat.of().formatHex(message.getMessageId()));
+            if (encoded == null) {
+                throw new IllegalArgumentException("fixture message produced no binding receipt: "
+                        + HexFormat.of().formatHex(message.getMessageId()));
+            }
             // Refuse to present malformed plugin output as a binding receipt.
             BindingReceiptV1 decoded = BindingReceiptV1.decode(encoded);
             Map<String, Object> entry = new LinkedHashMap<>();
             entry.put("messageIdHex", HexFormat.of().formatHex(message.getMessageId()));
             entry.put("receiptHex", HexFormat.of().formatHex(encoded));
-            entry.put("receipt", jsonValue(BindingCbor.decode(encoded, 65536)));
+            entry.put("receipt", jsonValue(BindingCbor.decode(encoded, BindingReceiptV1.MAX_BYTES)));
             List<Map<String, Object>> trace = ruleTrace(decoded);
             if (!trace.isEmpty()) entry.put("rules", trace);
             Map<String, Object> refusal = ruleRefusal(decoded);
