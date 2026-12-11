@@ -793,9 +793,17 @@ public class AppChainResource {
                 if (capabilityManifest instanceof AppCapabilityManifest manifest) {
                     status.put("capabilityManifest", capabilityManifestView(manifest));
                 }
-                optionalStateIdentity(gateway).ifPresent(identity -> status.put(
-                        "stateCommitment", commitmentView(identity, gateway.tipHeight(),
-                                gateway.stateRoot(), safeOldestProvableHeight(gateway))));
+                Object runtimeCommitment = status.get("stateCommitment");
+                optionalStateIdentity(gateway).ifPresent(identity -> {
+                    Map<String, Object> view = commitmentView(identity, gateway.tipHeight(),
+                            gateway.stateRoot(), safeOldestProvableHeight(gateway));
+                    // The view replaces the runtime section; keep its node-local MPF node-cache counters.
+                    if (runtimeCommitment instanceof Map<?, ?> runtime
+                            && runtime.get("mpfNodeCache") instanceof Map<?, ?> nodeCache) {
+                        view.put("mpfNodeCache", nodeCache);
+                    }
+                    status.put("stateCommitment", view);
+                });
                 return Response.ok(status).build();
             } catch (IllegalStateException e) {
                 return Response.status(Response.Status.SERVICE_UNAVAILABLE)

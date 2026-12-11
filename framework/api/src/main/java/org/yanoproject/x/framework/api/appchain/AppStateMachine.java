@@ -6,6 +6,7 @@ import org.yanoproject.x.framework.api.appchain.effects.EffectResult;
 import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationResult;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionSupport;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
 import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotSeriesDescriptorV1;
@@ -217,6 +218,18 @@ public interface AppStateMachine {
      */
     default int requiredEffectsPerBlock() {
         return 0;
+    }
+
+    /**
+     * ADR-067 D2: whether {@link #apply} may use the block's parallel executor
+     * ({@link AppBlockExecutionContext#parallelExecutor()}), and which keys are commit-only. {@code SERIAL} by default:
+     * the machine never receives an executor and runs exactly as before.
+     *
+     * <p>The value is node-local behavior with no consensus meaning: it is not part of {@link #capabilityManifest()}
+     * or any digest, and a machine must produce the same result with and without the executor.</p>
+     */
+    default ParallelExecutionSupport parallelExecution() {
+        return ParallelExecutionSupport.SERIAL;
     }
 
     /** Immutable application/composition discovery data; never used as mutable health state. */

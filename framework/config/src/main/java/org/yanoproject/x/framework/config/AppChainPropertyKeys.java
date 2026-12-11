@@ -71,6 +71,12 @@ public final class AppChainPropertyKeys {
      */
     public static final String STATE_PROOF_PRUNING_L1_STABLE_ANCHOR_FLOOR =
             "yano.app-chain.state.proof-pruning.l1-stable-anchor-floor";
+    /**
+     * Bytes of committed MPF trie nodes this node keeps in memory across blocks (node-local, in no digest); {@code 0}
+     * disables the cache. It changes only speed, never a root, a proof or a read.
+     */
+    public static final String STATE_MPF_NODE_CACHE_MAX_BYTES =
+            "yano.app-chain.state.mpf-node-cache.max-bytes";
     public static final String ANCHOR_ENABLED = "yano.app-chain.anchor.enabled";
     /** Anchor wallet Ed25519 payment key (hex, 32-byte seed). */
     public static final String ANCHOR_SIGNING_KEY = "yano.app-chain.anchor.signing-key";
@@ -106,6 +112,22 @@ public final class AppChainPropertyKeys {
     /** Own orphans re-sequenced per finalized block at most (I1.2b); node-local. */
     public static final String MESSAGE_RESEQUENCE_MAX_PER_COMMIT =
             "yano.app-chain.message.resequence.max-per-commit";
+    /**
+     * Threads per parallel block-execution step, the calling thread included (ADR-067 D11); node-wide, node-local.
+     * {@code 0} (default) runs today's serial code; above that, at most the available processors.
+     */
+    public static final String EXECUTION_PARALLEL_THREADS = "yano.app-chain.execution.parallel.threads";
+    /**
+     * The parallel block executor (ADR-067 D11): {@code off} (default), {@code shadow} or {@code on}; node-wide,
+     * node-local, in no digest. Only state machines that opt in are affected.
+     */
+    public static final String EXECUTION_PARALLEL_MODE = "yano.app-chain.execution.parallel.mode";
+    /**
+     * Shortest run of eligible messages the executor speculates (ADR-067 D11); shorter runs execute in order. Each run
+     * copies the block's pending writes when it freezes, so a very low value with many short runs (runs split by
+     * barriers) costs near-quadratic time in the block's writes.
+     */
+    public static final String EXECUTION_PARALLEL_MIN_RUN = "yano.app-chain.execution.parallel.min-run";
     /** Opt-in API-key authentication for READ/SUBMIT; PRIVILEGED always requires a full key. */
     public static final String API_AUTH_ENABLED = "yano.app-chain.api.auth.enabled";
     /**

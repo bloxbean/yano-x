@@ -99,7 +99,8 @@ public final class AppChainConfigParser {
                     "state.proof-pruning.enabled",
                     "state.proof-pruning.retain-heights",
                     "state.proof-pruning.interval-seconds",
-                    "state.proof-pruning.l1-stable-anchor-floor"));
+                    "state.proof-pruning.l1-stable-anchor-floor",
+                    "state.mpf-node-cache.max-bytes"));
 
     /*
      * Runtime-owned exact keys inside OPEN namespaces. The namespace stays open for plugin

@@ -328,6 +328,11 @@ public final class AppChainPropertyRegistry {
                 PropertyType.BOOLEAN, "false", PropertyScope.NODE_LOCAL,
                 ChangePolicy.RESTART_REQUIRED, true,
                 "Keep proofs from the latest L1-stable anchor height (ADR-059 framework addition 2)"));
+        definitions.add(bounded(AppChainPropertyKeys.STATE_MPF_NODE_CACHE_MAX_BYTES,
+                PropertyType.LONG, "268435456", 0L, null, PropertyScope.NODE_LOCAL,
+                ChangePolicy.RESTART_REQUIRED,
+                "Bytes of committed MPF trie nodes kept in memory across blocks, per chain; unset, the default or "
+                        + "an eighth of the JVM heap if that is less; 0 disables the cache"));
         definitions.add(plain(AppChainPropertyKeys.ANCHOR_ENABLED, PropertyType.BOOLEAN,
                 "false", PropertyScope.CONSENSUS_SHARED, ChangePolicy.GOVERNED_ACTIVATION, true,
                 "Enable Cardano L1 anchoring"));
@@ -397,6 +402,21 @@ public final class AppChainPropertyRegistry {
         definitions.add(bounded(AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_PER_COMMIT, PropertyType.INTEGER,
                 "256", 1L, null, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
                 "Own orphans sequenced again per finalized block at most"));
+        definitions.add(definition(AppChainPropertyKeys.EXECUTION_PARALLEL_THREADS, PropertyType.INTEGER, "0",
+                0L, 256L, null, null, null, Set.of(), PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                false, false, ConstraintProvenance.PUBLIC_RUNTIME_DEFINITION,
+                "Threads per parallel block-execution step on this node, the caller included; 0 is serial"));
+        definitions.add(definition(AppChainPropertyKeys.EXECUTION_PARALLEL_MODE, PropertyType.STRING, "off",
+                null, null, null, null, null, Set.of("off", "shadow", "on"), PropertyScope.NODE_LOCAL,
+                ChangePolicy.RESTART_REQUIRED, false, false, ConstraintProvenance.PUBLIC_RUNTIME_DEFINITION,
+                "Parallel block executor for state machines that opt in: off, shadow (vote serial, count "
+                        + "mismatches) or on"));
+        definitions.add(definition(AppChainPropertyKeys.EXECUTION_PARALLEL_MIN_RUN, PropertyType.INTEGER, "64",
+                1L, 1_000_000L, null, null, null, Set.of(), PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                false, false, ConstraintProvenance.PUBLIC_RUNTIME_DEFINITION,
+                "Shortest run of eligible messages the parallel executor speculates; shorter runs execute in order. "
+                        + "Each run copies the block's pending writes, so a very low value with many short runs "
+                        + "costs near-quadratic time in the block's writes"));
         definitions.add(plain(AppChainPropertyKeys.API_AUTH_ENABLED, PropertyType.BOOLEAN,
                 "false", PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED, false,
                 "Enable broad READ/SUBMIT API-key authentication"));

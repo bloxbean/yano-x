@@ -22,6 +22,7 @@ import org.yanoproject.runtime.kernel.SubsystemHealth;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
 import org.yanoproject.runtime.util.LifecycleFailures;
 import org.yanoproject.x.framework.api.appchain.AdmissionContext;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionSupport;
 import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
@@ -120,6 +121,7 @@ import org.yanoproject.x.framework.api.events.AppChainStalledEvent;
 import org.yanoproject.x.framework.api.events.AppMessageReceivedEvent;
 import org.yanoproject.x.framework.config.AppChainConfigSemantics;
 import org.yanoproject.x.framework.config.AppChainStoragePaths;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution;
 import org.yanoproject.x.framework.runtime.plugins.CatalogAuthenticatedMapValidatorResolver;
 
 import java.io.ByteArrayOutputStream;
@@ -188,6 +190,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private final ObservationSettings observationSettings;
     private final StateCommitmentIdentity stateCommitmentIdentity;
     private final StateProofPruningSettings proofPruningSettings;
+    /** Node-local bound of the MPF backend's cross-block node cache ({@code state.mpf-node-cache.max-bytes}). */
+    private final long mpfNodeCacheMaxBytes;
     private final ProofSubjectRegistry proofSubjectRegistry;
     protected final long protocolMagic;
     protected final EventBus eventBus;
@@ -658,6 +662,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             AtomicReference<StateCommitmentIdentity> stateIdentityRef =
                     new AtomicReference<>(provisionalStateIdentity);
             this.proofPruningSettings = StateProofPruningSettings.from(config);
+            this.mpfNodeCacheMaxBytes = MpfNodeCache.maxBytes(config.pluginSettings());
             AnchorPublicationConfig.from(config, protocolMagic, false); // fail fast on a malformed setting
             this.protocolMagic = protocolMagic;
             this.eventBus = eventBus;
@@ -837,6 +842,54 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     private final java.util.function.Function<String, SequencerMode>
             builtinSequencers;
+
+    /** The node's parallel-execution pool (ADR-067 D11); serial unless the host selects one before {@link #start()}. */
+    private volatile ParallelExecution parallelExecution = ParallelExecution.SERIAL;
+
+    /**
+     * Selects the node's parallel-execution pool. The host calls this before {@link #start()}; the pool is node-owned,
+     * shared by every chain the node hosts, and closed by the host.
+     */
+    public void useParallelExecution(ParallelExecution parallel) {
+        this.parallelExecution = Objects.requireNonNull(parallel, "parallel");
+    }
+
+    /** The node's parallel block executor (ADR-067 M2); {@code mode = off} unless the host selects one. */
+    private volatile ParallelBlockExecution parallelBlockExecution = ParallelBlockExecution.OFF;
+
+    /**
+     * Selects the node's parallel block executor (ADR-067 M2). The host calls this before {@link #start()}; one
+     * instance is shared by every chain the node hosts, so a divergence trips them all (D8).
+     */
+    public void useParallelBlockExecution(ParallelBlockExecution parallel) {
+        this.parallelBlockExecution = Objects.requireNonNull(parallel, "parallel");
+    }
+
+    /**
+     * ADR-067 D11/D14 counters: this chain's batch flushes and fallbacks, and the node-wide pool's helper tasks run by
+     * a worker or rejected because none was idle. A node whose fallbacks grow with every block is visible here.
+     */
+    private Map<String, Object> parallelExecutionStatus() {
+        ParallelExecution parallel = parallelExecution;
+        AppLedgerStore store = ledger;
+        long[] flushes = store != null ? store.parallelFlushCounts() : new long[2];
+        Map<String, Object> status = new LinkedHashMap<>();
+        status.put("threads", parallel.threads());
+        status.put("batchFlushes", flushes[0]);
+        status.put("flushFallbacks", flushes[1]);
+        AppChainEngine chainEngine = engine;
+        ProposalAdmission admission = chainEngine != null ? chainEngine.proposalAdmission() : null;
+        status.put("admissionPrePasses", admission != null ? admission.prePasses() : 0L);
+        status.put("admissionPrePassFailures", admission != null ? admission.prePassFailures() : 0L);
+        status.put("admissionReused", admission != null ? admission.reused() : 0L);
+        status.put("workerTasks", parallel.workerTasks());
+        status.put("rejectedTasks", parallel.rejectedTasks());
+        ParallelBlockExecution executor = parallelBlockExecution;
+        if (executor.enabled()) {
+            status.put("executor", executor.status());
+        }
+        return status;
+    }
 
     private void createPeerLinks() {
         AppPeerClient.CatchUpHandler catchUpHandler =
@@ -1117,6 +1170,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             @Override
             public AppCapabilityManifest capabilityManifest() {
                 return delegate.capabilityManifest();
+            }
+
+            /** ADR-067 M3: the machine's parallel-executor opt-in and commit-only prefixes reach the engine. */
+            @Override
+            public ParallelExecutionSupport parallelExecution() {
+                return delegate.parallelExecution();
             }
 
             @Override
@@ -4659,6 +4718,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         status.put("poolSize", pool.size());
         status.put("poolCapacity", pool.capacity());
         status.put("poolLocalSubmitLimit", localSubmitLimit);
+        status.put("parallelExecution", parallelExecutionStatus());
         status.put("ownMessages", Map.of(
                 "pending", ownPending.pendingCount(),
                 "aliases", ownPending.aliasCount(),
@@ -4799,6 +4859,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (currentLedger != null) {
             status.put("latestVersion", currentLedger.tipHeight());
             status.put("oldestProvableHeight", currentLedger.stateBackend().oldestProvableHeight());
+            currentLedger.mpfNodeCache().ifPresent(cache -> status.put("mpfNodeCache",
+                    Collections.unmodifiableMap(cache.stats().toStatus())));
         }
         Map<String, Object> pruning = new LinkedHashMap<>();
         pruning.put("enabled", proofPruningSettings.enabled());
@@ -5224,6 +5286,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                             configuredMembers, config.chainId(), log);
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
+            ledgerStore.useParallelExecution(parallelExecution);
+            ledgerStore.mpfNodeCacheMaxBytes(mpfNodeCacheMaxBytes);
             pool.clearFloors(); // floors cached from a previous (or restored-over) ledger must not be reused
             this.ledger = ledgerStore;
             verifyOperatingProfile(ledgerStore, existingStore);
@@ -5346,6 +5410,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 throw failure;
             }
             this.engine = chainEngine;
+            chainEngine.useParallelBlockExecution(parallelBlockExecution);
+            chainEngine.useParallelExecution(parallelExecution);
             pluginProviders.registerContributionCleanup(
                     chainEngine.closeCompletion().toCompletableFuture());
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);

@@ -32,6 +32,7 @@ import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRootV1;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
+import org.yanoproject.x.framework.api.appchain.state.CandidateState;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
 import org.yanoproject.x.framework.api.appchain.state.StateProof;
@@ -142,6 +143,8 @@ public final class AppLedgerStore implements AutoCloseable {
     private final SharedRocksDbJmtStore jmtStore;
     private final StateCommitmentIdentity stateCommitmentIdentity;
     private final AuthenticatedStateBackend stateBackend;
+    /** The node's parallel-execution pool (ADR-067 D11), as selected by {@link #useParallelExecution}. */
+    private volatile ParallelExecution parallelExecution = ParallelExecution.SERIAL;
     private final StateCommitFaultInjector stateCommitFaults;
     private final Logger log;
     /** The last committed height whose block root was resolved; see {@link #committedStateRoot(long)}. */
@@ -254,6 +257,71 @@ public final class AppLedgerStore implements AutoCloseable {
 
     AuthenticatedStateBackend stateBackend() {
         return stateBackend;
+    }
+
+    /** The MPF backend's cross-block node cache; empty on another state commitment profile. */
+    Optional<MpfNodeCache> mpfNodeCache() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf ? Optional.of(mpf.nodeCache())
+                : Optional.empty();
+    }
+
+    /** Bounds the MPF node cache ({@code state.mpf-node-cache.max-bytes}, node-local); {@code 0} disables it. */
+    void mpfNodeCacheMaxBytes(long maxBytes) {
+        mpfNodeCache().ifPresent(cache -> cache.resize(maxBytes));
+    }
+
+    /**
+     * Selects the node's parallel-execution pool for this ledger's later state candidates (ADR-067 D11, D14). Only the
+     * MPF profile has a parallel flush; the other profiles ignore it.
+     */
+    void useParallelExecution(ParallelExecution parallel) {
+        Objects.requireNonNull(parallel, "parallel");
+        this.parallelExecution = parallel;
+        if (stateBackend instanceof MpfAuthenticatedStateBackend mpf) {
+            mpf.useParallelExecution(parallel);
+        }
+    }
+
+    /** The node's parallel-execution pool selected for this ledger ({@link ParallelExecution#SERIAL} by default). */
+    ParallelExecution parallelExecution() {
+        return parallelExecution;
+    }
+
+    /**
+     * Whether the runtime binds the ADR-067 executor for this ledger's blocks (D2 condition 3, D6): the MPF profile,
+     * whose candidates serve concurrent reads, with a pool of at least two threads. With one thread the executor has no
+     * worker, so it could only run every task in order, with its own overhead and without the read-ahead; mode
+     * {@code on} or {@code shadow} then runs today's serial path, read-ahead included. The ClassicJmt backend cannot.
+     */
+    boolean supportsParallelExecutor() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend && parallelExecution.threads() >= 2;
+    }
+
+    /**
+     * A candidate on the explicit serial path (ADR-067 D7, D8: {@code threads = 0}, so the per-key flush and no
+     * read-ahead), whatever pool the ledger uses. Other profiles have no parallel path and open their usual candidate.
+     */
+    CandidateState beginSerialCandidate(long baseHeight, byte[] baseRoot, long targetHeight) {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf
+                ? mpf.beginCandidate(baseHeight, baseRoot, targetHeight, ParallelExecution.SERIAL)
+                : stateBackend.beginCandidate(baseHeight, baseRoot, targetHeight);
+    }
+
+    /** Whether this ledger's candidates read ahead on {@code prefetch} (ADR-067 D6): MPF with {@code threads > 0}. */
+    boolean prefetches() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf && mpf.prefetches();
+    }
+
+    /** {@code [keys queued, keys read ahead, reads a read cache answered]} of this ledger's MPF candidates. */
+    long[] prefetchCounts() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf ? mpf.prefetchCounts() : new long[3];
+    }
+
+    /** {@code [batch flushes, flush fallbacks]} of this ledger's MPF candidates; zeros for other profiles. */
+    long[] parallelFlushCounts() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf
+                ? new long[]{mpf.batchFlushes(), mpf.flushFallbacks()}
+                : new long[2];
     }
 
     /**
@@ -1411,6 +1479,7 @@ public final class AppLedgerStore implements AutoCloseable {
         stateCommit.stage(batch);
         stateCommitFaults.at(StateCommitFaultInjector.FaultPoint.BEFORE_LEDGER_STAGE);
         commitBlockWrites(block, blockHash, stateCommit.stateRoot(), batch, metaWrites);
+        stateCommit.durable();
     }
 
     private void validatePreparedStateCommit(AppBlock block, StagedStateCommit stateCommit) {
