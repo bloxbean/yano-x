@@ -380,19 +380,22 @@ markers and queues.
 - **Keys** under the component namespace `ns`:
   - marker `ns ‖ rw/<windowId>/m/<id32>` → `cbor[expiry]`;
   - bucket `ns ‖ rw/<windowId>/b/<u64be seq>` → `cbor[maxExpiry, [id32 …]]`, one per block that inserted at least
-    one id. Buckets are numbered densely (r3), so the sweep never probes heights with no bucket;
+    one id, its ids sorted by their bytes (r4.3). Buckets are numbered densely (r3), so the sweep never probes heights
+    with no bucket;
   - meta `ns ‖ rw/<windowId>/meta` → `cbor[headSeq, headOffset, tailSeq]`.
 - **Insert(id, expiry)** in a transition: the caller first refuses an expired statement (`expiry < now`, with `now =
-  block.timestamp` or `H`). A present marker means the machine refuses the replay. Otherwise the marker is written
-  and the id is appended to this block's bucket.
+  block.timestamp` or `H`). Each window has a required `maxSpan` (r4.3): an expiry more than `maxSpan` after `now` is
+  refused (the subtraction runs only once `expiry >= now`). A present marker means the machine refuses the replay.
+  Otherwise the marker is written and the id is appended to this block's bucket. The insert comes after the
+  statement's other checks, once its staged writes are final.
 - **Sweep (r2)** at the end of the component's block work: walk buckets from the head while
   `bucket.maxExpiry < now` (strictly earlier), deleting markers, with a per-block budget of
   `max(64, 2 × ids inserted in this block)`. The count includes ids inserted by derived commands (composite cascades,
   multi-authorization messages), so markers cannot accumulate faster than they are removed. A resumable offset inside
   a bucket carries a partial sweep to the next block.
 - **Safety inputs (r2).** Replay safety rests only on the caller's expiry check and the strict `maxExpiry < now`
-  sweep condition (I5). An optional extra time margin and the caller's maximum span (for example
-  `max-intent-ttl-ms`) bound state size only; they are not safety inputs.
+  sweep condition (I5). The window's `maxSpan` (for example `max-intent-ttl-ms`) and an optional extra time margin
+  bound state size only; they are not safety inputs.
 - **Cost.** Per id: one put, one delete. Per block and window: one bucket write and one meta write. Today's payments
   intent markers cost three puts and two deletes per intent (§1.3).
 
@@ -613,7 +616,7 @@ the removed settings (`docs/appchain/PROOF_LAB.md`, `docs/appchain/state-machine
 | I4 | No in-scope machine writes an MPF key per message other than an entity update or a D6 marker. | D4, D6, D8, D10 |
 | I5 | An id accepted into a D6 window at block H is refused in every later block: by marker presence while the marker exists, and by the caller's expiry check after the sweep deletes it, which happens only when `maxExpiry < now`. | D6 |
 | I6 | Every expiry, sweep and validity decision uses only header fields and committed state; never a wall clock. | D5, D6 |
-| I7 | Live non-entry MPF keys are bounded by `entities + Σ windows`, flat in the number of events at a constant rate; entries grow by exactly one per block. | all |
+| I7 | Live non-entry MPF keys are bounded by `entities + Σ windows`, flat in the number of events at a constant rate; a window holds the ids of one `maxSpan` while the sweep budget covers what expires, and at most about two spans of ids after the insert rate drops (r4.3); entries grow by exactly one per block. | all |
 | I8 | Derived indexes and the outcome body store are never read by `apply`, admission or a validity rule, and are rebuildable from blocks. | D8, D9 |
 | I9 | A key proved by a Cardano exit or withdrawal validator is deleted only after the L1 event that retires it is final. This ADR deletes none. | D10, D11 |
 | I10 | Blocks are the authoritative record: every removed per-event fact is in a block, reproducible by replay, or committed by an entry. | D8, D9 |
@@ -731,8 +734,11 @@ Independent evidence only: no expected value is derived from the code under test
   mutations with 128-byte keys, whose encoded receipt exceeds 16,384 bytes, is refused on every node before any
   write, and the largest accepted batch is provable as an outcome.
 - **T24** Sustained fan-out after expiry: messages that each insert many window ids (up to the 32-authorization
-  case) for longer than the expiry span; the live marker count stays bounded by the ids of one span plus one block's
-  budget (I7).
+  case) for longer than the expiry span. While each block's budget covers the ids expiring in it, the live marker
+  count stays bounded by the ids of one span plus one block's budget. (r4.3) After a rate drop (640 ids per block for
+  one span, then 20 per block) the budget falls below what expires: the sweep carries an offset forward (64 at the
+  first low-rate block), live markers stay within the ids of the current span plus one earlier span (about two spans),
+  and the backlog drains (I7).
 - **T25** Certificate path: a package with a valid certificate for a different block, or with a different
   `messagesRoot` or count, is rejected (I15).
 - **T26** (r3) `statementDigest` covers `deadlineHeight`: two authorizations that differ only in `deadlineHeight`
@@ -770,8 +776,9 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   `max-ttl-seconds` less `maxForwardSkewMs` in whole seconds, and `default-ttl-seconds` may not exceed the bound.
   There is no separate ingress cap: a peer envelope stamped beyond a candidate's bound stays pooled, takes no
   block slot, and is carried once a block's time admits it. T7.
-- **Sweep backlog under sustained overload.** The budget is twice the ids inserted, so the backlog drains; replay
-  safety never depends on the sweep (I5). T17, T24.
+- **Sweep backlog under sustained overload.** The budget is twice the ids inserted, so the backlog drains; after a
+  rate drop it can hold up to about one span of expired ids while it drains (r4.3). Replay safety never depends on
+  the sweep (I5). T17, T24.
 - **Losing history if no archive exists.** Bodies and old trie versions outside every node's window are gone. Operator
   policy with a status warning (Q8).
 - **Proof-serving cost moves to archives.** Old Q-A answers need an archive or a replay. Documented in the tier table.
@@ -892,3 +899,7 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   tip key goes with the per-message records.
 - **r4.2** (2026-12-12; text alignment with M3a, after acceptance): §12 describes the local stamping headroom
   (`max-ttl-seconds` less the forward skew) and drops the separate ingress cap.
+- **r4.3** (2026-12-12; text alignment with the M3b review, after acceptance): D6 gives every window a required
+  `maxSpan` (an expiry further ahead is refused) and sorts a bucket's ids; the insert follows the statement's other
+  checks. T24 and I7 state the honest bound: one span of ids while the budget covers what expires, about two spans
+  after a rate drop, with the rate-drop case in T24.
