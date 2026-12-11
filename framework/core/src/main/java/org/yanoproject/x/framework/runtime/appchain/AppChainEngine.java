@@ -2812,8 +2812,10 @@ public final class AppChainEngine implements AutoCloseable {
         PendingRound round = pendingRound;
         if (round != null && round.block.height() == request.height() && round.block.view() == request.view()
                 && Arrays.equals(round.blockHash, request.blockHash())) {
-            return round.sentCompact && Arrays.equals(round.block.proposer(), signer.publicKey())
-                    ? AppBlockCodec.serialize(round.block) : null;
+            if (round.sentCompact && Arrays.equals(round.block.proposer(), signer.publicKey())) {
+                return AppBlockCodec.serialize(round.block);
+            }
+            // Not marked compact: a round re-opened from re-gossip after a restart. Its durable lock decides.
         }
         byte[] locked = ledger.metaBytes(AppLedgerStore.lockedValueKey(request.height()));
         return ownBlock(locked, request) && lockedEnvelopeIsCompact(request.height()) ? locked : null;
@@ -3807,15 +3809,23 @@ public final class AppChainEngine implements AutoCloseable {
         }
     }
 
+    /**
+     * A live deferral: the proposal is handled again in 500 ms. Every retry path goes through here, so a rebuilt
+     * compact proposal that was deferred (not rejected) keeps its rebuild for the retry (ADR-070 D4 step 4).
+     */
+    private void retryProposal(AppMessage envelope) {
+        proposalDeferrals++;
+        executor.schedule(() -> doHandleConsensusMessage(envelope), 500, TimeUnit.MILLISECONDS);
+    }
+
     /** Bounded retry for proposals we cannot judge yet (tip/clock/l1 not ready). */
     private void deferProposal(AppMessage envelope, AppBlock block, String reason) {
         long waitMs = Math.max(config.blockIntervalMs() * 4, 15_000);
         long firstDeferred = deferredProposals.computeIfAbsent(
                 envelope.getMessageIdHex(), id -> System.currentTimeMillis());
         if (System.currentTimeMillis() - firstDeferred < waitMs) {
-            proposalDeferrals++; // a live deferral; an exhausted one is terminal
             log.debug("Proposal at height {} deferred: {}", block.height(), reason);
-            executor.schedule(() -> doHandleConsensusMessage(envelope), 500, TimeUnit.MILLISECONDS);
+            retryProposal(envelope);
         } else {
             log.warn("Proposal at height {} still undecidable after {} ms ({}) — dropping",
                     block.height(), waitMs, reason);
@@ -4671,7 +4681,7 @@ public final class AppChainEngine implements AutoCloseable {
                 envelope.getMessageIdHex(), id -> System.currentTimeMillis());
         if (System.currentTimeMillis() - firstDeferred < waitMs) {
             log.debug("Proposal {} ahead of local L1 view — deferring height {}", what, block.height());
-            executor.schedule(() -> doHandleConsensusMessage(envelope), 500, TimeUnit.MILLISECONDS);
+            retryProposal(envelope);
         } else {
             log.warn("Proposal {} still ahead of local L1 view after {} ms — "
                     + "giving up at height {} (proposer will re-propose)", what, waitMs, block.height());
@@ -4772,7 +4782,7 @@ public final class AppChainEngine implements AutoCloseable {
                 if (System.currentTimeMillis() - firstDeferred < waitMs) {
                     log.debug("Proposal L1 ref (slot {}) ahead of local L1 view — deferring height {}",
                             block.l1Slot(), block.height());
-                    executor.schedule(() -> doHandleConsensusMessage(envelope), 500, TimeUnit.MILLISECONDS);
+                    retryProposal(envelope);
                 } else {
                     log.warn("Proposal L1 ref (slot {}) still ahead of local L1 view after {} ms — "
                             + "giving up at height {} (proposer will re-propose)",

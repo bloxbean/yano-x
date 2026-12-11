@@ -257,6 +257,67 @@ class CompactProposalClusterTest {
         assertThat(compactStatus(A).get("needFullAnswered")).isEqualTo(1L);
     }
 
+    /**
+     * D4 step 4: a rebuilt block whose L1 reference is still ahead of C's L1 view is deferred, not rejected. The retry
+     * of the same envelope judges the kept rebuild again once C's view catches up, and C votes (the threshold needs
+     * every member).
+     */
+    @Test
+    void aRebuiltBlockWithAnL1ReferenceAheadIsRetriedNotRejected() throws Exception {
+        compactCluster();
+        cluster.threshold = 3;
+        cluster.configCustomizer = builder -> builder.l1StabilityDepth(1);
+        cluster.start();
+        byte[] l1Hash = new byte[32];
+        java.util.Arrays.fill(l1Hash, (byte) 5);
+        java.util.concurrent.atomic.AtomicInteger aheadChecks = new java.util.concurrent.atomic.AtomicInteger();
+        for (int member = 0; member < 3; member++) {
+            int self = member;
+            cluster.engines[member].setL1RefSupplier(() -> new AppChainEngine.L1Ref(100, l1Hash));
+            cluster.engines[member].setL1RefValidator((slot, hash) -> self == C && aheadChecks.incrementAndGet() <= 2
+                    ? AppChainEngine.L1RefVerdict.AHEAD : AppChainEngine.L1RefVerdict.OK);
+        }
+        put(1, 3, A, B, C);
+        cluster.engines[A].proposeTick();
+        cluster.awaitAll("height 1 finalizes with C's vote", 1);
+        assertThat(aheadChecks.get()).as("C deferred on its L1 view first").isGreaterThan(2);
+        assertThat(rejected(C, "judged")).isZero();
+        assertThat(compactStatus(C).get("rebuilt")).isEqualTo(1L);
+        assertSameStoredBlocks();
+    }
+
+    /**
+     * D8 after a restart: A proposed compact, restarted, and re-opened its round from the re-gossip of its own locked
+     * compact envelope (a round not marked as sent compact). A need-full for that block is answered from A's durable
+     * compact lock, and the block finalizes with C's vote.
+     */
+    @Test
+    void aRestartedProposerAnswersNeedFullFromItsDurableLock() throws Exception {
+        compactCluster();
+        cluster.threshold = 3;
+        cluster.set(AppChainEngine.GOSSIP_WAIT_PERCENT_SETTING, "100");
+        cluster.start();
+        put(1, 3, A, B, C);
+        put(4, 1, A, B); // C never receives this body
+        cluster.engines[A].proposeTick();
+        await("C waits for a body", () -> compactStatus(C).get("received").equals(1L));
+        CompactProposalCodec.Compact compact = CompactProposalCodec.decode(sentBy(A, COMPACT).getFirst().getBody(),
+                cluster.blockMaxBytes);
+        cluster.restart(A);
+        cluster.startTicking(50);
+        await("A re-opens its round from its own locked envelope", () ->
+                compactStatus(A).get("rebuilt").equals(1L));
+        assertThat(sentBy(A, FULL)).isEmpty();
+        cluster.engines[A].onConsensusMessage(injected(C, NEED_FULL, CompactProposalCodec.encodeNeedFull(
+                new CompactProposalCodec.NeedFull(1, 0, compact.blockHash()))));
+        await("A answers from its durable lock", () -> sentBy(A, FULL).size() == 1);
+        assertThat(sentBy(A, FULL).getFirst().getBody())
+                .isEqualTo(cluster.ledgers.get(A).metaBytes(AppLedgerStore.lockedValueKey(1)));
+        cluster.awaitAll("height 1 finalizes with C's vote", 1);
+        assertThat(compactStatus(C).get("completedByFull")).isEqualTo(1L);
+        assertSameStoredBlocks();
+    }
+
     // ------------------------------------------------------------------ D3: the auth digest
 
     /**
