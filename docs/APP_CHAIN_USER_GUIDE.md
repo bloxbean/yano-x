@@ -1020,7 +1020,7 @@ Flat (single-chain) keys. The same suffixes apply per chain under
 | `block.max-messages` | `5000` | Safety backstop against tiny-message floods (v1 maximum 10,000; the byte cap above is primary) |
 | `state-machine` | `ordered-log` | Built-in id, a stdlib id (§9) or a plugin provider id |
 | `max-message-bytes` | `65536` | Max opaque body size (v1 maximum = 16 MiB minus the pinned block-envelope and worst-case certificate headroom) |
-| `max-ttl-seconds` | `3600` | Max accepted message TTL |
+| `max-ttl-seconds` | `3600` | Max message TTL, positive. Consensus profile (must match on all members): a block is invalid if it carries an envelope that expires before the block's time or more than this many seconds after it (ADR-071 D5) |
 | `default-ttl-seconds` | `600` | TTL applied to REST submissions |
 | `anchor.enabled` | `false` | L1 anchoring on this node (the anchor leader; script-mode members need NO anchor config) |
 | `anchor.mode` | `metadata` | `metadata` (data-only tx) or `script` (thread-NFT + on-chain validator, §5.3) |

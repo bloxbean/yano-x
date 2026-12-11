@@ -55,6 +55,8 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 
@@ -102,11 +104,20 @@ public final class AppLedgerStore implements AutoCloseable {
      * block, rebuildable by replay, never in any root.
      */
     private static final byte[] CF_OUTCOMES = "app_outcomes".getBytes(StandardCharsets.UTF_8);
+    /**
+     * The E2 dedupe set (ADR-071 D5): the finalized envelope ids a block may not carry again, retained by block time,
+     * committed atomically with each block and carried by snapshots. Never in any root.
+     */
+    private static final byte[] CF_ENVELOPE_DEDUPE = "app_envelope_dedupe_v1".getBytes(StandardCharsets.UTF_8);
+    /** Dedupe-set key tag: {@code 0x00 ‖ messageId} → {@code u64be(expiresAt)}, one per retained id. */
+    private static final byte DEDUPE_ID = 0;
+    /** Dedupe-set key tag: {@code 0x01 ‖ u64be(expiresAt) ‖ messageId} → empty, the expiry order of non-durable ids. */
+    private static final byte DEDUPE_EXPIRY = 1;
     /** CCL's temporary MPF GC mark sets: {@code __vds_gc_marks_<digits>}, and 0.8.0-pre6's {@code marks_<nanoTime>}. */
     private static final List<String> CF_MPF_GC_MARKS_PREFIXES = List.of("__vds_gc_marks_", "marks_");
-    private static final int STANDARD_COLUMN_FAMILY_COUNT = 21;
+    private static final int STANDARD_COLUMN_FAMILY_COUNT = 22;
     /**
-     * Total write-ahead-log size above which RocksDB flushes the column families that hold the oldest log. The 21
+     * Total write-ahead-log size above which RocksDB flushes the column families that hold the oldest log. The 22
      * column families share one log, and a log file is kept until every family with data in it has flushed, so a
      * rarely written family would otherwise keep gigabytes of logs alive (RocksDB's default limit is four times the
      * total memtable size).
@@ -148,6 +159,7 @@ public final class AppLedgerStore implements AutoCloseable {
     private final ColumnFamilyHandle snapshotBuildsCf;
     private final ColumnFamilyHandle snapshotLifecycleCf;
     private final ColumnFamilyHandle outcomesCf;
+    private final ColumnFamilyHandle envelopeDedupeCf;
     private final RocksDbNodeStore mpfNodeStore;
     private final SharedRocksDbJmtStore jmtStore;
     private final StateCommitmentIdentity stateCommitmentIdentity;
@@ -210,7 +222,8 @@ public final class AppLedgerStore implements AutoCloseable {
                     new ColumnFamilyDescriptor(CF_SNAPSHOT_LIFECYCLE, defaultCfOptions),
                     new ColumnFamilyDescriptor(CF_OBSERVATIONS, defaultCfOptions),
                     new ColumnFamilyDescriptor(CF_OBSERVATION_RUNTIME, defaultCfOptions),
-                    new ColumnFamilyDescriptor(CF_OUTCOMES, defaultCfOptions)));
+                    new ColumnFamilyDescriptor(CF_OUTCOMES, defaultCfOptions),
+                    new ColumnFamilyDescriptor(CF_ENVELOPE_DEDUPE, defaultCfOptions)));
             for (byte[] staleMarks : staleMpfGcColumnFamilies(path)) {
                 descriptors.add(new ColumnFamilyDescriptor(staleMarks, defaultCfOptions));
             }
@@ -242,6 +255,7 @@ public final class AppLedgerStore implements AutoCloseable {
             this.observationsCf = cfHandles.get(18);
             this.observationRuntimeCf = cfHandles.get(19);
             this.outcomesCf = cfHandles.get(20);
+            this.envelopeDedupeCf = cfHandles.get(21);
             this.mpfProofPruneWatermark = metaLong(KEY_MPF_PROOF_PRUNE_WATERMARK, 1);
             dropStaleMpfGcColumnFamilies();
             this.stateBackend = StateCommitmentProfiles.MPF.id().equals(profileId)
@@ -1190,6 +1204,75 @@ public final class AppLedgerStore implements AutoCloseable {
         }
     }
 
+    /**
+     * True when {@code messageId} is in the E2 dedupe set (ADR-071 D5): a finalized id that no block may carry again,
+     * kept until a block with {@code ts > expiresAt} is finalized (durable ids forever). This, not the id → height
+     * index, is the consensus duplicate check.
+     */
+    boolean envelopeIdRetained(byte[] messageId) {
+        try {
+            return db.get(envelopeDedupeCf, dedupeIdKey(messageId)) != null;
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to read the envelope dedupe set", e);
+        }
+    }
+
+    /** The E2 dedupe set, id (hex) → expiresAt, in id order; for parity checks and diagnostics. */
+    SortedMap<String, Long> envelopeDedupeSet() {
+        SortedMap<String, Long> out = new TreeMap<>();
+        try (RocksIterator iterator = db.newIterator(envelopeDedupeCf)) {
+            for (iterator.seek(new byte[]{DEDUPE_ID}); iterator.isValid() && iterator.key()[0] == DEDUPE_ID;
+                 iterator.next()) {
+                out.put(HexUtil.encodeHexString(Arrays.copyOfRange(iterator.key(), 1, iterator.key().length)),
+                        ByteBuffer.wrap(iterator.value()).getLong());
+            }
+        }
+        return out;
+    }
+
+    private static byte[] dedupeIdKey(byte[] messageId) {
+        return ByteBuffer.allocate(1 + messageId.length).put(DEDUPE_ID).put(messageId).array();
+    }
+
+    private static byte[] dedupeExpiryKey(long expiresAt, byte[] messageId) {
+        return ByteBuffer.allocate(1 + Long.BYTES + messageId.length)
+                .put(DEDUPE_EXPIRY).putLong(expiresAt).put(messageId).array();
+    }
+
+    /**
+     * E2 (ADR-071 D5), staged with the block: drop every non-durable id with {@code expiresAt < ts(block)} (E1 now
+     * refuses it in this and every later block), then add the block's ids, non-durable ones in expiry order and
+     * durable ones without an expiry. The scan reads committed state only, and none of the block's own ids expire
+     * at its own time (E1), so the two steps never touch the same key.
+     */
+    private void stageEnvelopeDedupe(WriteBatch batch, AppBlock block) throws RocksDBException {
+        long ts = EnvelopeExpiry.blockSeconds(block.timestamp());
+        try (RocksIterator iterator = db.newIterator(envelopeDedupeCf)) {
+            for (iterator.seek(new byte[]{DEDUPE_EXPIRY}); iterator.isValid(); iterator.next()) {
+                byte[] key = iterator.key();
+                if (key[0] != DEDUPE_EXPIRY) {
+                    break;
+                }
+                ByteBuffer parsed = ByteBuffer.wrap(key, 1, key.length - 1);
+                long expiresAt = parsed.getLong();
+                if (expiresAt >= ts) {
+                    break;
+                }
+                byte[] messageId = new byte[parsed.remaining()];
+                parsed.get(messageId);
+                batch.delete(envelopeDedupeCf, key);
+                batch.delete(envelopeDedupeCf, dedupeIdKey(messageId));
+            }
+        }
+        for (var message : block.messages()) {
+            byte[] messageId = message.getMessageId();
+            batch.put(envelopeDedupeCf, dedupeIdKey(messageId), longBytes(message.getExpiresAt()));
+            if (!EnvelopeExpiry.durable(message.getTopic())) {
+                batch.put(envelopeDedupeCf, dedupeExpiryKey(message.getExpiresAt(), messageId), new byte[0]);
+            }
+        }
+    }
+
     Optional<MessageInclusionProof> messageInclusionProof(byte[] messageId) {
         return messageHeight(messageId)
                 .flatMap(this::block)
@@ -1594,6 +1677,7 @@ public final class AppLedgerStore implements AutoCloseable {
                 }
                 index++;
             }
+            stageEnvelopeDedupe(batch, block);
             // Per-sender replay floor (ADR 008.1 I1.2), same atomic batch. Max with
             // the committed value so the floor never regresses (db.get sees only
             // committed state — one write per sender per block avoids the

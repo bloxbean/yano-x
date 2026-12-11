@@ -1345,6 +1345,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             countDrop("bad_auth");
             return AppMsgValidator.Result.reject("unsupported auth scheme: " + message.getAuthScheme());
         }
+        String expiryRefusal = expiryRefusal(message);
+        if (expiryRefusal != null) {
+            countDrop("bad_expiry");
+            return AppMsgValidator.Result.reject(expiryRefusal);
+        }
 
         byte[] sender = message.getSender();
         if (sender == null || sender.length != 32) {
@@ -1373,6 +1378,27 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
 
         return AppMsgValidator.Result.accept();
+    }
+
+    /**
+     * ADR-071 D5 at ingress, so a sender learns at submission what E1 would refuse in a block: {@code expiresAt = 0}
+     * on a non-durable topic, and a block-bound envelope that expires before the committed tip's time (every later
+     * block is stamped no earlier). Null when neither applies.
+     */
+    private String expiryRefusal(AppMessage message) {
+        String topic = message.getTopic();
+        if (EnvelopeExpiry.durable(topic)) {
+            return null;
+        }
+        if (message.getExpiresAt() == 0) {
+            return "expiresAt 0 is refused on a non-durable topic";
+        }
+        AppLedgerStore current = ledger;
+        if (current != null && !AppChainSystemTopics.isDiffusionOnly(topic)
+                && message.getExpiresAt() < EnvelopeExpiry.blockSeconds(current.tipTimestamp())) {
+            return "envelope expired before the chain tip's time";
+        }
+        return null;
     }
 
     protected final boolean validEnvelopeBodyProfile(String topic, byte[] body) {
@@ -2009,8 +2035,19 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         return System.currentTimeMillis() / 1000 + ttlSeconds;
     }
 
+    /**
+     * ADR-071 D5: no internal producer emits {@code expiresAt = 0} (in the envelope format, "never expires") on a
+     * non-durable topic, where E1 would make every block carrying it invalid.
+     */
+    static void requireExpiry(String topic, long expiresAt) {
+        if (expiresAt == 0 && !EnvelopeExpiry.durable(topic)) {
+            throw new IllegalArgumentException("expiresAt 0 is refused on non-durable topic " + topic);
+        }
+    }
+
     /** Sign an envelope with the given seq and expiry. Pure: it neither marks, pools nor diffuses. */
     private AppMessage signEnvelope(String topic, byte[] body, long seq, long expiresAt) {
+        requireExpiry(topic, expiresAt);
         byte[] signedBody = AppMessage.signedBodyBytes(config.chainId(), topic,
                 signer.publicKey(), seq, expiresAt, body);
         byte[] signature = signer.sign(signedBody);
@@ -2036,6 +2073,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * proposer judges the signed envelope again before it is included.
      */
     private AppMessage provisionalEnvelope(String topic, byte[] body, long expiresAt) {
+        requireExpiry(topic, expiresAt);
         return AppMessage.builder()
                 .messageId(AppMessage.computeMessageId(config.chainId(), topic, signer.publicKey(), 0L,
                         expiresAt, body))
