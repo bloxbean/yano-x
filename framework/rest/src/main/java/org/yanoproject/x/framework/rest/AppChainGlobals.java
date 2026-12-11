@@ -238,7 +238,7 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
                 "anchor.max-interval-minutes", "anchor.metadata-label",
                 "anchor.validity-slots", "anchor.fallback-fee-lovelace",
                 "anchor.mode", "anchor.script.validator", "anchor.script.thread-policy",
-                "l1.stability-depth", "webhooks",
+                "l1.stability-depth", "l1.epoch-stability-depth", "webhooks",
                 "retention.enabled", "retention.keep-blocks",
                 "pool.max-messages", "message.enforce-sender-seq"
         };

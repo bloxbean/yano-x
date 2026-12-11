@@ -145,4 +145,13 @@ class AppChainPropertyRegistryTest {
                 ConstraintProvenance.DOCUMENTED_UNVERIFIED,
                 ValidationCoverage.PARTIAL, "Custom effect timeout");
     }
+
+    /** Every setting the runtime parser reads is a defined property, so seal never refuses one a node uses. */
+    @Test
+    void everyFrameworkSuffixTheParserReadsIsDefined() {
+        AppChainPropertyRegistry registry = AppChainPropertyRegistry.framework();
+        for (String suffix : AppChainConfigParser.frameworkSuffixes()) {
+            assertThat(registry.find("yano.app-chain." + suffix)).as(suffix).isPresent();
+        }
+    }
 }

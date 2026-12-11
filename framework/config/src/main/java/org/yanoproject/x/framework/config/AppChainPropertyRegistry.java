@@ -344,6 +344,10 @@ public final class AppChainPropertyRegistry {
                 PropertyType.INTEGER, "0", PropertyScope.CONSENSUS_SHARED,
                 ChangePolicy.NEW_CHAIN_REQUIRED, true,
                 "Minimum stable L1 depth referenced by app blocks"));
+        definitions.add(plain(AppChainPropertyKeys.L1_EPOCH_STABILITY_DEPTH,
+                PropertyType.INTEGER, null, PropertyScope.CONSENSUS_SHARED,
+                ChangePolicy.NEW_CHAIN_REQUIRED, true,
+                "Stable L1 depth for epoch observations (unset: l1.stability-depth)"));
         definitions.add(plain(AppChainPropertyKeys.WEBHOOKS, PropertyType.STRING_LIST, null,
                 PropertyScope.INFRASTRUCTURE, ChangePolicy.RESTART_REQUIRED, true,
                 "Finalized-block webhook sink URLs"));
@@ -408,6 +412,29 @@ public final class AppChainPropertyRegistry {
         definitions.add(runtimeParsed("effects.strict-reserved-prefix", PropertyType.BOOLEAN,
                 "true", null, null, Set.of(), PropertyScope.CONSENSUS_SHARED,
                 "Reserve the internal effect state prefix even when effects are disabled"));
+        // The execution plane (docs section 17.3): what this node runs, not what the chain decides.
+        definitions.add(executorLocal("effects.executor.enabled", PropertyType.BOOLEAN, "false",
+                "Run effects on this node (the execution plane)"));
+        definitions.add(executorLocal("effects.executor.types", PropertyType.STRING, null,
+                "Effect types this node's executor runs, comma-separated; unset runs every registered type"));
+        definitions.add(executorLocal("effects.executor.tick-ms", PropertyType.LONG, "2000",
+                "Interval between this node's executor passes"));
+        definitions.add(executorLocal("effects.executor.max-parallel", PropertyType.INTEGER, "4",
+                "Effects this node executes at once"));
+        definitions.add(executorLocal("effects.executor.max-attempts", PropertyType.INTEGER, "8",
+                "Attempts per effect on this node before it gives up"));
+        definitions.add(executorLocal("effects.executor.backoff-initial-ms", PropertyType.LONG, "2000",
+                "First retry delay of a failed effect on this node"));
+        definitions.add(executorLocal("effects.executor.backoff-max-ms", PropertyType.LONG, "300000",
+                "Longest retry delay of a failed effect on this node"));
+        definitions.add(executorLocal("effects.executor.max-batch", PropertyType.INTEGER, "256",
+                "Effects this node's executor dispatches per pass at most"));
+        definitions.add(executorLocal("effects.executor.identity", PropertyType.STRING, null,
+                "Stable identity of this node's execution progress; unset, a generated node-local sidecar"));
+        definitions.add(executorLocal("effects.external.enabled", PropertyType.BOOLEAN, "false",
+                "Expose the external-executor claim and report routes on this node"));
+        definitions.add(executorLocal("effects.retention.keep-blocks", PropertyType.LONG, "100000",
+                "Blocks behind the tip this node keeps resolved effect records (never inside the result window)"));
         definitions.add(new AppChainPropertyDefinition(
                 APP_CHAIN_PREFIX + "effects.result.signers", "yano-core/effects",
                 PropertyType.STRING_LIST, null, null, null, null, null,
@@ -466,6 +493,16 @@ public final class AppChainPropertyRegistry {
                 minimum, maximum, null, null, null, allowedValues, PropertyScope.CONSENSUS_SHARED,
                 ChangePolicy.NEW_CHAIN_REQUIRED, false, true,
                 ConstraintProvenance.RUNTIME_PARSER_TEST, ValidationCoverage.FULL, description);
+    }
+
+    /** A node-local effect execution setting of one chain: not in the genesis id, members may differ, read at start. */
+    private static AppChainPropertyDefinition executorLocal(
+            String suffix, PropertyType type, String defaultValue, String description) {
+        return new AppChainPropertyDefinition(
+                APP_CHAIN_PREFIX + suffix, "yano-core/effects", type, defaultValue,
+                null, null, null, null, null, Set.of(), PropertyScope.NODE_LOCAL,
+                ChangePolicy.RESTART_REQUIRED, false, true,
+                ConstraintProvenance.PUBLIC_RUNTIME_DEFINITION, ValidationCoverage.PARTIAL, description);
     }
 
     private static AppChainPropertyDefinition runtimeParsed(
