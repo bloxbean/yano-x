@@ -2725,24 +2725,23 @@ public final class AppChainEngine implements AutoCloseable {
         if (replay == null || !Arrays.equals(replay.blockHash(), blockHash)) {
             return;
         }
-        int replayed = 0;
         for (AppMessage vote : replay.votes()) {
+            // Counted before its handler runs: the last replayed commit can finalize the block inside the handler.
+            compactMetrics.earlyVotesReplayed(1);
             try {
                 switch (vote.getTopic()) {
                     case ConsensusCodec.TOPIC_PREPARE -> handlePrepare(vote);
                     case ConsensusCodec.TOPIC_PREPARED -> handlePrepared(vote);
                     case ConsensusCodec.TOPIC_COMMIT -> handleCommit(vote);
                     default -> {
-                        continue;
+                        // Only those three are buffered.
                     }
                 }
-                replayed++;
             } catch (RuntimeException failure) {
                 log.warn("Replaying an early {} at height {} failed (errorType={})", vote.getTopic(),
                         ledger.tipHeight() + 1, callbackFailureType(failure));
             }
         }
-        compactMetrics.earlyVotesReplayed(replayed);
     }
 
     /**
