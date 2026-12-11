@@ -125,6 +125,42 @@ class FastCommitGateTest {
     }
 
     /**
+     * The round-trip starts at the send: time spent before it (here 400 ms in the in-flight hook, which runs between
+     * the publication-record write and the vote-lock write, standing in for slow durable writes) is not consensus
+     * latency. With 100 ms builds and millisecond rounds, the leader must keep building serially.
+     */
+    @Test
+    void slowWritesBeforeTheSendDoNotMakeAFastRoundQualify() throws Exception {
+        cluster = new SpeculationCluster(directory);
+        cluster.timedSpeculation = true;
+        cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
+        cluster.set("block.speculation", "leader", A);
+        cluster.start();
+        FastCommitGate gate = new FastCommitGate();
+        for (int round = 0; round < FastCommitGate.WINDOW; round++) {
+            gate.recordCommit(5 * MS);
+            gate.recordSerialBuild(100 * MS);
+        }
+        cluster.engines[A].setFastCommitGate(gate);
+        cluster.machines[A].engineSleepMs = 100;
+        cluster.machines[A].laneSleepMs = 100;
+        cluster.engines[A].setBlockInFlightHook(block -> {
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        cluster.fill(1, 100);
+        cluster.engines[A].proposeTick();
+        SpeculationCluster.await("ten heights", 60_000, () -> java.util.Arrays.stream(cluster.engines)
+                .allMatch(engine -> engine.tipHeight() >= 10));
+        assertThat(cluster.metrics(A).barrierCount("fast-commit")).isPositive();
+        assertThat(cluster.metrics(A).publishedCount()).as("no fast round qualified").isZero();
+        cluster.sameChain();
+    }
+
+    /**
      * On the engine: rounds on an in-memory network commit in milliseconds while every block takes 150 ms to build
      * (on either thread), so the leader never speculates and counts the barrier; with slow members (300 ms per member
      * execution, so rounds take longer than the leader's quick builds) it speculates. The gate starts from a fast
