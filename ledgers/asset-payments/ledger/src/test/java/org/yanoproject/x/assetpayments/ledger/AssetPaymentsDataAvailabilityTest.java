@@ -229,8 +229,9 @@ class AssetPaymentsDataAvailabilityTest {
     void noneOnlyWarns() {
         assertThat(check(escapeHatch("none"), node(true, true, false, 2, List.of(), true, false)).warnings())
                 .singleElement().asString().contains("l1-stable-anchor-floor=true");
+        // Every chain has the escape hatch (gateway readiness gates); with the floor nothing is warned.
         assertThat(check(with(PaymentsHarness.settings(), "data-availability.mode", "none"),
-                node(true, false, false, 2, List.of(), true, false)).warnings()).isEmpty();
+                node(true, false, false, 2, List.of(), true, true)).warnings()).isEmpty();
     }
 
     @Test

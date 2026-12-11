@@ -287,7 +287,7 @@ class AssetSettlementTasksTest {
     /** Whether spent-or-unspent point reads fail. */
     boolean pointReadsFail;
     /** Whether the node's UTxO store is disabled. */
-    boolean storeDisabled;
+    volatile boolean storeDisabled;
     /** When set, the view names its applied slot but not the block's hash (a store without a delta log). */
     boolean appliedHashUnknown;
 
@@ -453,6 +453,8 @@ class AssetSettlementTasksTest {
         long height = 1_000;
         /** The forced requests whose {@code forced/<requestId>} record is committed. */
         final Set<Hash32> forcedRecords = new HashSet<>();
+        /** The committed anchor gate ({@code ap/open-vault-gate}), empty until recorded. */
+        byte[] gate = new byte[0];
         /** A consumer that does not serve the exit-mode flag (O18), or whose flag query is busy (Q47). */
         boolean exitModeUnserved;
         boolean exitModeBusy;
@@ -484,6 +486,7 @@ class AssetSettlementTasksTest {
                     System.arraycopy(record, 0, out, 2, record.length);
                     yield out;
                 }
+                case CommittedClaims.OPEN_VAULT_GATE -> gate;
                 case CommittedClaims.EXIT_MODE -> {
                     if (exitModeUnserved) {
                         throw new org.yanoproject.x.framework.api.appchain.AppQueryException(
@@ -1438,6 +1441,11 @@ class AssetSettlementTasksTest {
 
     /** The guard as the factory builds it on {@code node}, its settings parsed without the inbox (no derivation). */
     Optional<ForcedInboxGuard> guard(Node node) throws Exception {
+        return guard(node, 0);
+    }
+
+    /** {@link #guard(Node)}, waiting up to {@code waitMs} for an undecided scan before launch. */
+    Optional<ForcedInboxGuard> guard(Node node, long waitMs) throws Exception {
         Map<String, String> config = config(false, false);
         AssetSettlementSettings settings = AssetSettlementSettings.parse(config);
         NodeL1View l1 = new NodeL1View(node.l1UtxoView());
@@ -1445,7 +1453,7 @@ class AssetSettlementTasksTest {
                 node.query(settings.layout().queryPath(path), request).payload());
         Map<String, String> withInbox = new LinkedHashMap<>(config);
         withInbox.put(AssetSettlementSettings.FORCED_INBOX, HexFormat.of().formatHex(INBOX_HASH));
-        return AssetSettlementExecutorFactory.inboxGuard(withInbox, settings, node, l1, committed);
+        return AssetSettlementExecutorFactory.inboxGuard(withInbox, settings, node, l1, committed, waitMs);
     }
 
     /**
@@ -1505,6 +1513,68 @@ class AssetSettlementTasksTest {
         assertThat(doctor.inboxOrphans()).isEmpty();
         storeDisabled = true;
         assertThat(doctor.runOnce()).contains("forced inbox check undecided: the applied L1 tip cannot be read");
+    }
+
+    /**
+     * Gateway readiness gates: before the first anchor, a scan that cannot read the L1 view refuses the start (after
+     * waiting for it to decide), so the anchor bootstrap never follows an unchecked inbox. One that decides in time
+     * starts; after launch an undecided scan is only reported.
+     */
+    @Test
+    void anUndecidedInboxScanRefusesTheStartBeforeTheFirstAnchor() throws Exception {
+        seed();
+        Node node = new Node(MEMBER_SEED);
+        storeDisabled = true;
+        assertThatThrownBy(() -> guard(node)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("could not be checked").hasMessageContaining("Refusing to start");
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor().schedule(() -> storeDisabled = false, 500,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertThat(guard(node, 30_000)).isPresent();
+    }
+
+    /**
+     * Gateway readiness gates: a restarted, already launched chain (its anchor bootstrap recorded in committed state)
+     * whose L1 view cannot be read yet starts, deferring the inbox check; the inbox holds a recorded request.
+     */
+    @Test
+    void aLaunchedChainRestartingWithAnUnreadableL1ViewStarts() throws Exception {
+        seed();
+        Node node = new Node(MEMBER_SEED);
+        Hash32 recorded = Hash32.of(filled(32, 0x77));
+        node.ledger.forcedRecords.add(recorded);
+        inboxRequest(0, recorded, NOW - 2 * HOUR);
+        storeDisabled = true;
+        assertThatThrownBy(() -> guard(node)).hasMessageContaining("could not be checked");
+        // [1, shard_bootstrap_tx, anchor_bootstrap_tx, height, anchor_advance_tx]: the anchor bootstrap is recorded.
+        node.ledger.gate = concat(concat(HexFormat.of().parseHex("850140" + "5820"), filled(32, 0xe3)),
+                concat(HexFormat.of().parseHex("00" + "5820"), filled(32, 0xe4)));
+        assertThat(guard(node)).isPresent();
+    }
+
+    /**
+     * Gateway readiness gates: a scan reads at most MAX_PAGES x PAGE inbox outputs. An unrecorded request beyond them
+     * was never checked, so such a scan cannot decide; it is never reported as clean.
+     */
+    @Test
+    void aScanThatReachesThePageLimitCannotDecide() throws Exception {
+        seed();
+        anchor();
+        Node node = new Node(MEMBER_SEED);
+        int limit = NodeL1View.MAX_PAGES * NodeL1View.PAGE;
+        for (int i = 0; i < limit; i++) {
+            byte[] id = new byte[32];
+            id[0] = 0x5a;
+            id[30] = (byte) (i >>> 8);
+            id[31] = (byte) i;
+            node.ledger.forcedRecords.add(Hash32.of(id));
+            inboxRequest(i, Hash32.of(id), NOW - 2 * HOUR);
+        }
+        assertThat(guard(node).orElseThrow().scan(false).unknown()).isPresent();
+        Hash32 beyond = Hash32.of(filled(32, 0x7e));
+        inboxRequest(limit, beyond, NOW - 2 * HOUR);
+        ForcedInboxGuard.Scan scan = guard(node).orElseThrow().scan(false);
+        assertThat(scan.unknown()).hasValueSatisfying(reason -> assertThat(reason).contains("more than " + limit));
+        assertThat(scan.orphans()).isEmpty();
     }
 
     /** ADR-066 D8: on a composite chain the record is read through the component's scoped view. */

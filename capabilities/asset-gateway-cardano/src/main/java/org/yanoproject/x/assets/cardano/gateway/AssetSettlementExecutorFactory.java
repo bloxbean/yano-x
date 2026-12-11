@@ -187,22 +187,55 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
      * ADR-059 R5 / I24 (M4a): on a node that settles or anchors (both carry this executor), a forced request the ledger
      * never recorded refuses the start while the chain has no live anchor yet, so anchoring never begins on a domain
      * anyone can end by trigger (b); after launch it is a loud alert, here and in every reconciliation pass
-     * ({@link ForcedInboxGuard}).
+     * ({@link ForcedInboxGuard}). Before launch a scan that cannot decide (the L1 view or committed state cannot be
+     * read) refuses the start too, so the anchor bootstrap never follows an unchecked inbox. The chain is launched when
+     * L1 shows a live anchor or committed state has recorded the anchor bootstrap.
      */
     static Optional<ForcedInboxGuard> inboxGuard(Map<String, String> config, AssetSettlementSettings settings,
                                                  AppChainEffectContext context, NodeL1View l1,
                                                  CommittedClaims committed) {
+        return inboxGuard(config, settings, context, l1, committed, INBOX_CHECK_WAIT_MS);
+    }
+
+    /**
+     * How long, before launch, startup waits for an undecided inbox scan to decide (a starting node may not follow L1
+     * yet) before it refuses the start.
+     */
+    static final long INBOX_CHECK_WAIT_MS = 180_000L;
+    private static final long INBOX_CHECK_POLL_MS = 2_000L;
+
+    static Optional<ForcedInboxGuard> inboxGuard(Map<String, String> config, AssetSettlementSettings settings,
+                                                 AppChainEffectContext context, NodeL1View l1,
+                                                 CommittedClaims committed, long waitMs) {
         String inbox = config.get(AssetSettlementSettings.FORCED_INBOX);
         if (inbox == null || inbox.isBlank()) return Optional.empty();
         ForcedInboxGuard guard = new ForcedInboxGuard(HexFormat.of().parseHex(inbox.trim()),
                 settings.vaults().domain().addressNetworkId(), context.l1UtxoView(), l1, committed, settings.slots(),
                 settings.stabilityWindow().toMillis());
-        boolean launched = !settings.pins().isEmpty() && l1.anchor(settings.pins().getFirst())
-                .filter(anchored -> anchored.datum().height() >= 1).isPresent();
-        // Before launch any unrecorded request is an orphan (L1 delivery has no baseline yet); after it, only one
-        // unrecorded past the stability window plus the margin.
-        ForcedInboxGuard.Scan scan = guard.scan(!launched);
+        long deadline = System.currentTimeMillis() + waitMs;
+        boolean launched;
+        ForcedInboxGuard.Scan scan;
+        while (true) {
+            // Launched: a live anchor on L1, or the anchor bootstrap already recorded in committed state (a restart
+            // whose L1 view is not readable yet).
+            launched = (!settings.pins().isEmpty() && l1.anchor(settings.pins().getFirst())
+                    .filter(anchored -> anchored.datum().height() >= 1).isPresent())
+                    || committed.openVaultGate().map(CommittedClaims.Gate::anchorBootstrap).orElse(false);
+            // Before launch any unrecorded request is an orphan (L1 delivery has no baseline yet); after it, only one
+            // unrecorded past the stability window plus the margin.
+            scan = guard.scan(!launched);
+            if (launched || scan.unknown().isEmpty() || System.currentTimeMillis() >= deadline) break;
+            LOG.warn("forced inbox check undecided before launch, retrying: {}", scan.unknown().get());
+            try {
+                Thread.sleep(INBOX_CHECK_POLL_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
         if (scan.unknown().isPresent()) {
+            // Before launch an undecided scan refuses the start, so the anchor bootstrap waits for a decided one.
+            if (!launched) throw new IllegalStateException(guard.undecided(scan.unknown().get()));
             LOG.warn("forced inbox check deferred to the reconciliation passes: {}", scan.unknown().get());
         } else if (!scan.orphans().isEmpty()) {
             if (!launched) throw new IllegalStateException(guard.refusal(scan.orphans()));

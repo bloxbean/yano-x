@@ -439,7 +439,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
 
         synchronized void activate() {
-            if (!generationOpen || accepting || activeRoots != 0 || quiescence.isDone()) {
+            // Roots admitted while starting (committed-state queries, tryAcquireQuery) carry this generation's
+            // token, so activation does not wait for them; a seal still does.
+            if (!generationOpen || accepting || quiescence.isDone()) {
                 throw new IllegalStateException("App-chain '" + config.chainId()
                         + "' cannot activate an invalid resource generation");
             }
@@ -477,6 +479,24 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                         || generationToken != expectedGenerationToken) {
                     return new GenerationUse(null, false);
                 }
+                activeRoots++;
+                UseDepth root = new UseDepth(generationToken);
+                localUse.set(root);
+                return new GenerationUse(root, true);
+            }
+        }
+
+        /**
+         * {@link #tryAcquire(long)} for a committed-state query, which is also admitted while the generation is still
+         * starting (opened, not yet accepting), so a startup check run during construction can read committed state.
+         * A failed start seals the generation and waits for such a use like any other.
+         */
+        GenerationUse tryAcquireQuery(long expectedGenerationToken) {
+            if (localUse.get() != null) return tryAcquire(expectedGenerationToken);
+            synchronized (this) {
+                boolean starting = generationOpen && !accepting && lifecycleState == LifecycleState.STARTING;
+                if (!starting) return tryAcquire(expectedGenerationToken);
+                if (generationToken != expectedGenerationToken) return new GenerationUse(null, false);
                 activeRoots++;
                 UseDepth root = new UseDepth(generationToken);
                 localUse.set(root);
@@ -535,7 +555,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
 
         private CompletableFuture<Void> completionIfQuiescent() {
-            return !accepting && activeRoots == 0 ? quiescence : null;
+            // Only a sealed generation completes its quiescence: a query admitted while the generation is still
+            // starting (open, not yet accepting) releases without ending it.
+            return !accepting && !generationOpen && activeRoots == 0 ? quiescence : null;
         }
 
         private final class UseDepth {
@@ -3486,7 +3508,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
 
         private AppQueryResult execute(String path, byte[] request, QueryTask task) {
-            var generationUse = generationUseGate.tryAcquire(generationToken);
+            var generationUse = generationUseGate.tryAcquireQuery(generationToken);
             try (generationUse) {
                 if (!generationUse.admitted()) {
                     throw queryUnavailable();
@@ -5144,7 +5166,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // Admission is published only after every resource and scheduler
             // has been constructed. lifecycleState remains STARTING until the
             // outer finally publishes RUNNING, so workers cannot observe a
-            // partially initialized generation.
+            // partially initialized generation. The one exception is a
+            // committed-state query (tryAcquireQuery): it may run while the
+            // generation starts, reading only committed ledger state, and may
+            // still be in flight here.
             generationUseGate.activate();
         } catch (Throwable startupFailure) {
             // NodeKernel cannot stop a subsystem whose start() failed because
@@ -5539,10 +5564,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
             createAnchorServices(ledgerStore);
             buildSinks(ledgerStore);
-            buildEffectRuntime(ledgerStore);
-            startIntegrationInputs(generationToken, ledgerStore);
+            // Committed state is readable while effect executors start (a startup check may read it); the lane
+            // depends only on the ledger store and the engine, both built above.
             this.queryLane = new QueryLane(generationToken, ledgerStore,
                     this.engine != null ? this.engine.authenticatedSnapshotRuntime() : null);
+            buildEffectRuntime(ledgerStore);
+            startIntegrationInputs(generationToken, ledgerStore);
         }
 
         ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {

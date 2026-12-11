@@ -2284,6 +2284,23 @@ public final class GatewayDevnet {
      */
     static void escapeHatchArgs(List<String> args, String m) {
         String depth = need("stability-depth");
+        // Gateway readiness gates: every chain reads the anchor (the chain's pinned anchor, C2), the shard bootstraps
+        // and the exit-mode thread's placement before it credits a deposit.
+        args.add(m + "shard-bootstrap-observer-id=shardboot");
+        args.add(m + "anchor-observer-id=anchor");
+        Map<String, String> anchor = new LinkedHashMap<>();
+        anchor.put("thread-policy-id", need("anchor.policy-id"));
+        anchor.put("thread-asset-name", need("anchor.asset-name"));
+        anchor.put("script-hash", need("anchor.script-hash"));
+        anchor.put("genesis-id", chainGenesis());
+        anchor.put("application-id", anchorApplication());
+        anchor.put("commitment-profile", COMMITMENT_PROFILE);
+        anchor.put("format-fingerprint", FPRINT);
+        String a = "-Dyano.app-chain.observers.anchor.";
+        args.add(a + "type=asset-anchor-v1");
+        anchor.forEach((key, value) -> args.add(a + "anchor." + key + "=" + value));
+        args.add(a + "min-stability-depth=" + depth);
+        anchor.forEach((key, value) -> args.add("-Dyano.app-chain.anchor-profile.pinned." + key + "=" + value));
         args.add(m + "exit-mode-observer-id=exitmode");
         String e = "-Dyano.app-chain.observers.exitmode.";
         args.add(e + "type=asset-exit-mode-v1");
@@ -2304,9 +2321,9 @@ public final class GatewayDevnet {
     }
 
     /**
-     * ADR-065: the open vault's genesis block, its pins in the deposit, payout and shard-bootstrap observers (D5), the
-     * anchor and exit-mode observers the credit gate and the freeze read, the chain's pinned anchor identity (C2), and
-     * the executor's open vault (C3).
+     * ADR-065: the open vault's genesis block, its pins in the deposit, payout and shard-bootstrap observers (D5), and
+     * the executor's open vault (C3). The anchor, shard-bootstrap and exit-mode observers are every chain's
+     * ({@link #escapeHatchArgs}).
      */
     static void openVaultArgs(List<String> args, String m, String x) {
         String depth = need("stability-depth");
@@ -2323,21 +2340,6 @@ public final class GatewayDevnet {
         }
         open.forEach((key, value) -> args.add(m + "open-vault." + key + "=" + value));
         args.add(m + "open-vault.continuation-floor=" + need("open.continuation-floor"));
-        args.add(m + "open-vault.shard-bootstrap-observer-id=shardboot");
-        args.add(m + "open-vault.anchor-observer-id=anchor");
-        Map<String, String> anchor = new LinkedHashMap<>();
-        anchor.put("thread-policy-id", need("anchor.policy-id"));
-        anchor.put("thread-asset-name", need("anchor.asset-name"));
-        anchor.put("script-hash", need("anchor.script-hash"));
-        anchor.put("genesis-id", chainGenesis());
-        anchor.put("application-id", anchorApplication());
-        anchor.put("commitment-profile", COMMITMENT_PROFILE);
-        anchor.put("format-fingerprint", FPRINT);
-        String a = "-Dyano.app-chain.observers.anchor.";
-        args.add(a + "type=asset-anchor-v1");
-        anchor.forEach((key, value) -> args.add(a + "anchor." + key + "=" + value));
-        args.add(a + "min-stability-depth=" + depth);
-        anchor.forEach((key, value) -> args.add("-Dyano.app-chain.anchor-profile.pinned." + key + "=" + value));
         open.forEach((key, value) -> args.add(x + "open-vault." + key + "=" + value));
         args.add(x + "open-vault.shard-seed=" + need("open.shard-seed"));
         args.add(x + "open-vault.exit-delegate-hash=" + need("open.exit-delegate-hash"));
