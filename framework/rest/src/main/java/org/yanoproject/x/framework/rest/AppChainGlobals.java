@@ -234,6 +234,7 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
                 "sequencer.proposer", "threshold",
                 "block.interval-ms", "block.max-messages", "block.max-bytes",
                 "block.propose-on-commit", "block.min-interval-ms", "block.proposer-max-messages",
+                "block.proposal-format", "block.compact.gossip-wait-percent",
                 "state-machine",
                 "max-message-bytes", "max-ttl-seconds", "default-ttl-seconds",
                 "anchor.enabled", "anchor.signing-key", "anchor.every-blocks",
@@ -277,7 +278,8 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
                 AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_ATTEMPTS,
                 AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_PER_COMMIT,
                 AppChainPropertyKeys.BLOCK_PROPOSE_ON_COMMIT, AppChainPropertyKeys.BLOCK_MIN_INTERVAL_MS,
-                AppChainPropertyKeys.BLOCK_PROPOSER_MAX_MESSAGES)) {
+                AppChainPropertyKeys.BLOCK_PROPOSER_MAX_MESSAGES,
+                AppChainPropertyKeys.BLOCK_PROPOSAL_FORMAT, AppChainPropertyKeys.BLOCK_COMPACT_GOSSIP_WAIT_PERCENT)) {
             appConfig.getOptionalValue(key, String.class).ifPresent(value -> globals.put(key, value));
         }
     }
