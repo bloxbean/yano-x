@@ -150,6 +150,14 @@ public final class AppChainEngine implements AutoCloseable {
     static final long SLOW_TASK_NANOS = TimeUnit.SECONDS.toNanos(1);
     private final java.util.concurrent.atomic.AtomicLong slowTasks = new java.util.concurrent.atomic.AtomicLong();
     private volatile long slowestTaskMs;
+    /**
+     * What intake uses to drop echoed proposals early (ProposalEcho): the tip and the pending round as of the end of
+     * the last engine task. A stale read only lets an echo through to full validation.
+     */
+    private volatile ProposalEcho.Snapshot echoSnapshot = ProposalEcho.Snapshot.NONE;
+    /** Engine thread only: the round {@link #echoSnapshot} describes, and its block's canonical bytes. */
+    private PendingRound echoRound;
+    private byte[] echoRoundBytes;
     /** Engine thread only: when the running task started, and the type it named itself (null: unnamed). */
     private long taskStartedNanos;
     private String taskLabel;
@@ -776,6 +784,7 @@ public final class AppChainEngine implements AutoCloseable {
             protected void afterExecute(Runnable task, Throwable failure) {
                 super.afterExecute(task, failure);
                 noteTaskDuration(System.nanoTime() - taskStartedNanos);
+                publishEchoSnapshot();
                 // ScheduledThreadPoolExecutor wraps even execute(Runnable) in a
                 // FutureTask. Without inspecting it, a VM-fatal plugin failure
                 // is retained by a discarded Future and never reaches the
@@ -848,6 +857,30 @@ public final class AppChainEngine implements AutoCloseable {
         } catch (RuntimeException ignored) {
             // Diagnostics never fail the engine thread.
         }
+    }
+
+    /**
+     * Engine thread, after each task: publishes the tip and the pending round (height, round view, canonical block
+     * bytes, serialized once per round) for intake's early echo drop. Diagnostics-grade: a failure publishes nothing.
+     */
+    private void publishEchoSnapshot() {
+        try {
+            PendingRound round = pendingRound;
+            if (round != echoRound) {
+                echoRound = round;
+                echoRoundBytes = round == null ? null : AppBlockCodec.serialize(round.block);
+            }
+            echoSnapshot = round == null
+                    ? new ProposalEcho.Snapshot(ledger.tipHeight(), -1, -1, null)
+                    : new ProposalEcho.Snapshot(ledger.tipHeight(), round.block.height(), round.view, echoRoundBytes);
+        } catch (RuntimeException ignored) {
+            echoSnapshot = ProposalEcho.Snapshot.NONE;
+        }
+    }
+
+    /** The snapshot intake judges echoed proposals against (any thread). */
+    ProposalEcho.Snapshot echoSnapshot() {
+        return echoSnapshot;
     }
 
     /** Engine tasks that ran longer than {@link #SLOW_TASK_NANOS}, since start. */
@@ -1964,14 +1997,20 @@ public final class AppChainEngine implements AutoCloseable {
         }
         AppBlock block = AppBlockCodec.deserializeCanonical(
                 envelope.getBody(), proposalMaxBytes);
+        // Before the per-message profile (run-7): a finalized height and the round already tracked are discarded
+        // whatever their messages, so they never cost a per-message lookup.
+        if (block.height() <= ledger.tipHeight()) {
+            return; // already finalized
+        }
+        if (pendingRound != null && pendingRound.block.height() == block.height()
+                && pendingRound.view == block.view()
+                && Arrays.equals(pendingRound.blockHash, AppBlockCodec.blockHash(block))) {
+            return; // already tracking this exact round (own proposal / re-gossip echo), ADR-068 D3 step 4
+        }
         if (!validBlockProfile(block, "Proposal", true)) {
             return;
         }
         long expectedHeight = ledger.tipHeight() + 1;
-
-        if (block.height() <= ledger.tipHeight()) {
-            return; // already finalized
-        }
         if (block.height() != expectedHeight) {
             // Ahead of our tip: our commit of height-1 may simply be in flight.
             // The transport never re-delivers an acked message id in a session,
@@ -1996,11 +2035,6 @@ public final class AppChainEngine implements AutoCloseable {
         if (!votingHealthy()) {
             deferProposal(envelope, block, "external observation source is unhealthy");
             return;
-        }
-        if (pendingRound != null && pendingRound.block.height() == block.height()
-                && pendingRound.view == block.view()
-                && Arrays.equals(pendingRound.blockHash, AppBlockCodec.blockHash(block))) {
-            return; // already tracking this exact round (own proposal / re-gossip echo), ADR-068 D3 step 4
         }
         // Authenticity: the envelope must be signed by the block's claimed
         // proposer — nobody can inject a block in another member's name
