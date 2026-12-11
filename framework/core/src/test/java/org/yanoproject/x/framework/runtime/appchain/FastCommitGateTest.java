@@ -79,6 +79,52 @@ class FastCommitGateTest {
     }
 
     /**
+     * No lock-in on a stale lane mean: the lane measured 900 ms against 600 ms rounds, then the build got cheaper (a
+     * 100 ms serial build). Skipped rounds never refresh the lane window; after 8 consecutive serial builds it is
+     * dropped and the gate resumes on twice the fresh serial mean.
+     */
+    @Test
+    void aStaleLaneMeanIsDroppedAfterAWindowOfSerialBuilds() {
+        FastCommitGate gate = new FastCommitGate();
+        for (int round = 0; round < 8; round++) {
+            gate.recordCommit(600 * MS);
+            gate.recordLaneBuild(900 * MS);
+        }
+        assertThat(gate.speculate()).isFalse();
+        for (int round = 0; round < 7; round++) {
+            gate.recordSerialBuild(100 * MS);
+            gate.recordCommit(600 * MS);
+            assertThat(gate.speculate()).as("serial build %d: the lane window still stands", round + 1).isFalse();
+        }
+        gate.recordSerialBuild(100 * MS);
+        assertThat(gate.speculate()).as("the eighth serial build drops the stale lane mean").isTrue();
+        gate.recordLaneBuild(200 * MS); // the lane is fast now too
+        gate.recordCommit(600 * MS);
+        assertThat(gate.speculate()).as("a fresh lane mean decides").isTrue();
+    }
+
+    /** A lane that really is slower than the rounds is re-probed at most once in nine blocks. */
+    @Test
+    void aSlowLaneIsProbedAtMostOnceInNineBlocks() {
+        FastCommitGate gate = new FastCommitGate();
+        for (int round = 0; round < 8; round++) {
+            gate.recordCommit(600 * MS);
+            gate.recordLaneBuild(900 * MS);
+        }
+        int probes = 0;
+        for (int block = 0; block < 90; block++) {
+            if (gate.speculate()) {
+                probes++;
+                gate.recordLaneBuild(900 * MS);
+            } else {
+                gate.recordSerialBuild(100 * MS);
+            }
+            gate.recordCommit(600 * MS);
+        }
+        assertThat(probes).isEqualTo(10);
+    }
+
+    /**
      * On the engine: rounds on an in-memory network commit in milliseconds while every block takes 150 ms to build
      * (on either thread), so the leader never speculates and counts the barrier; with slow members (300 ms per member
      * execution, so rounds take longer than the leader's quick builds) it speculates. The gate starts from a fast
