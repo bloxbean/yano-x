@@ -68,15 +68,15 @@ figures above:
 | Template | before | after |
 |---|---:|---:|
 | `ExitModeThreadPolicy` | 787 | 989 |
-| `ForcedInboxValidator` | 8,467 | 8,507 |
-| `AssetShardValidator` (template / applied) | 3,920 / 3,989 | 4,476 / 4,521 |
-| `AssetShardValidatorAiken` (template / applied) | 4,995 / 5,064 | 5,592 / 5,636 |
+| `ForcedInboxValidator` | 8,467 | 8,523 |
+| `AssetShardValidator` (template / applied) | 3,920 / 3,989 | 4,509 / 4,553 |
+| `AssetShardValidatorAiken` (template / applied) | 4,995 / 5,064 | 5,644 / 5,688 |
 | `AssetVaultValidator` (template / token applied) | 13,615 / 14,131 | 13,618 / 14,134 |
 | `OpenVaultValidator` (template / applied) | 13,623 / 14,123 | 13,624 / 14,124 |
 | `OpenVaultValidatorAiken` (template / applied) | 10,650 / 11,152 | 10,652 / 11,153 |
 | `AssetShardThreadPolicy` | 1,367 | (removed) |
 
-The shard now also carries its mint handler, so it is about 550 bytes larger on either backend; it stays far below the
+The shard now also carries its mint handler (which also requires each fresh shard to hold lovelace and its one token, with no reference script), so it is about 600 bytes larger on either backend; it stays far below the
 reference-script limit. Per-transaction units of the payouts (`Settle`, `Exit`, `BalanceExit`, `SweepExit`, open and
 dedicated, julc shard) fall by 0.2 to 2 % in CPU and memory, because the shard reads its one token's name instead of
 looking a name up; with the Aiken shard they rise by at most 0.4 % CPU and 0.6 % memory. Accept, Consolidate, the
