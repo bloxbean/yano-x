@@ -75,13 +75,13 @@ class AssetShardBackendDifferentialTest extends GatewayTestBase {
     }
 
     private static Program programmableShard() {
-        return program(ProgrammableShardValidator.class, PlutusData.bytes(SHARD_POLICY), PlutusData.bytes(VAULT_HASH));
+        return program(ProgrammableShardValidator.class, PlutusData.bytes(SHARD_SEED), PlutusData.integer(1));
     }
 
     private static Program aikenProgrammableShard() {
         return PROGRAMMABLE_AIKEN.computeIfAbsent("shard", ignored -> aikenTemplate(java.nio.file.Path.of(
                 "src/main/resources/META-INF/plutus/ProgrammableShardValidatorAiken.plutus.json")).applyParams(
-                PlutusData.bytes(SHARD_POLICY), PlutusData.bytes(VAULT_HASH)));
+                PlutusData.bytes(SHARD_SEED), PlutusData.integer(1)));
     }
 
     private static final Map<String, Program> PROGRAMMABLE_AIKEN = new java.util.concurrent.ConcurrentHashMap<>();
@@ -172,7 +172,7 @@ class AssetShardBackendDifferentialTest extends GatewayTestBase {
     // ------------------------------------------------------------------ transactions
 
     private static Value threadValue() {
-        return lovelace(2_000_000).merge(token(SHARD_POLICY, new byte[] {SHARD}, 1));
+        return lovelace(2_000_000).merge(shardToken(SHARD));
     }
 
     /** A shard spend from {@code before} to {@code after}, paired with a vault spend. */
@@ -814,15 +814,15 @@ class AssetShardBackendDifferentialTest extends GatewayTestBase {
                 new TxOut(next.address(), next.value().merge(token(filled(0x7c, 28), new byte[] {1}, 1)),
                         next.datum(), Optional.empty())));
         cases.put(at + "continuation with a second thread name", withOutput(before, redeemer, after,
-                new TxOut(next.address(), next.value().merge(token(SHARD_POLICY, new byte[] {SHARD + 1}, 1)),
+                new TxOut(next.address(), next.value().merge(shardToken(SHARD + 1)),
                         next.datum(), Optional.empty())));
         cases.put(at + "continuation with two thread tokens", withOutput(before, redeemer, after,
-                new TxOut(next.address(), next.value().merge(token(SHARD_POLICY, new byte[] {SHARD}, 1)),
+                new TxOut(next.address(), next.value().merge(shardToken(SHARD)),
                         next.datum(), Optional.empty())));
         cases.put(at + "continuation without the token", withOutput(before, redeemer, after,
                 new TxOut(next.address(), lovelace(2_000_000), next.datum(), Optional.empty())));
         cases.put(at + "continuation with another index's token", withOutput(before, redeemer, after,
-                new TxOut(next.address(), lovelace(2_000_000).merge(token(SHARD_POLICY, new byte[] {SHARD + 1}, 1)),
+                new TxOut(next.address(), lovelace(2_000_000).merge(shardToken(SHARD + 1)),
                         next.datum(), Optional.empty())));
         cases.put(at + "continuation lovelace + 1", withOutput(before, redeemer, after,
                 new TxOut(next.address(), next.value().merge(lovelace(1)), next.datum(), Optional.empty())));
@@ -859,7 +859,7 @@ class AssetShardBackendDifferentialTest extends GatewayTestBase {
         cases.put(at + "input without the thread token", withInput(before, redeemer, after, lovelace(2_000_000),
                 shardDatum(SHARD, before)));
         cases.put(at + "input with two thread tokens", withInput(before, redeemer, after,
-                threadValue().merge(token(SHARD_POLICY, new byte[] {SHARD}, 1)), shardDatum(SHARD, before)));
+                threadValue().merge(shardToken(SHARD)), shardDatum(SHARD, before)));
         cases.put(at + "input with a foreign token", withInput(before, redeemer, after,
                 threadValue().merge(token(filled(0x7c, 28), new byte[] {2}, 5)), shardDatum(SHARD, before)));
         cases.put(at + "input datum version 2", withInput(before, redeemer, after, threadValue(),
@@ -883,7 +883,7 @@ class AssetShardBackendDifferentialTest extends GatewayTestBase {
         mint.mint = token(SHARD_POLICY, new byte[] {9}, 1);
         cases.put(at + "a mint of the thread policy", mint.spending(shardRef(SHARD)));
         Tx burn = spend(before, redeemer, after);
-        burn.mint = token(SHARD_POLICY, new byte[] {SHARD}, -1);
+        burn.mint = token(SHARD_POLICY, shardName(SHARD, VAULT_HASH), -1);
         cases.put(at + "a burn of the thread policy", burn.spending(shardRef(SHARD)));
         Tx otherMint = spend(before, redeemer, after);
         otherMint.mint = token(filled(0x7d, 28), new byte[] {1}, 1);

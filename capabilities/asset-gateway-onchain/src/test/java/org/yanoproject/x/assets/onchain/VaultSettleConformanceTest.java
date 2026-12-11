@@ -161,7 +161,7 @@ class VaultSettleConformanceTest extends GatewayTestBase {
         Scenario scenario = settle(TOKEN, 1).build();
         Inserts extra = new ShardTrie(4).seed(2).plan(List.of(shardId(4, 50)));
         scenario.tx().spend(new TxInInfo(shardRef(4), new TxOut(GatewayFixtures.scriptAddress(SHARD_HASH),
-                lovelace(2_000_000).merge(token(SHARD_POLICY, new byte[] {4}, 1)),
+                lovelace(2_000_000).merge(shardToken(4)),
                 new OutputDatum.OutputDatumInline(shardDatum(4, extra.before())), Optional.empty())),
                 extra.redeemer());
         rejected(vault(TOKEN), scenario.vault());

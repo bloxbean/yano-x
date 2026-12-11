@@ -109,9 +109,13 @@ shard_datum_v1 = #6.121([1, shard_index: 0..15, nullifier_root: hash32])   ; emp
 mpf_step       = any                                   ; Aiken MPF ProofStep (Branch 0 / Fork 1 / Leaf 2)
 insert         = #6.121([id: hash32, proof: [* mpf_step]])
 shard_redeemer = #6.121([inserts: [+ insert]])         ; ids in payment order; value of an id = the id
-; thread token: policy = ShardThreadPolicy(seed), name = h'<shard_index byte>'; the bootstrap
-; mint puts each token alone in an output with shard_datum_v1(1, i, 32 zero bytes). The
-; continuation keeps at least the spent lovelace and carries no reference script.
+; thread token: policy = the shard script AssetShardValidator(seed) itself, name =
+; h'<shard_index byte>' || vault_script_hash (29 bytes; carrier-token provenance). The one-shot
+; mint (the seed spent; exactly 16 names of one vault) puts each token alone in an output at
+; the shard script's own enterprise address with shard_datum_v1(1, i, 32 zero bytes). A spend
+; requires an input at the vault its token names. The continuation keeps the token, at least
+; the spent lovelace and carries no reference script. The vault pins the shard script hash
+; and reads only the tokens that name it.
 
 ; ---------------------------------------------------------------------------
 ; Exit-mode thread (ExitModeThreadValidator; token: ExitModeThreadPolicy(seed), named with
