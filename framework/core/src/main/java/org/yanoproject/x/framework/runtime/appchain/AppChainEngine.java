@@ -1941,7 +1941,10 @@ public final class AppChainEngine implements AutoCloseable {
         }
         AppliedBlock applied;
         try {
-            applied = applyBlock(block, executionContext);
+            // ADR-067 D8 as on a fresh proposal: an executor result whose root differs is applied again serially
+            // (counting the divergence and tripping the node to serial), and the kept attempt publishes once.
+            applied = recheckParallelMismatch(applyBlock(block, executionContext), block, executionContext,
+                    block.stateRoot());
         } catch (RuntimeException | Error failure) {
             rethrowIfJvmFatal(failure);
             faultedRecoveredValue = height + ":" + currentView;
@@ -3098,7 +3101,9 @@ public final class AppChainEngine implements AutoCloseable {
         }
         AppliedBlock applied;
         try {
-            applied = applyBlock(executionBlock, executionContext);
+            // ADR-067 D8 as on a fresh proposal: the serial recheck, the trip and keep.
+            applied = recheckParallelMismatch(applyBlock(executionBlock, executionContext), executionBlock,
+                    executionContext, block.stateRoot());
         } catch (RuntimeException failure) {
             TopicRefusedException refused = TopicRefusedException.causeOf(failure).orElseThrow(() -> failure);
             log.warn("Re-proposal at height {} carries a refused topic message ({}) — rejecting",

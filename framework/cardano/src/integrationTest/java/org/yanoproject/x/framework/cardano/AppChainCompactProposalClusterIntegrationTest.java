@@ -173,8 +173,8 @@ class AppChainCompactProposalClusterIntegrationTest {
             assertThat(node.stateRoot()).isEqualTo(reference.stateRoot());
             Map<String, Object> status = node.status();
             for (String key : List.of("consensusProfile", "stateCommitment", "capabilityManifest")) {
-                assertThat(String.valueOf(status.get(key))).as("%s on every node", key)
-                        .isEqualTo(String.valueOf(referenceStatus.get(key)));
+                assertThat(String.valueOf(chainIdentity(status.get(key)))).as("%s on every node", key)
+                        .isEqualTo(String.valueOf(chainIdentity(referenceStatus.get(key))));
             }
             for (long height = 1; height <= tip; height++) {
                 AppBlock block = node.block(height).orElseThrow();
@@ -186,6 +186,16 @@ class AppChainCompactProposalClusterIntegrationTest {
                         .isGreaterThanOrEqualTo(2);
             }
         }
+    }
+
+    /** A status section without its node-local entries: the MPF node cache's bound and counters (#172). */
+    private static Object chainIdentity(Object section) {
+        if (section instanceof Map<?, ?> map && map.containsKey("mpfNodeCache")) {
+            Map<Object, Object> copy = new LinkedHashMap<>(map);
+            copy.remove("mpfNodeCache");
+            return copy;
+        }
+        return section;
     }
 
     private List<String> submitBacklog(String prefix, int count) {

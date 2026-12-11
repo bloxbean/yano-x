@@ -298,7 +298,7 @@ class ParallelExecutorEngineTest {
                     machine, pool);
             node.engine.proposeTick();
             await(() -> node.broadcasts.stream().anyMatch(message ->
-                    ConsensusCodec.TOPIC_PROPOSE.equals(message.getTopic())));
+                    isProposal(message.getTopic())));
             assertThat(machine.executorRuns.get()).isPositive();
             // The view changes without a certificate: discard the round and recheck, on the engine's own thread.
             onEngineThread(node.engine, () -> {
@@ -332,7 +332,7 @@ class ParallelExecutorEngineTest {
         Node node = node(directory, proposer, 2, 4, ParallelExecutionMode.ON, machine, pool);
         node.engine.proposeTick();
         await(() -> node.broadcasts.stream().anyMatch(message ->
-                ConsensusCodec.TOPIC_PROPOSE.equals(message.getTopic())));
+                isProposal(message.getTopic())));
         machine.errorWithoutExecutor = true;
         onEngineThread(node.engine, () -> {
             Object round = field(node.engine, "pendingRound");
@@ -373,7 +373,7 @@ class ParallelExecutorEngineTest {
                 pool);
         node.engine.proposeTick();
         await(() -> node.broadcasts.stream().anyMatch(message ->
-                ConsensusCodec.TOPIC_PROPOSE.equals(message.getTopic())));
+                isProposal(message.getTopic())));
         onEngineThread(node.engine, () -> {
             Object round = field(node.engine, "pendingRound");
             invoke(node.engine, "discardRound");
@@ -455,5 +455,10 @@ class ParallelExecutorEngineTest {
         public ProposalEligibility checkProposal(byte[] proposerKey, long height) {
             return ProposalEligibility.ACCEPT;
         }
+    }
+
+    /** A fresh proposal: compact (ADR-070, the only format) or, when that is not smaller, the full block. */
+    private static boolean isProposal(String topic) {
+        return ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(topic) || ConsensusCodec.TOPIC_PROPOSE.equals(topic);
     }
 }
