@@ -22,8 +22,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ReplayWindowTest {
     private static final HexFormat HEX = HexFormat.of();
     private static final byte[] NS = ascii("ns/");
+    private static final long SPAN = 10_000;
 
-    private final ReplayWindow window = ReplayWindow.of(NS, "intents", ExpiryDomain.TIME_MS);
+    private final ReplayWindow window = ReplayWindow.of(NS, "intents", ExpiryDomain.TIME_MS, SPAN);
 
     @Test
     void keysAndValuesHaveTheirFixedLayout() {
@@ -46,8 +47,8 @@ class ReplayWindowTest {
 
     @Test
     void windowsUnderOtherNamespacesOrIdsShareNoKey() {
-        ReplayWindow other = ReplayWindow.of(ascii("nt/"), "intents", ExpiryDomain.TIME_MS);
-        ReplayWindow sibling = ReplayWindow.of(NS, "intents2", ExpiryDomain.TIME_MS);
+        ReplayWindow other = ReplayWindow.of(ascii("nt/"), "intents", ExpiryDomain.TIME_MS, SPAN);
+        ReplayWindow sibling = ReplayWindow.of(NS, "intents2", ExpiryDomain.TIME_MS, SPAN);
         MemoryStore state = new MemoryStore();
         insertBlock(window, state, 1_000, List.of(id(1)), 5_000);
         assertThat(other.check(state, id(1), 5_000, 1_000)).isEqualTo(Admission.ADMITTED);
@@ -88,6 +89,51 @@ class ReplayWindowTest {
         assertThat(state.contains(window.markerKey(id(1)))).isFalse();
         assertThat(window.check(state, id(1), 999, 1_000)).isEqualTo(Admission.EXPIRED);
         assertThat(window.check(state, id(3), 1_000, 1_000)).isEqualTo(Admission.REPLAYED);
+    }
+
+    /**
+     * The window's span cap: an expiry up to {@code maxSpan} after now is admitted, one unit more is TOO_FAR and leaves
+     * no marker, in insert and in the read-only check. {@code Long.MAX_VALUE}, which would otherwise keep its bucket
+     * from ever being swept, is refused; the comparison never overflows, even with the largest span.
+     */
+    @Test
+    void anExpiryBeyondTheSpanIsRefused() {
+        MemoryStore state = new MemoryStore();
+        ReplayWindow.BlockWork block = window.open(state, 1_000);
+        assertThat(window.maxSpan()).isEqualTo(SPAN);
+        assertThat(block.insert(id(1), 1_000 + SPAN + 1)).isEqualTo(Admission.TOO_FAR);
+        assertThat(block.insert(id(2), Long.MAX_VALUE)).isEqualTo(Admission.TOO_FAR);
+        assertThat(block.insert(id(3), 1_000 + SPAN)).isEqualTo(Admission.ADMITTED);
+        assertThat(block.close().inserted()).isEqualTo(1);
+        assertThat(state.contains(window.markerKey(id(1)))).isFalse();
+        assertThat(state.contains(window.markerKey(id(2)))).isFalse();
+        assertThat(window.check(state, id(1), 1_000 + SPAN + 1, 1_000)).isEqualTo(Admission.TOO_FAR);
+        assertThat(window.check(state, id(2), Long.MAX_VALUE, 1_000)).isEqualTo(Admission.TOO_FAR);
+        assertThat(window.check(state, id(4), 1_000 + SPAN, 1_000)).isEqualTo(Admission.ADMITTED);
+
+        ReplayWindow widest = ReplayWindow.of(NS, "widest", ExpiryDomain.TIME_MS, Long.MAX_VALUE);
+        assertThat(widest.check(state, id(5), Long.MAX_VALUE, 1_000)).isEqualTo(Admission.ADMITTED);
+        assertThat(widest.open(state, 1_000).insert(id(5), Long.MAX_VALUE)).isEqualTo(Admission.ADMITTED);
+    }
+
+    /** The bucket lists a block's ids sorted by their unsigned bytes, whatever order they were inserted in. */
+    @Test
+    void bucketBytesDoNotDependOnInsertionOrder() {
+        byte[] low = id(1);
+        byte[] high = id(2);
+        high[0] = (byte) 0xff;
+        byte[] middle = id(3);
+        middle[0] = 0x7f;
+        List<byte[]> forward = List.of(low, middle, high);
+        List<byte[]> reversed = List.of(high, middle, low);
+        MemoryStore first = new MemoryStore();
+        MemoryStore second = new MemoryStore();
+        insertBlock(window, first, 1_000, forward, 5_000);
+        insertBlock(window, second, 1_000, reversed, 5_000);
+        assertThat(second.snapshot()).isEqualTo(first.snapshot());
+        assertThat(first.snapshot().get(HEX.formatHex(window.bucketKey(0))))
+                .isEqualTo("82191388835820" + HEX.formatHex(low) + "5820" + HEX.formatHex(middle)
+                        + "5820" + HEX.formatHex(high));
     }
 
     /**
@@ -179,7 +225,7 @@ class ReplayWindowTest {
     /** T9: in the HEIGHT domain the deadline height itself still admits, and the next height refuses. */
     @Test
     void theHeightDomainAdmitsAtTheDeadlineAndRefusesAfterIt() {
-        ReplayWindow heights = ReplayWindow.of(NS, "direct", ExpiryDomain.HEIGHT);
+        ReplayWindow heights = ReplayWindow.of(NS, "direct", ExpiryDomain.HEIGHT, 100);
         assertThat(ExpiryDomain.HEIGHT.now(123_456, 12)).isEqualTo(12);
         assertThat(ExpiryDomain.TIME_MS.now(123_456, 12)).isEqualTo(123_456);
         MemoryStore state = new MemoryStore();
@@ -201,12 +247,17 @@ class ReplayWindowTest {
 
     @Test
     void misuseIsRefused() {
-        assertThatThrownBy(() -> ReplayWindow.of(NS, "Intents", ExpiryDomain.TIME_MS))
+        assertThatThrownBy(() -> ReplayWindow.of(NS, "Intents", ExpiryDomain.TIME_MS, SPAN))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> ReplayWindow.of(NS, "a/b", ExpiryDomain.TIME_MS))
+        assertThatThrownBy(() -> ReplayWindow.of(NS, "a/b", ExpiryDomain.TIME_MS, SPAN))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> ReplayWindow.of(NS, "", ExpiryDomain.TIME_MS))
+        assertThatThrownBy(() -> ReplayWindow.of(NS, "", ExpiryDomain.TIME_MS, SPAN))
                 .isInstanceOf(IllegalArgumentException.class);
+        for (long span : new long[] {0, -1}) {
+            assertThatThrownBy(() -> ReplayWindow.of(NS, "intents", ExpiryDomain.TIME_MS, span))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("maxSpan must be positive");
+        }
         assertThatThrownBy(() -> window.markerKey(new byte[31])).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> window.open(new MemoryStore(), -1)).isInstanceOf(IllegalArgumentException.class);
 

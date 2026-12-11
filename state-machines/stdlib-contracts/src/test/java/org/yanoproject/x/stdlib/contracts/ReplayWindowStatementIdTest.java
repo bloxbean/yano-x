@@ -34,7 +34,7 @@ class ReplayWindowStatementIdTest {
         assertThat(otherContent.authorizationId()).isEqualTo(first.authorizationId());
 
         ReplayWindow window = ReplayWindow.of("map/".getBytes(StandardCharsets.US_ASCII), "direct",
-                ExpiryDomain.HEIGHT);
+                ExpiryDomain.HEIGHT, 1_000);
         Map<String, byte[]> entries = new HashMap<>();
         ReplayWindow.Store state = new ReplayWindow.Store() {
             @Override

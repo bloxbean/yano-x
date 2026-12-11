@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """ADR-071 M3b: each replay-window test must fail when its rule is removed (I5; T9, T24).
 
-For every mutation: apply one source edit, run the named tests, record whether they failed, restore the file. A
-mutation whose tests still pass is reported as SURVIVED. Run from the repository root:
+The shared runner (mutation_runner.py) first runs every test selection unmutated, then applies each edit, runs its
+tests and restores the file. Only a failing-test result counts as KILLED; it exits nonzero unless every mutation is
+killed. Run from the repository root:
 
     python3 -I qa/adr071/m3b-replay-window-mutations.py -PyanoVersion=... [other Gradle flags] > m3b-replay-window-mutations.log
 
@@ -10,8 +11,10 @@ The edit must match exactly once, so a refactoring that moves the rule makes the
 The recorded run is m3b-replay-window-mutations.log.
 """
 import pathlib
-import subprocess
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from mutation_runner import run  # noqa: E402
 
 WINDOW = "framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/replay/ReplayWindow.java"
 
@@ -21,11 +24,33 @@ DIGEST = ":state-machines:stdlib-contracts:test --tests *ReplayWindowStatementId
 
 MUTATIONS = [
     # I5: the two safety rules
-    ("I5", "insert admits an expired statement", WINDOW,
-     "            if (expiry < now) {\n                return Admission.EXPIRED;\n            }\n", "", T9),
-    ("I5", "insert admits expiry = now - 1 (off by one)", WINDOW,
-     "            if (expiry < now) {\n                return Admission.EXPIRED;",
-     "            if (expiry < now - 1) {\n                return Admission.EXPIRED;", T9),
+    ("I5", "an expired statement is admitted", WINDOW,
+     "        if (expiry < now) {\n            return Admission.EXPIRED;\n        }\n", "", T9 + " " + DIGEST),
+    ("I5", "expiry = now - 1 is admitted (off by one)", WINDOW,
+     "        if (expiry < now) {\n            return Admission.EXPIRED;",
+     "        if (expiry < now - 1) {\n            return Admission.EXPIRED;", T9),
+    ("I5", "insert skips the expiry and span bounds", WINDOW,
+     "            Admission bound = bound(expiry, now);\n            if (bound != null) {",
+     "            Admission bound = bound(expiry, now);\n            if (false) {", T9),
+    ("I5", "the read-only check skips the expiry and span bounds", WINDOW,
+     "        Admission bound = bound(expiry, now);\n        if (bound != null) {",
+     "        Admission bound = bound(expiry, now);\n        if (false) {", T9 + " " + DIGEST),
+    # maxSpan / TOO_FAR
+    ("T9", "maxSpan is not enforced (TOO_FAR never returned)", WINDOW,
+     "        return expiry - now > maxSpan ? Admission.TOO_FAR : null;", "        return null;", T9),
+    ("T9", "the span bound adds maxSpan to now (overflows)", WINDOW,
+     "        return expiry - now > maxSpan ? Admission.TOO_FAR : null;",
+     "        return expiry > now + maxSpan ? Admission.TOO_FAR : null;", T9),
+    ("T9", "the span bound refuses expiry = now + maxSpan (off by one)", WINDOW,
+     "        return expiry - now > maxSpan ? Admission.TOO_FAR : null;",
+     "        return expiry - now >= maxSpan ? Admission.TOO_FAR : null;", T9),
+    ("T9", "a window accepts maxSpan <= 0", WINDOW,
+     "        if (maxSpan <= 0) {", "        if (false) {", T9),
+    # deterministic buckets
+    ("T9", "bucket ids keep insertion order", WINDOW,
+     "                ids.sort(Arrays::compareUnsigned);\n", "", T9),
+    ("T9", "bucket ids are sorted as signed bytes", WINDOW,
+     "                ids.sort(Arrays::compareUnsigned);", "                ids.sort(Arrays::compare);", T9),
     ("I5", "the sweep deletes a bucket whose maxExpiry equals now", WINDOW,
      "                if (bucket.maxExpiry() >= now) {", "                if (bucket.maxExpiry() > now) {", T9),
     ("I5", "the sweep ignores maxExpiry", WINDOW,
@@ -36,8 +61,6 @@ MUTATIONS = [
     ("I5", "the read-only check ignores the marker", WINDOW,
      "        return state.get(key).isPresent() ? Admission.REPLAYED : Admission.ADMITTED;",
      "        return Admission.ADMITTED;", T9 + " " + DIGEST),
-    ("I5", "the read-only check admits an expired statement", WINDOW,
-     "        if (expiry < now) {\n            return Admission.EXPIRED;\n        }\n", "", T9 + " " + DIGEST),
     ("T9", "TIME_MS and HEIGHT read the wrong header field", WINDOW,
      "            return this == TIME_MS ? blockTimestampMs : blockHeight;",
      "            return this == TIME_MS ? blockHeight : blockTimestampMs;", T9),
@@ -60,28 +83,5 @@ MUTATIONS = [
 ]
 
 
-def main():
-    flags = sys.argv[1:]
-    results = []
-    for invariant, name, path, old, new, tests in MUTATIONS:
-        file = pathlib.Path(path)
-        source = file.read_text()
-        if source.count(old) != 1:
-            raise SystemExit(f"{invariant} {name}: the rule matches {source.count(old)} times in {path}")
-        file.write_text(source.replace(old, new))
-        try:
-            command = ["./gradlew", *tests.split(), *flags, "--offline", "-q"]
-            run = subprocess.run(command, capture_output=True, text=True)
-            failed = run.returncode != 0
-            compiled = "Compilation failed" not in run.stderr and "error:" not in run.stderr
-        finally:
-            file.write_text(source)
-        verdict = "KILLED" if failed and compiled else "COMPILE-ERROR" if failed else "SURVIVED"
-        results.append((invariant, name, verdict, tests))
-        print(f"{invariant:4} {verdict:13} {name}  [{tests}]", flush=True)
-    survived = [r for r in results if r[2] != "KILLED"]
-    print(f"\n{len(results) - len(survived)} of {len(results)} mutations killed by their tests")
-
-
 if __name__ == "__main__":
-    main()
+    run(MUTATIONS)

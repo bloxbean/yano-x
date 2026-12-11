@@ -7,6 +7,7 @@ import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborWriter;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -19,7 +20,9 @@ import java.util.regex.Pattern;
  * block work, with keys under its own namespace {@code ns}. There is no reserved prefix, genesis declaration or
  * framework sweep. Each window has an id and an {@link ExpiryDomain}: {@code TIME_MS} compares expiries with the
  * block timestamp, {@code HEIGHT} with the block height. The replay id is the 32-byte digest of the complete signed
- * statement, and that digest covers the field the expiry is read from.
+ * statement, and that digest covers the field the expiry is read from. Each window also has a {@code maxSpan}: a
+ * statement whose expiry is more than {@code maxSpan} after {@code now} is refused ({@link Admission#TOO_FAR}), so
+ * every marker the window holds expires within {@code maxSpan} of the block that inserted it.
  *
  * <p>Keys:
  * <ul>
@@ -31,14 +34,18 @@ import java.util.regex.Pattern;
  *
  * <p>Use one {@link BlockWork} per window per block: {@link #open(Store, long)} at the start of the component's block
  * work, {@link BlockWork#insert(byte[], long)} for every statement (including those of derived commands), and
- * {@link BlockWork#close()} once at the end. Closing sweeps expired buckets from the head, deleting markers only while
+ * {@link BlockWork#close()} once at the end. Call {@code insert} only once the statement's other checks have passed and
+ * its staged writes are final: an admitted id is recorded at once, so a statement refused after its insert would still
+ * consume its id. Closing writes the block's ids sorted by their bytes, so the bucket does not depend on insertion
+ * order. Closing sweeps expired buckets from the head, deleting markers only while
  * {@code bucket.maxExpiry < now}, at most {@code max(64, 2 × ids inserted in this block)} markers per block, with a
  * resumable offset inside a bucket; it then writes this block's bucket and the meta once.
  *
  * <p>Replay safety (ADR-071 I5) rests only on two rules: an insert refuses {@code expiry < now}, and a marker is
  * deleted only when its bucket's {@code maxExpiry < now}. Every later block has {@code now} at least as large, so
- * once a marker is gone the statement's own expiry refuses it. The sweep budget, a time margin and a caller's maximum
- * span bound state size only.
+ * once a marker is gone the statement's own expiry refuses it. {@code maxSpan} and the sweep budget bound state size
+ * only: live markers are the ids inserted within one {@code maxSpan} plus a swept-behind backlog that each block's
+ * budget drains, at most about two spans of ids after the insert rate drops.
  *
  * <p>Every decision reads only the arguments and committed state; nothing here reads a clock (ADR-071 I6).
  */
@@ -73,6 +80,8 @@ public final class ReplayWindow {
         ADMITTED,
         /** {@code expiry < now}: refused whether or not the window still holds it. */
         EXPIRED,
+        /** {@code expiry - now > maxSpan}: refused, and not recorded. */
+        TOO_FAR,
         /** The window holds the id: a replay. */
         REPLAYED
     }
@@ -126,26 +135,32 @@ public final class ReplayWindow {
 
     private final String windowId;
     private final ExpiryDomain domain;
+    private final long maxSpan;
     private final byte[] prefix;
 
-    private ReplayWindow(byte[] namespace, String windowId, ExpiryDomain domain) {
+    private ReplayWindow(byte[] namespace, String windowId, ExpiryDomain domain, long maxSpan) {
         this.windowId = windowId;
         this.domain = domain;
+        this.maxSpan = maxSpan;
         this.prefix = concat(namespace, ascii("rw/"), ascii(windowId), ascii("/"));
     }
 
     /**
      * The window {@code windowId} under {@code namespace}, the calling component's own key prefix. The window id is
-     * 1-64 characters of {@code [a-z0-9._-]}.
+     * 1-64 characters of {@code [a-z0-9._-]}. {@code maxSpan} (positive, in the domain's unit) is the furthest an
+     * admitted statement's expiry may lie after {@code now}; it bounds how long a marker lives.
      */
-    public static ReplayWindow of(byte[] namespace, String windowId, ExpiryDomain domain) {
+    public static ReplayWindow of(byte[] namespace, String windowId, ExpiryDomain domain, long maxSpan) {
         Objects.requireNonNull(namespace, "namespace");
         Objects.requireNonNull(windowId, "windowId");
         Objects.requireNonNull(domain, "domain");
         if (!WINDOW_ID.matcher(windowId).matches()) {
             throw new IllegalArgumentException("windowId must be 1-64 characters of [a-z0-9._-]");
         }
-        return new ReplayWindow(namespace.clone(), windowId, domain);
+        if (maxSpan <= 0) {
+            throw new IllegalArgumentException("maxSpan must be positive");
+        }
+        return new ReplayWindow(namespace.clone(), windowId, domain, maxSpan);
     }
 
     public String windowId() {
@@ -154,6 +169,10 @@ public final class ReplayWindow {
 
     public ExpiryDomain domain() {
         return domain;
+    }
+
+    public long maxSpan() {
+        return maxSpan;
     }
 
     public byte[] markerKey(byte[] id) {
@@ -173,14 +192,15 @@ public final class ReplayWindow {
 
     /**
      * The window's answer for a statement without recording it, for admission checks against committed state:
-     * {@link Admission#EXPIRED} if {@code expiry < now}, {@link Admission#REPLAYED} if the window holds {@code id},
-     * otherwise {@link Admission#ADMITTED}.
+     * {@link Admission#EXPIRED} if {@code expiry < now}, {@link Admission#TOO_FAR} if {@code expiry - now > maxSpan},
+     * {@link Admission#REPLAYED} if the window holds {@code id}, otherwise {@link Admission#ADMITTED}.
      */
     public Admission check(Reader state, byte[] id, long expiry, long now) {
         requireNow(now);
         byte[] key = markerKey(id);
-        if (expiry < now) {
-            return Admission.EXPIRED;
+        Admission bound = bound(expiry, now);
+        if (bound != null) {
+            return bound;
         }
         return state.get(key).isPresent() ? Admission.REPLAYED : Admission.ADMITTED;
     }
@@ -223,15 +243,17 @@ public final class ReplayWindow {
         }
 
         /**
-         * Records {@code id} with {@code expiry} unless {@code expiry < now} ({@link Admission#EXPIRED}) or the
-         * window already holds it, from an earlier block or earlier in this one ({@link Admission#REPLAYED}). An
-         * admitted id gets its marker now and joins this block's bucket on {@link #close()}.
+         * Records {@code id} with {@code expiry} unless {@code expiry < now} ({@link Admission#EXPIRED}),
+         * {@code expiry - now > maxSpan} ({@link Admission#TOO_FAR}) or the window already holds it, from an earlier
+         * block or earlier in this one ({@link Admission#REPLAYED}). An admitted id gets its marker now and joins this
+         * block's bucket on {@link #close()}. Call it only once the statement's staged writes are final.
          */
         public Admission insert(byte[] id, long expiry) {
             requireOpen();
             byte[] key = markerKey(id);
-            if (expiry < now) {
-                return Admission.EXPIRED;
+            Admission bound = bound(expiry, now);
+            if (bound != null) {
+                return bound;
             }
             if (state.get(key).isPresent()) {
                 return Admission.REPLAYED;
@@ -285,7 +307,8 @@ public final class ReplayWindow {
                     throw new IllegalStateException("replay window bucket sequence is exhausted");
                 }
                 long bucketMaxExpiry = maxExpiry;
-                List<byte[]> ids = inserted;
+                List<byte[]> ids = new ArrayList<>(inserted);
+                ids.sort(Arrays::compareUnsigned);
                 state.put(bucketKey(tail), CanonicalCborWriter.encode(w -> {
                     w.writeArrayHeader(2).writeUint(bucketMaxExpiry).writeArrayHeader(ids.size());
                     ids.forEach(w::writeBytes);
@@ -308,6 +331,14 @@ public final class ReplayWindow {
     }
 
     private record Bucket(long maxExpiry, List<byte[]> ids) {
+    }
+
+    /** EXPIRED or TOO_FAR, or null within bounds. The subtraction runs only once {@code expiry >= now >= 0}. */
+    private Admission bound(long expiry, long now) {
+        if (expiry < now) {
+            return Admission.EXPIRED;
+        }
+        return expiry - now > maxSpan ? Admission.TOO_FAR : null;
     }
 
     private static Bucket decodeBucket(byte[] encoded) {
@@ -380,6 +411,6 @@ public final class ReplayWindow {
 
     @Override
     public String toString() {
-        return "ReplayWindow[" + windowId + ", " + domain + "]";
+        return "ReplayWindow[" + windowId + ", " + domain + ", maxSpan=" + maxSpan + "]";
     }
 }
