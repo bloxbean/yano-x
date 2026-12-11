@@ -209,7 +209,9 @@ therefore carries:
   hold.
 
 The leader sends the full block on `~consensus/propose` instead only when the
-compact form would not be smaller, for example for a block of one tiny message.
+compact form would not be smaller: a block whose messages would all be inlined
+anyway, such as a block of only the leader's L1 observations, where the ids,
+sizes and digest would only add bytes.
 
 A member that receives a compact proposal:
 
