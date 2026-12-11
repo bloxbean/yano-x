@@ -2896,15 +2896,17 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     /**
-     * ADR-070 D10, at start: the full bytes of vote locks at or below the committed tip are deleted. Deleting them at
-     * commit is not synced, so a crash can leave some behind.
+     * ADR-070 D10, at start: the full bytes of vote locks at or below the committed tip minus
+     * {@link ConsensusRecordKeys#RETAINED_HEIGHTS} are deleted, the bound at which #137 deletes the vote lock and its
+     * envelope, so the two always go together.
      */
     private static void sweepCommittedLockedValues(AppLedgerStore ledger, Logger log) {
         long tip = ledger.tipHeight();
         int swept = 0;
         for (String key : ledger.metaKeys(AppLedgerStore.LOCKED_VALUE_PREFIX)) {
             try {
-                if (Long.parseLong(key.substring(AppLedgerStore.LOCKED_VALUE_PREFIX.length())) <= tip) {
+                if (Long.parseLong(key.substring(AppLedgerStore.LOCKED_VALUE_PREFIX.length()))
+                        <= tip - ConsensusRecordKeys.RETAINED_HEIGHTS) {
                     ledger.metaDelete(key);
                     swept++;
                 }
@@ -2913,11 +2915,12 @@ public final class AppChainEngine implements AutoCloseable {
             }
         }
         if (swept > 0) {
-            log.info("Deleted {} committed compact vote-lock value(s) at or below tip {}", swept, tip);
+            log.info("Deleted {} committed compact vote-lock value(s) at or below height {}", swept,
+                    tip - ConsensusRecordKeys.RETAINED_HEIGHTS);
         }
     }
 
-    /** ADR-070: the committed height's rebuild, need-full keys and compact vote lock's full bytes are done with. */
+    /** ADR-070: the committed height's rebuild and need-full keys are done with. */
     private void finishCompactHeight(long height) {
         CompactRound round = compactRound;
         if (round != null && round.height <= height) {
@@ -2925,14 +2928,8 @@ public final class AppChainEngine implements AutoCloseable {
         }
         needFullSent.removeIf(key -> Long.parseLong(key.substring(0, key.indexOf(':'))) <= height);
         needFullAnswered.removeIf(key -> Long.parseLong(key.substring(0, key.indexOf(':'))) <= height);
-        try {
-            if (ledger.metaBytes(AppLedgerStore.lockedValueKey(height)) != null) {
-                ledger.metaDelete(AppLedgerStore.lockedValueKey(height)); // local cleanup a crash may lose harmlessly
-            }
-        } catch (RuntimeException failure) {
-            log.warn("Locked-value cleanup after height {} failed (errorType={})", height,
-                    callbackFailureType(failure));
-        }
+        // The locked full bytes stay: #137 deletes them with the vote lock and its envelope, in the batch that commits
+        // height + RETAINED_HEIGHTS, so a lock is never kept (or exported in a resync sidecar) without its bytes.
     }
 
     /**

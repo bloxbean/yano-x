@@ -63,8 +63,8 @@ class CompactProposalClusterTest {
     /**
      * Every member rebuilds from its pool, so no body travels twice and nobody asks for a full proposal. Before a
      * member's prepare leaves, its vote lock, compact envelope and full bytes are durable; before the leader's compact
-     * proposal leaves, its lock and full bytes are (D10). Stored blocks are byte-identical (I5), the full bytes are
-     * deleted once the height commits, and every D14 counter is reported.
+     * proposal leaves, its lock and full bytes are (D10). Stored blocks are byte-identical (I5), the full bytes go with
+     * the vote lock two heights below the tip (#137), and every D14 counter is reported.
      */
     @Test
     void membersRebuildFromTheirPoolsAndStoreTheSameBlocks() throws Exception {
@@ -120,10 +120,11 @@ class CompactProposalClusterTest {
                 "needFullAnswered", "lastBlock");
         for (long height = 1; height <= tip; height++) {
             for (int member = 0; member < 3; member++) {
-                int self = member;
-                long at = height;
-                await("the full bytes of a committed height are deleted", () ->
-                        cluster.ledgers.get(self).metaBytes(AppLedgerStore.lockedValueKey(at)) == null);
+                AppLedgerStore ledger = cluster.ledgers.get(member);
+                boolean retained = height > tip - ConsensusRecordKeys.RETAINED_HEIGHTS;
+                assertThat(ledger.metaBytes(AppLedgerStore.lockedValueKey(height)) != null)
+                        .as("member %d keeps the full bytes at %d with its lock", member, height).isEqualTo(retained);
+                assertThat(ledger.prepareVoteLock(height).isPresent()).isEqualTo(retained);
             }
         }
         cluster.assertVotesAttestCommittedParents();
@@ -307,7 +308,7 @@ class CompactProposalClusterTest {
         await("A re-opens its round from its own locked envelope", () ->
                 compactStatus(A).get("rebuilt").equals(1L));
         assertThat(sentBy(A, FULL)).isEmpty();
-        byte[] locked = cluster.ledgers.get(A).metaBytes(AppLedgerStore.lockedValueKey(1)); // deleted at commit
+        byte[] locked = cluster.ledgers.get(A).metaBytes(AppLedgerStore.lockedValueKey(1));
         assertThat(locked).isNotNull();
         cluster.engines[A].onConsensusMessage(injected(C, NEED_FULL, CompactProposalCodec.encodeNeedFull(
                 new CompactProposalCodec.NeedFull(1, 0, compact.blockHash()))));
@@ -319,24 +320,59 @@ class CompactProposalClusterTest {
     }
 
     /**
-     * D10: deleting the full bytes at commit is not synced, so a crash can leave them; a start deletes every one at
-     * or below the committed tip, and keeps those above it.
+     * D10 with #137: a start deletes the full bytes at or below the tip minus RETAINED_HEIGHTS, where the vote lock and
+     * its envelope go, and keeps those of the two newest committed heights and above the tip.
      */
     @Test
     void aStartSweepsCommittedLockedValues() throws Exception {
         compactCluster().start();
-        put(1, 3, A, B, C);
-        cluster.engines[A].proposeTick();
-        cluster.awaitAll("height 1 finalizes", 1);
+        for (int height = 1; height <= 3; height++) {
+            put(height * 10, 1, A, B, C);
+            cluster.engines[A].proposeTick();
+            cluster.awaitAll("height " + height + " finalizes", height);
+        }
         cluster.stop(B);
         AppLedgerStore ledger = cluster.ledgers.get(B);
-        ledger.metaPutBytesSync(AppLedgerStore.lockedValueKey(1), new byte[]{1});
-        ledger.metaPutBytesSync(AppLedgerStore.lockedValueKey(5), new byte[]{5});
+        long tip = ledger.tipHeight();
+        ledger.metaPutBytesSync(AppLedgerStore.lockedValueKey(tip - 2), new byte[]{1});
+        ledger.metaPutBytesSync(AppLedgerStore.lockedValueKey(tip - 1), new byte[]{2});
+        ledger.metaPutBytesSync(AppLedgerStore.lockedValueKey(tip + 2), new byte[]{5});
         ledger.close();
         cluster.openLedger(B);
         cluster.createEngine(B);
-        assertThat(cluster.ledgers.get(B).metaBytes(AppLedgerStore.lockedValueKey(1))).isNull();
-        assertThat(cluster.ledgers.get(B).metaBytes(AppLedgerStore.lockedValueKey(5))).isEqualTo(new byte[]{5});
+        assertThat(cluster.ledgers.get(B).metaBytes(AppLedgerStore.lockedValueKey(tip - 2))).isNull();
+        assertThat(cluster.ledgers.get(B).metaBytes(AppLedgerStore.lockedValueKey(tip - 1))).isEqualTo(new byte[]{2});
+        assertThat(cluster.ledgers.get(B).metaBytes(AppLedgerStore.lockedValueKey(tip + 2))).isEqualTo(new byte[]{5});
+    }
+
+    /**
+     * Codex/Fable triage: the full bytes are not deleted when their height commits. Locked at h and committed, they
+     * are still there with the vote lock when the tip is h + 1 (so a resync sidecar exported from that store carries
+     * the lock with its bytes), and both go in the batch that commits h + 2.
+     */
+    @Test
+    void theFullBytesOfALockStayWithTheLockUntilItsHeightIsTwoBelowTheTip() throws Exception {
+        compactCluster().start();
+        put(10, 1, A, B, C);
+        cluster.engines[A].proposeTick();
+        cluster.awaitAll("height 1 finalizes", 1);
+        put(20, 1, A, B, C);
+        cluster.engines[A].proposeTick();
+        cluster.awaitAll("height 2 finalizes", 2);
+        for (int member = 0; member < 3; member++) {
+            AppLedgerStore ledger = cluster.ledgers.get(member);
+            assertThat(ledger.prepareVoteLock(1)).as("member %d's lock at 1", member).isPresent();
+            assertThat(ledger.metaBytes(AppLedgerStore.lockedValueKey(1))).as("member %d's full bytes at 1", member)
+                    .isNotNull();
+        }
+        put(30, 1, A, B, C);
+        cluster.engines[A].proposeTick();
+        cluster.awaitAll("height 3 finalizes", 3);
+        for (int member = 0; member < 3; member++) {
+            int self = member;
+            await("lock and bytes at 1 go together", () -> cluster.ledgers.get(self).prepareVoteLock(1).isEmpty()
+                    && cluster.ledgers.get(self).metaBytes(AppLedgerStore.lockedValueKey(1)) == null);
+        }
     }
 
     /**
@@ -371,6 +407,43 @@ class CompactProposalClusterTest {
         await("C prepares the answered block", () -> !cluster.preparedHashes(C, 1, 0).isEmpty());
         assertThat(cluster.preparedHashes(C, 1, 0)).containsExactly(HexUtil.encodeHexString(compact.blockHash()));
         assertThat(compactStatus(C).get("completedByFull")).isEqualTo(1L);
+    }
+
+    /**
+     * Codex/Fable triage: a leader's compact lock is written without an envelope (its envelope follows the broadcast).
+     * The lock batch deletes the envelope key, so a full envelope left from an earlier round at the height never marks
+     * the new compact lock as sent in full: after a crash before the envelope write and a restart, need-full is
+     * answered.
+     */
+    @Test
+    void aStaleFullEnvelopeNeverHidesACompactLockFromNeedFull() throws Exception {
+        compactCluster();
+        cluster.threshold = 3;
+        cluster.set(AppChainEngine.GOSSIP_WAIT_PERCENT_SETTING, "100");
+        cluster.start();
+        put(1, 3, A, B, C);
+        put(4, 1, A, B); // C never receives this body
+        cluster.engines[A].proposeTick();
+        await("C waits for a body", () -> compactStatus(C).get("received").equals(1L));
+        CompactProposalCodec.Compact compact = CompactProposalCodec.decode(sentBy(A, COMPACT).getFirst().getBody(),
+                cluster.blockMaxBytes);
+        cluster.stop(A);
+        AppLedgerStore ledger = cluster.ledgers.get(A);
+        byte[] locked = ledger.metaBytes(AppLedgerStore.lockedValueKey(1));
+        AppLedgerStore.PrepareVoteLock lock = ledger.prepareVoteLock(1).orElseThrow();
+        // A full envelope locked at this height in an earlier round, then the compact lock batch (no envelope) and a
+        // crash before its envelope write.
+        ledger.putVoteLockEnvelope(1, ConsensusCodec.encodeEnvelope(EngineCluster.signed(cluster.signers.get(A),
+                ConsensusCodec.TOPIC_PROPOSE, new byte[]{1, 2, 3}, 777)));
+        ledger.putVoteLockWithValue(1, lock.view(), lock.blockHash(), null, locked);
+        assertThat(ledger.voteLockEnvelope(1)).as("the lock batch removed the stale envelope").isEmpty();
+        ledger.close();
+        cluster.openLedger(A);
+        cluster.createEngine(A);
+        cluster.engines[A].onConsensusMessage(injected(C, NEED_FULL, CompactProposalCodec.encodeNeedFull(
+                new CompactProposalCodec.NeedFull(1, 0, compact.blockHash()))));
+        await("A answers from its locked full bytes", () -> sentBy(A, FULL).size() == 1);
+        assertThat(sentBy(A, FULL).getFirst().getBody()).isEqualTo(locked);
     }
 
     /**
