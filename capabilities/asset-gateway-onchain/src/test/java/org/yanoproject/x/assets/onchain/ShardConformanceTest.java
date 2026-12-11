@@ -353,6 +353,18 @@ class ShardConformanceTest extends GatewayTestBase {
                 filled(0x99, 28)), first.value(), shardDatum(0, new byte[32]))), false);
     }
 
+    /** Each fresh shard holds lovelace and its one token only, with no reference script; both backends agree. */
+    @Test
+    void theShardCarriersHoldOnlyTheirTokenAndNoReferenceScript() {
+        Tx extra = bootstrap(16, 1, true);
+        TxOut first = extra.outputs.get(0);
+        mint(withOutput(extra, 0, new TxOut(first.address(), first.value().merge(token(filled(0x7c, 28),
+                new byte[] {1}, 1)), first.datum(), Optional.empty())), false);
+        Tx script = bootstrap(16, 1, true);
+        mint(withOutput(script, 0, new TxOut(first.address(), first.value(), first.datum(),
+                Optional.of(new org.julclang.ledger.ScriptHash(filled(0x5b, 28))))), false);
+    }
+
     /** A seed-spending mint of one token per name, each into a fresh shard at the shard address. */
     private static Tx bootstrapNamed(List<byte[]> names) {
         Tx tx = new Tx();

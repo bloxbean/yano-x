@@ -27,8 +27,9 @@ public final class ShardThreads {
     /**
      * The one-shot mint under {@code policy}: the seed outpoint is spent; the mint under {@code policy} is exactly 16
      * tokens {@code [i] ‖ V} at +1, {@code i} in {@code 0..15} and one 28-byte {@code V} for all of them; and every
-     * output that holds the policy sits at the policy's own enterprise script address, holds exactly one of its
-     * tokens at 1, and carries the inline datum {@code ShardDatumV1(1, i, 32 zero bytes)} for its token's index.
+     * output that holds the policy sits at the policy's own enterprise script address, holds lovelace and exactly
+     * one of its tokens at 1 and nothing else, has no reference script, and carries the inline datum
+     * {@code ShardDatumV1(1, i, 32 zero bytes)} for its token's index.
      */
     public static boolean mintValid(TxInfo tx, byte[] policy, byte[] seedTxId, BigInteger seedIndex) {
         PlutusData minted = policyTokens(Builtins.unMapData(tx.mint()), policy);
@@ -54,7 +55,10 @@ public final class ShardThreads {
                 && Builtins.unIData(Builtins.sndPair(pair)).equals(BigInteger.ONE) ? rest + 1 : -1;
     }
 
-    /** Every output holding {@code policy} is a fresh shard of it: own enterprise address, one token, empty root. */
+    /**
+     * Every output holding {@code policy} is a fresh shard of it: own enterprise address, lovelace plus exactly one of
+     * its tokens, no reference script, empty root.
+     */
     private static boolean carriers(JulcList<TxOut> outputs, byte[] policy) {
         if (outputs.isEmpty()) {
             return true;
@@ -69,6 +73,8 @@ public final class ShardThreads {
         return Builtins.nullList(Builtins.tailList(tokens))
                 && Builtins.unIData(Builtins.sndPair(token)).equals(BigInteger.ONE)
                 && Builtins.lengthOfByteString(name) == 29
+                && Builtins.nullList(Builtins.tailList(Builtins.tailList(Builtins.unMapData(out.value()))))
+                && out.referenceScript().isEmpty()
                 && GatewayCodec.isEnterpriseScript(out.address().toPlutusData(), policy)
                 && Builtins.equalsData(GatewayTx.inlineDatum(out.datum()), Builtins.constrData(0,
                 Builtins.mkCons(Builtins.iData(1), Builtins.mkCons(Builtins.iData(Builtins.indexByteString(name, 0)),

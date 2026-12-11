@@ -27,7 +27,7 @@ import java.util.Optional;
  *
  * <p><b>Mint</b>, redeemer {@code Constr 0 []} (request): exactly one token, named
  * {@code requestId = blake2b-256("forced\0" ‖ [txId, index])} of the transaction's first (smallest) spent input, at
- * +1, in the one output that carries this policy, at the exact inbox address, holding no other token of this policy,
+ * +1, in the one output that carries this policy, at the exact inbox address, holding lovelace and that token only,
  * with a well-formed {@code ForcedWithdrawalV1} inline datum whose {@code postedAtMs} equals the validity upper bound,
  * the validity window being at most {@code maxMintWindowMs}, and whose {@code requesterKeyHash} signs. Redeemer
  * {@code Constr 1 []} (burn): every entry of this policy is -1 and names a spent inbox token; nothing is minted.
@@ -98,6 +98,7 @@ public final class ForcedInboxValidator {
         return Builtins.lengthOfByteString(gatewayDomainId) == 32
                 && GatewayCodec.isEnterpriseScript(inbox.address().toPlutusData(), policy)
                 && Builtins.nullList(Builtins.tailList(policyTokens(Builtins.unMapData(inbox.value()), policy)))
+                && Builtins.nullList(Builtins.tailList(Builtins.tailList(Builtins.unMapData(inbox.value()))))
                 && postedAtMs.signum() >= 0
                 && postedAtMs.equals(upper)
                 && lower.signum() >= 0

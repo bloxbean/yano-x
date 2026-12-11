@@ -235,7 +235,8 @@ pub fn thread_only(value: Data, policy: ByteArray, name: ByteArray) -> Bool {
 /// outpoint is spent; the mint under `policy` is exactly 16 tokens `[i] ‖ V`
 /// at +1, `i` in `0..15` and one 28-byte `V` for all of them; and every output
 /// that holds the policy sits at the policy's own enterprise script address,
-/// holds exactly one of its tokens at 1, and carries the inline datum
+/// holds lovelace and exactly one of its tokens at 1 and nothing else, has no
+/// reference script, and carries the inline datum
 /// `ShardDatumV1(1, i, 32 zero bytes)` for its token's index.
 pub fn mint_valid(
   tx: Transaction,
@@ -279,7 +280,8 @@ fn minted_names(minted: Pairs<Data, Data>, vault: ByteArray) -> Int {
 }
 
 /// Every output holding `policy` is a fresh shard of it: its own enterprise
-/// address, exactly one token at 1, and the empty root.
+/// address, lovelace plus exactly one of its tokens at 1, no reference
+/// script, and the empty root.
 fn carriers(outputs: List<Output>, policy: ByteArray) -> Bool {
   when outputs is {
     [] -> True
@@ -295,6 +297,13 @@ fn carriers(outputs: List<Output>, policy: ByteArray) -> Bool {
             builtin.null_list(others),
             builtin.un_i_data(amount) == 1,
             builtin.length_of_bytearray(name) == 29,
+            builtin.null_list(
+              builtin.tail_list(builtin.tail_list(builtin.un_map_data(value))),
+            ),
+            when output.reference_script is {
+              None -> True
+              _ -> False
+            },
             is_enterprise_script(output.address, policy),
             when output.datum is {
               InlineDatum(d) ->
