@@ -50,6 +50,7 @@ import org.yanoproject.x.roles.contracts.SignedAdministratorStatementV1;
 import org.yanoproject.x.stdlib.contracts.AuthenticatedMapAuthorizationContract.*;
 import org.yanoproject.x.stdlib.contracts.AuthenticatedMapAuthorizationContract;
 import org.yanoproject.x.stdlib.contracts.AuthenticatedMapContract;
+import org.yanoproject.x.framework.api.appchain.replay.ReplayWindow;
 
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
@@ -208,19 +209,12 @@ class AuthenticatedMapCompositeAssemblyTest {
         execute(machine, block(2, mapCommand), state);
         state.committedHeight = 2;
 
-        byte[] receipt = state.get(physical(AuthenticatedMapComponent.COMPONENT_ID,
-                        AuthenticatedMapContract.receiptKey(mapCommand.getMessageId())))
-                .orElseThrow();
-        assertThat(AuthenticatedMapContract.decodeReceipt(receipt).status())
+        assertThat(receipt(state, mapCommand).status())
                 .isEqualTo(AuthenticatedMapContract.RECEIPT_APPLIED);
         assertThat(state.get(physical(AuthenticatedMapComponent.COMPONENT_ID,
                 AuthenticatedMapContract.canonicalKey(
                         "governed-products", bytes("sku-2"))))).isPresent();
-        byte[] consumptionQuery = new DirectConsumptionQueryV1(
-                "admin-a", repeated(0x51)).encode();
-        DirectConsumptionV1 consumption = DirectConsumptionV1.decode(machine.query(
-                AuthenticatedMapContract.DIRECT_CONSUMPTION_QUERY_PATH,
-                consumptionQuery, state));
+        DirectConsumptionV1 consumption = directConsumption(state, mapCommand).orElseThrow();
         assertThat(consumption.actorId()).isEqualTo("admin-a");
         assertThat(consumption.messageId()).isEqualTo(mapCommand.getMessageId());
 
@@ -276,6 +270,106 @@ class AuthenticatedMapCompositeAssemblyTest {
                 state, new AppChainInfo(CHAIN_ID, hex(MEMBER), 1)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("pointer is dangling");
+    }
+
+    /**
+     * ADR-071 D6 and T10 for direct authorizations: a consumed statement lives in the map's replay window (a marker
+     * keyed by its statement digest, a bucket per committing command and the meta) and as an outcome record; state
+     * holds no receipt or consumption record. The same statement is refused while its marker is held; a statement
+     * re-signed with a later deadline is a distinct id (T26); markers are swept once their deadline has passed, after
+     * which the statement's own deadline refuses it.
+     */
+    @Test
+    void directAuthorizationsLiveInTheReplayWindowUntilTheirDeadline() {
+        GovernedFixture fixture = governedFixture();
+        AuthenticatedMapContract.Genesis genesis = governedGenesis(fixture);
+        CompositeStateMachine machine = AuthenticatedMapPreset.create(context(config(CHAIN_ID)), genesis);
+        MemoryState state = new MemoryState();
+        machine.init(state, new AppChainInfo(CHAIN_ID, hex(MEMBER), 1));
+        execute(machine, block(1), state);
+        state.committedHeight = 1;
+        java.util.Set<Key> before = java.util.Set.copyOf(state.values.keySet());
+
+        AppMessage first = directMapMessage(genesis, fixture.actor(), ACTOR_SEED, fixture.directPolicy(),
+                repeated(0x61), 11, put("w-a"), 1, 4);
+        AppMessage second = directMapMessage(genesis, fixture.actor(), ACTOR_SEED, fixture.directPolicy(),
+                repeated(0x62), 12, put("w-b"), 1, 5);
+        execute(machine, block(2, first, second), state);
+        state.committedHeight = 2;
+        assertThat(receipt(state, first).status()).isEqualTo(AuthenticatedMapContract.RECEIPT_APPLIED);
+        assertThat(receipt(state, second).status()).isEqualTo(AuthenticatedMapContract.RECEIPT_APPLIED);
+        assertThat(directConsumption(state, first).orElseThrow().messageId()).isEqualTo(first.getMessageId());
+        assertThat(directConsumption(state, second).orElseThrow().messageId()).isEqualTo(second.getMessageId());
+
+        ReplayWindow window = AuthenticatedMapContract.directAuthorizationWindow();
+        java.util.Set<Key> expected = new java.util.HashSet<>(before);
+        for (String key : List.of("w-a", "w-b")) {
+            expected.add(new Key(physical(AuthenticatedMapComponent.COMPONENT_ID,
+                    AuthenticatedMapContract.canonicalKey("governed-products", bytes(key)))));
+        }
+        for (AppMessage message : List.of(first, second)) {
+            expected.add(new Key(physical(AuthenticatedMapComponent.COMPONENT_ID,
+                    window.markerKey(statementDigest(message)))));
+        }
+        expected.add(new Key(physical(AuthenticatedMapComponent.COMPONENT_ID, window.bucketKey(0))));
+        expected.add(new Key(physical(AuthenticatedMapComponent.COMPONENT_ID, window.bucketKey(1))));
+        expected.add(new Key(physical(AuthenticatedMapComponent.COMPONENT_ID, window.metaKey())));
+        // The per-block signature-work fence is one fixed key, rewritten each block that verifies signatures.
+        expected.add(new Key(physical(DomainActorRegistryComponent.COMPONENT_ID, RoleWorkflowKeys.cryptoWork())));
+        assertThat(state.values.keySet()).containsExactlyInAnyOrderElementsOf(expected);
+
+        AppMessage replay = message(AuthenticatedMapContract.DEFAULT_TOPIC, 13, first.getBody());
+        AppMessage resigned = directMapMessage(genesis, fixture.actor(), ACTOR_SEED, fixture.directPolicy(),
+                repeated(0x61), 14, put("w-a"), 1, 9);
+        execute(machine, block(3, replay, resigned), state);
+        state.committedHeight = 3;
+        assertReceiptError(state, replay, AuthenticatedMapContract.ERROR_DIRECT_AUTHORIZATION_REPLAY);
+        assertThat(statementDigest(resigned)).isNotEqualTo(statementDigest(first));
+        assertThat(receipt(state, resigned).status()).isEqualTo(AuthenticatedMapContract.RECEIPT_APPLIED);
+
+        // Height 6 is past both first deadlines: the next committing direct command sweeps their markers.
+        AppMessage later = directMapMessage(genesis, fixture.actor(), ACTOR_SEED, fixture.directPolicy(),
+                repeated(0x63), 15, put("w-c"), 5, 12);
+        execute(machine, block(6, later), state);
+        state.committedHeight = 6;
+        assertThat(receipt(state, later).status()).isEqualTo(AuthenticatedMapContract.RECEIPT_APPLIED);
+        for (AppMessage swept : List.of(first, second)) {
+            assertThat(state.get(physical(AuthenticatedMapComponent.COMPONENT_ID,
+                    window.markerKey(statementDigest(swept))))).isEmpty();
+        }
+        assertThat(state.get(physical(AuthenticatedMapComponent.COMPONENT_ID, window.bucketKey(0)))).isEmpty();
+        assertThat(state.get(physical(AuthenticatedMapComponent.COMPONENT_ID, window.bucketKey(1)))).isEmpty();
+        for (AppMessage held : List.of(resigned, later)) {
+            assertThat(state.get(physical(AuthenticatedMapComponent.COMPONENT_ID,
+                    window.markerKey(statementDigest(held))))).isPresent();
+        }
+        AppMessage expired = message(AuthenticatedMapContract.DEFAULT_TOPIC, 16, first.getBody());
+        execute(machine, block(7, expired), state);
+        assertReceiptError(state, expired, AuthenticatedMapContract.ERROR_AUTHORIZATION_DEADLINE);
+    }
+
+    private static AuthenticatedMapContract.Genesis governedGenesis(GovernedFixture fixture) {
+        AuthenticatedMapContract.Genesis basic = AuthenticatedMapGenesisFactory.mpf(
+                config(CHAIN_ID), repeated(0x12), 16, 32_768,
+                List.of(new AuthenticatedMapContract.CollectionDescriptor(
+                        "placeholder", AuthenticatedMapContract.AUTH_OPEN,
+                        false, 64, 4_096)), List.of());
+        return new AuthenticatedMapContract.Genesis(
+                basic.chainId(), basic.commitmentProfileId(), basic.formatFingerprint(),
+                basic.frameworkConsensusProfileDigest(), basic.membershipCommitment(),
+                basic.anchorPolicyCommitment(), basic.maxBatchItems(), basic.maxBatchBytes(),
+                fixture.collections(), basic.validators(), basic.initialEntries(),
+                fixture.genesis());
+    }
+
+    private static AuthenticatedMapContract.Command put(String key) {
+        return AuthenticatedMapContract.Command.single(AuthenticatedMapContract.Mutation.put(
+                "governed-products", bytes(key), bytes("v-" + key)));
+    }
+
+    private static byte[] statementDigest(AppMessage message) {
+        return ((MapActorAuthorizationV1) AuthenticatedMapAuthorizationContract.decodeCommand(message.getBody())
+                .evidence().getFirst()).statementDigest();
     }
 
     @Test
@@ -510,14 +604,8 @@ class AuthenticatedMapCompositeAssemblyTest {
                 5, 15);
         execute(machine, block(6, actorBAction), state);
         state.committedHeight = 6;
-        assertThat(machine.query(AuthenticatedMapContract.DIRECT_CONSUMPTION_QUERY_PATH,
-                new DirectConsumptionQueryV1(
-                        fixture.actorA().actorId(), sharedAuthorizationId).encode(), state))
-                .isNotEmpty();
-        assertThat(machine.query(AuthenticatedMapContract.DIRECT_CONSUMPTION_QUERY_PATH,
-                new DirectConsumptionQueryV1(
-                        fixture.actorB().actorId(), sharedAuthorizationId).encode(), state))
-                .isNotEmpty();
+        assertThat(directConsumption(state, actorAAction)).isPresent();
+        assertThat(directConsumption(state, actorBAction)).isPresent();
 
         AuthenticatedMapContract.Command failingBatch =
                 AuthenticatedMapContract.Command.batch(List.of(
@@ -536,10 +624,7 @@ class AuthenticatedMapCompositeAssemblyTest {
         assertThat(state.get(physical(AuthenticatedMapComponent.COMPONENT_ID,
                 AuthenticatedMapContract.canonicalKey(
                         "governed-products", bytes("must-not-write"))))).isEmpty();
-        assertThat(machine.query(AuthenticatedMapContract.DIRECT_CONSUMPTION_QUERY_PATH,
-                new DirectConsumptionQueryV1(
-                        fixture.actorB().actorId(), unusedAuthorizationId).encode(), state))
-                .isEmpty();
+        assertThat(directConsumption(state, atomicFailure)).isEmpty();
 
         ActorRecordV1 suspendedB = new ActorRecordV1(
                 fixture.actorB().actorId(), fixture.actorB().organizationId(), 2,
@@ -814,10 +899,7 @@ class AuthenticatedMapCompositeAssemblyTest {
         execute(machine, block(2, first, second), state);
         state.committedHeight = 2;
 
-        byte[] applied = state.get(physical(AuthenticatedMapComponent.COMPONENT_ID,
-                        AuthenticatedMapContract.receiptKey(first.getMessageId())))
-                .orElseThrow();
-        assertThat(AuthenticatedMapContract.decodeReceipt(applied).status())
+        assertThat(receipt(state, first).status())
                 .isEqualTo(AuthenticatedMapContract.RECEIPT_APPLIED);
         assertReceiptError(state, second,
                 AuthenticatedMapContract.ERROR_CRYPTO_WORK_EXCEEDED);
@@ -831,10 +913,7 @@ class AuthenticatedMapCompositeAssemblyTest {
                 repeated(0x63), "crypto-3");
         execute(machine, block(3, reopened), state);
         state.committedHeight = 3;
-        byte[] recovered = state.get(physical(AuthenticatedMapComponent.COMPONENT_ID,
-                        AuthenticatedMapContract.receiptKey(reopened.getMessageId())))
-                .orElseThrow();
-        assertThat(AuthenticatedMapContract.decodeReceipt(recovered).status())
+        assertThat(receipt(state, reopened).status())
                 .isEqualTo(AuthenticatedMapContract.RECEIPT_APPLIED);
     }
 
@@ -1423,10 +1502,12 @@ class AuthenticatedMapCompositeAssemblyTest {
             AppBlock block,
             MemoryState state
     ) {
+        var outcomes = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(block.height());
         machine.apply(
-                AppBlockExecutionContext.fromValidatedBlock(block),
+                AppBlockExecutionContext.fromValidatedBlock(block).withOutcomes(outcomes, machine.id()),
                 state,
                 AppEffectEmitter.rejecting("effects are not expected"));
+        state.collect(outcomes);
     }
 
     private static byte[] physical(String componentId, byte[] localKey) {
@@ -1446,11 +1527,24 @@ class AuthenticatedMapCompositeAssemblyTest {
             AppMessage message,
             int errorCode
     ) {
-        byte[] receipt = state.get(physical(AuthenticatedMapComponent.COMPONENT_ID,
-                        AuthenticatedMapContract.receiptKey(message.getMessageId())))
+        assertThat(receipt(state, message).errorCode()).isEqualTo(errorCode);
+    }
+
+    /** ADR-071 D2: the receipt is an outcome record of the map component, never a state key. */
+    private static AuthenticatedMapContract.Receipt receipt(MemoryState state, AppMessage message) {
+        return state.outcome(AuthenticatedMapComponent.COMPONENT_ID,
+                        AuthenticatedMapContract.receiptOutcomeKey(message.getMessageId()))
+                .map(AuthenticatedMapContract::decodeReceipt)
                 .orElseThrow();
-        assertThat(AuthenticatedMapContract.decodeReceipt(receipt).errorCode())
-                .isEqualTo(errorCode);
+    }
+
+    /** ADR-071 D6: the consumption of a direct authorization, an outcome record keyed by its statement digest. */
+    private static Optional<DirectConsumptionV1> directConsumption(MemoryState state, AppMessage message) {
+        var command = AuthenticatedMapAuthorizationContract.decodeCommand(message.getBody());
+        var authorization = (MapActorAuthorizationV1) command.evidence().getFirst();
+        return state.outcome(AuthenticatedMapComponent.COMPONENT_ID,
+                        AuthenticatedMapContract.directConsumptionOutcomeKey(authorization.statementDigest()))
+                .map(DirectConsumptionV1::decode);
     }
 
     private static byte[] repeated(int value) {
@@ -1504,6 +1598,20 @@ class AuthenticatedMapCompositeAssemblyTest {
 
     private static final class MemoryState implements AppStateWriter, AppQueryContext {
         private final Map<Key, byte[]> values = new LinkedHashMap<>();
+        /** ADR-071 D2: outcome records emitted by applied blocks, by source and lookup key. */
+        private final Map<String, byte[]> outcomes = new LinkedHashMap<>();
+
+        void collect(org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer buffer) {
+            for (var record : buffer.records()) {
+                outcomes.put(record.source() + "/" + java.util.HexFormat.of().formatHex(record.lookupKey()),
+                        record.body());
+            }
+        }
+
+        Optional<byte[]> outcome(String source, byte[] lookupKey) {
+            return Optional.ofNullable(outcomes.get(source + "/" + java.util.HexFormat.of().formatHex(lookupKey)));
+        }
+
         private long committedHeight;
 
         @Override
@@ -1548,6 +1656,11 @@ class AuthenticatedMapCompositeAssemblyTest {
         @Override
         public int hashCode() {
             return Arrays.hashCode(value);
+        }
+
+        @Override
+        public String toString() {
+            return java.util.HexFormat.of().formatHex(value);
         }
     }
 }

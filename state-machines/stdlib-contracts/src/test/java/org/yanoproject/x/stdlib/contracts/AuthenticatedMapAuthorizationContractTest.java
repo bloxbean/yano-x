@@ -140,16 +140,12 @@ class AuthenticatedMapAuthorizationContractTest {
     }
 
     @Test
-    void directConsumptionIsActorNamespacedAndApprovalHasOneGlobalKey() {
+    void directConsumptionIsKeyedByStatementDigestAndApprovalHasOneGlobalKey() {
         byte[] authorizationId = repeated(4);
-        byte[] actorA = AuthenticatedMapContract.directConsumptionKey(
-                "actor-a", authorizationId);
-        byte[] actorB = AuthenticatedMapContract.directConsumptionKey(
-                "actor-b", authorizationId);
-
-        assertThat(actorA).isNotEqualTo(actorB);
-        assertThat(AuthenticatedMapContract.directConsumptionKey(
-                "actor-a", authorizationId)).isEqualTo(actorA);
+        byte[] lookupKey = AuthenticatedMapContract.directConsumptionOutcomeKey(repeated(7));
+        assertThat(lookupKey).hasSize(39);
+        assertThat(new String(lookupKey, 0, 7, java.nio.charset.StandardCharsets.US_ASCII)).isEqualTo("direct/");
+        assertThat(AuthenticatedMapContract.directConsumptionOutcomeKey(repeated(8))).isNotEqualTo(lookupKey);
         assertThat(AuthenticatedMapContract.approvalConsumptionKey("proposal-001"))
                 .isEqualTo(AuthenticatedMapContract.approvalConsumptionKey("proposal-001"));
 

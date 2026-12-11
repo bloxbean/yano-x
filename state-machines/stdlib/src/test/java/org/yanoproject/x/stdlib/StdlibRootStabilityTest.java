@@ -17,12 +17,13 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * ADR-059 addition 15: the stdlib machines emit no outcomes, so their state roots are byte-identical to those before
- * outcome commitments existed. The golden roots were computed on 08dc9b36e with this exact corpus, and re-pinned at
- * ADR-071 M3a, which commits max-ttl-seconds in the consensus profile at genesis.
+ * Pins the authenticated map's state root over a fixed corpus, so any change to its state layout is deliberate. The
+ * golden roots were computed on 08dc9b36e with this exact corpus, and re-pinned at
+ * ADR-071 M3a, which commits max-ttl-seconds in the consensus profile at genesis, and at ADR-071 M4, where the map's
+ * receipts became outcome records instead of state keys.
  */
 class StdlibRootStabilityTest {
-    static final String AUTHENTICATED_MAP_GOLDEN = "6e2a7b87fcfb1211aa31b23567dc31a3a2903dc03d9e3d9300b9ca3294e87c74";
+    static final String AUTHENTICATED_MAP_GOLDEN = "2f1b2486a421ad6289a2df5c4ccea95fb391940a9b415e51cfb5983eccbec136";
 
     @Test
     void authenticatedMapRootsAreUnchanged() {

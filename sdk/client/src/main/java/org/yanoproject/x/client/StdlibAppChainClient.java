@@ -9,6 +9,9 @@ import org.yanoproject.x.stdlib.contracts.AuthenticatedMapAuthorizationContract;
 import org.yanoproject.x.roles.contracts.ActorGovernanceCommandV1;
 import org.yanoproject.x.roles.contracts.SignedActorCommandV1;
 
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProof;
+import org.yanoproject.x.framework.proof.OutcomeProofVerifier;
+
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -145,22 +148,13 @@ public final class StdlibAppChainClient {
         return point;
     }
 
-    /** Current retained receipt DTO for an accepted message id. */
-    public AuthenticatedMapContract.ReceiptResult authenticatedMapReceipt(byte[] messageId) {
-        AppChainClient.QueryResult result = client.query(
-                AuthenticatedMapContract.RECEIPT_QUERY_PATH,
-                AuthenticatedMapContract.encodeReceiptQuery(
-                        new AuthenticatedMapContract.ReceiptQuery(messageId)));
-        requireAuthenticatedMapQuery(result);
-        AuthenticatedMapContract.ReceiptResult receipt =
-                AuthenticatedMapContract.decodeReceiptResult(result.payload());
-        if (receipt.committedHeight() != result.committedHeight()
-                || !Arrays.equals(receipt.stateRoot(), result.stateRoot())
-                || !Arrays.equals(receipt.messageId(), messageId)) {
-            throw new AppChainClient.AppChainClientException(
-                    "Authenticated-map receipt payload differs from query envelope/request");
-        }
-        return receipt;
+    /**
+     * ADR-071 D2: the receipt of a message, an outcome record of the map component, with its composed proof checked
+     * against the root it names. Empty when the node has no index row for it (not an authenticated absence).
+     */
+    public Optional<VerifiedOutcome<AuthenticatedMapContract.Receipt>> authenticatedMapReceipt(byte[] messageId) {
+        return verifiedOutcome(AuthenticatedMapContract.receiptOutcomeKey(messageId),
+                AuthenticatedMapContract::decodeReceipt);
     }
 
     /**
@@ -180,22 +174,14 @@ public final class StdlibAppChainClient {
                 AuthenticatedMapContract::decodeEntry);
     }
 
-    public Optional<AuthenticatedMapAuthorizationContract.DirectConsumptionV1>
-    authenticatedMapDirectConsumption(String actorId, byte[] authorizationId) {
-        byte[] params = new AuthenticatedMapAuthorizationContract.DirectConsumptionQueryV1(
-                actorId, authorizationId).encode();
-        AppChainClient.QueryResult result = client.query(
-                AuthenticatedMapContract.DIRECT_CONSUMPTION_QUERY_PATH, params);
-        requireAuthenticatedMapQuery(result);
-        if (result.payload().length == 0) return Optional.empty();
-        var consumption = AuthenticatedMapAuthorizationContract.DirectConsumptionV1
-                .decode(result.payload());
-        if (!actorId.equals(consumption.actorId())
-                || !Arrays.equals(authorizationId, consumption.authorizationId())) {
-            throw new AppChainClient.AppChainClientException(
-                    "Authenticated-map direct consumption differs from query subject");
-        }
-        return Optional.of(consumption);
+    /**
+     * ADR-071 D6: the consumption of a direct authorization, an outcome record of the map component keyed by the
+     * authorization's statement digest, with its composed proof checked against the root it names.
+     */
+    public Optional<VerifiedOutcome<AuthenticatedMapAuthorizationContract.DirectConsumptionV1>>
+    authenticatedMapDirectConsumption(byte[] statementDigest) {
+        return verifiedOutcome(AuthenticatedMapContract.directConsumptionOutcomeKey(statementDigest),
+                AuthenticatedMapAuthorizationContract.DirectConsumptionV1::decode);
     }
 
     public Optional<AuthenticatedMapAuthorizationContract.ApprovalConsumptionV1>
@@ -280,6 +266,34 @@ public final class StdlibAppChainClient {
         }
         if (proof.valueHex() == null) return Optional.empty();
         return Optional.of(new VerifiedState<>(decoder.apply(Hex.decode(proof.valueHex())), proof));
+    }
+
+    /**
+     * An outcome record of the map component, checked with {@link OutcomeProofVerifier} against the state root its
+     * proof names. A caller that needs a trusted root verifies {@link VerifiedOutcome#proof()} against it, or uses
+     * {@link AuthenticatedMapProofBundle}.
+     */
+    private <T> Optional<VerifiedOutcome<T>> verifiedOutcome(byte[] lookupKey, Function<byte[], T> decoder) {
+        Optional<AppChainClient.OutcomeProofResult> result = client.outcomeProof(
+                AuthenticatedMapContract.STATE_MACHINE_ID, lookupKey, null);
+        if (result.isEmpty()) return Optional.empty();
+        AppChainClient.OutcomeProofResult served = result.orElseThrow();
+        OutcomeProofVerifier.Result verified = OutcomeProofVerifier.verifyFor(served.proof(),
+                OutcomeProofVerifier.Expected.of(AuthenticatedMapContract.STATE_MACHINE_ID, lookupKey),
+                served.proof().stateRoot(), served.stateProfile());
+        if (!verified.valid()) {
+            throw new IllegalStateException("Outcome proof check failed: " + verified.reason());
+        }
+        return Optional.of(new VerifiedOutcome<>(decoder.apply(verified.record().orElseThrow().body()),
+                served.proof()));
+    }
+
+    /** A decoded outcome record body bound to a locally checked outcome proof. */
+    public record VerifiedOutcome<T>(T value, OutcomeProof proof) {
+        public VerifiedOutcome {
+            Objects.requireNonNull(value, "value");
+            Objects.requireNonNull(proof, "proof");
+        }
     }
 
     private static void requireAuthenticatedMapQuery(AppChainClient.QueryResult result) {

@@ -69,6 +69,52 @@ class ReplayWindowStatementIdTest {
                 .isEqualTo(Admission.EXPIRED);
     }
 
+    /**
+     * ADR-071 T26 (entry gate of M4): the statement digest, the window id, covers {@code deadlineHeight}. A statement
+     * re-signed with a later deadline is a distinct id, so it cannot extend or replace the consumed one: the consumed
+     * id stays refused until its own deadline and then expires.
+     */
+    @Test
+    void statementDigestCoversDeadlineHeight() {
+        MapActorAuthorizationV1 consumed = authorization(new byte[32], 100);
+        MapActorAuthorizationV1 resigned = authorization(new byte[32], 200);
+        assertThat(resigned.statementDigest()).isNotEqualTo(consumed.statementDigest());
+        assertThat(authorization(new byte[32], 100).statementDigest()).isEqualTo(consumed.statementDigest());
+
+        ReplayWindow window = AuthenticatedMapContract.directAuthorizationWindow();
+        Map<String, byte[]> entries = new HashMap<>();
+        ReplayWindow.Store state = store(entries);
+        ReplayWindow.BlockWork block = window.open(state, 50);
+        assertThat(block.insert(consumed.statementDigest(), consumed.deadlineHeight())).isEqualTo(Admission.ADMITTED);
+        block.close();
+
+        assertThat(window.check(state, resigned.statementDigest(), resigned.deadlineHeight(), 60))
+                .isEqualTo(Admission.ADMITTED);
+        assertThat(window.check(state, consumed.statementDigest(), consumed.deadlineHeight(), 100))
+                .isEqualTo(Admission.REPLAYED);
+        assertThat(window.check(state, consumed.statementDigest(), consumed.deadlineHeight(), 101))
+                .isEqualTo(Admission.EXPIRED);
+    }
+
+    private static ReplayWindow.Store store(Map<String, byte[]> entries) {
+        return new ReplayWindow.Store() {
+            @Override
+            public Optional<byte[]> get(byte[] key) {
+                return Optional.ofNullable(entries.get(HexFormat.of().formatHex(key)));
+            }
+
+            @Override
+            public void put(byte[] key, byte[] value) {
+                entries.put(HexFormat.of().formatHex(key), value);
+            }
+
+            @Override
+            public void delete(byte[] key) {
+                entries.remove(HexFormat.of().formatHex(key));
+            }
+        };
+    }
+
     private static MapActorAuthorizationV1 authorization(byte[] actionCommitment, long deadlineHeight) {
         return new MapActorAuthorizationV1(AUTHORIZATION_ID, "orders", new byte[32], actionCommitment, List.of(0),
                 "review", 1, "actor", 1, "actor-key", new byte[32], 1, deadlineHeight,
