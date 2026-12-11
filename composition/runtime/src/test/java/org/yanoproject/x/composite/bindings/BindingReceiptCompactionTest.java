@@ -1,7 +1,9 @@
 package org.yanoproject.x.composite.bindings;
 
 import org.junit.jupiter.api.Test;
+import org.yanoproject.x.composite.contracts.BindingIrV1;
 import org.yanoproject.x.composite.contracts.BindingReceiptV1;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -15,7 +17,7 @@ class BindingReceiptCompactionTest {
     private static final String LONG_NAME = "a".repeat(127);
     private static final List<String> EVENTS = Collections.nCopies(257, LONG_NAME);
     private static final List<BindingReceiptV1.Condition> CONDITIONS = Collections.nCopies(
-            256, new BindingReceiptV1.Condition(LONG_NAME, 7));
+            BindingReceiptV1.MAX_CONDITION_RECORDS, new BindingReceiptV1.Condition(LONG_NAME, 7));
 
     @Test
     void highestOrdinalFailureIsNotDiscardedWithOversizedHistory() {
@@ -64,6 +66,40 @@ class BindingReceiptCompactionTest {
             assertThat(step.code()).isEqualTo("EXPRESSION_DIVISION_BY_ZERO");
             assertThat(step.rawBody()).isTrue();
         });
+    }
+
+    /**
+     * ADR-071 M4b: the receipt is an outcome-record body, so its cap is 16,384 bytes, and a rejected receipt's failed
+     * step, compacted to drop only its event names, must fit it in the worst case: every name, the code, the rule
+     * trace and the condition list at their bounds. The pinned size is the bound behind
+     * {@link BindingReceiptV1#MAX_CONDITION_RECORDS}.
+     */
+    @Test
+    void theWorstCaseCompactedFailedStepFitsTheOutcomeBodyCap() {
+        assertThat(BindingReceiptV1.MAX_BYTES).isEqualTo(OutcomeKeys.MAX_BODY_BYTES);
+        String code = "\u20ac".repeat(127); // 127 UTF-16 units, three UTF-8 bytes each
+        var failed = new BindingReceiptV1.Step(256, 33, LONG_NAME, LONG_NAME, new byte[32], EVENTS, CONDITIONS,
+                new BindingReceiptV1.RuleTrace(BindingIrV1.Limits.MAX_RULES_PER_COMPONENT - 1,
+                        new BindingReceiptV1.RuleFailure("r".repeat(63), 7, "D".repeat(63),
+                                BindingReceiptV1.RuleFailure.MAX_WRITE_INDEX)),
+                "REJECTED", code, true);
+        var trace = new ArrayList<>(List.of(failed));
+        EventBindingWorkflow.compactFailureTrace(trace, 256);
+
+        byte[] encoded = new BindingReceiptV1(new byte[32], Long.MAX_VALUE, false, 256, "RECEIPT_CAPACITY_EXCEEDED",
+                trace).encode();
+        // 100 conditions x 131 bytes + 916 bytes of envelope and step metadata.
+        assertThat(encoded).hasSize(14_016);
+        assertThat(BindingReceiptV1.decode(encoded).steps()).singleElement().satisfies(step -> {
+            assertThat(step.conditions()).containsExactlyElementsOf(CONDITIONS);
+            assertThat(step.code()).isEqualTo(code);
+            assertThat(step.eventsProduced()).isEmpty();
+        });
+        // One more condition record would not be representable: a step holds at most MAX_CONDITION_RECORDS.
+        assertThatThrownBy(() -> new BindingReceiptV1.Step(0, 0, null, "target", new byte[32], List.of(),
+                Collections.nCopies(BindingReceiptV1.MAX_CONDITION_RECORDS + 1,
+                        new BindingReceiptV1.Condition(LONG_NAME, 7)), "REJECTED", "X", false))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static BindingReceiptV1 receipt(List<BindingReceiptV1.Step> trace, int failedOrdinal) {
