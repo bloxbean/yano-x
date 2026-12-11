@@ -21,6 +21,7 @@ T7   KILLED        the consensus profile accepts max-ttl-seconds <= 0  [:framewo
 T7   KILLED        max-ttl-seconds is not in the committed profile bytes  [:framework:api:test --tests *AppChainConsensusProfileCommitmentTest]
 T7   KILLED        configuration falls back to the default for max-ttl-seconds <= 0  [:framework:config:test --tests *AppChainConfigParserTest]
 T7   KILLED        default-ttl-seconds may exceed max-ttl-seconds (own messages never carried)  [:framework:config:test --tests *AppChainConfigParserTest]
+T7   KILLED        configuration accepts a max-ttl-seconds at or below the forward skew  [:framework:config:test --tests *AppChainConfigParserTest]
 T7   KILLED        local TTLs are stamped without the forward-skew headroom  [:framework:cardano:integrationTest --tests *AppChainIdleViewIntegrationTest.shortTtlChainReachesQuorumAndCarriesLocalSubmissions]
 T7   KILLED        the local cap ignores the forward skew  [:framework:core:test --tests *EnvelopeExpiryIngressTest]
 T7   KILLED        ingress admits an envelope that expired before the tip  [:framework:core:test --tests *EnvelopeExpiryIngressTest]
@@ -28,5 +29,5 @@ T7   KILLED        a local submission that expires before the tip is pooled  [:f
 T7   KILLED        shared ingress adds max-ttl-seconds to now (overflows)  [:framework:core:test --tests *EnvelopeExpiryIngressTest]
 T7   KILLED        the default TTL is projected when not configured  [:framework:rest:test --tests *AppChainGlobalsTest]
 
-29 of 29 mutations killed by their tests
+30 of 30 mutations killed by their tests
 exit 0

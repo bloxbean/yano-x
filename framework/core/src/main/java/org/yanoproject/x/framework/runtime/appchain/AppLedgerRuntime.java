@@ -152,6 +152,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -2049,9 +2050,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
     /** The clock {@link #expiresAt(long)} stamps from (replaceable in tests). */
-    private volatile java.util.function.LongSupplier stampingClock = System::currentTimeMillis;
+    private volatile LongSupplier stampingClock = System::currentTimeMillis;
 
-    void setStampingClockForTesting(java.util.function.LongSupplier clock) {
+    void setStampingClockForTesting(LongSupplier clock) {
         this.stampingClock = clock != null ? clock : System::currentTimeMillis;
     }
 

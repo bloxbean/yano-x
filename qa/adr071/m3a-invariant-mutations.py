@@ -115,6 +115,8 @@ MUTATIONS = [
      CONFIG_TEST),
     ("T7", "default-ttl-seconds may exceed max-ttl-seconds (own messages never carried)", CONFIG,
      "        if (defaultTtlSeconds > maxTtlSeconds)\n", "        if (false)\n", CONFIG_TEST),
+    ("T7", "configuration accepts a max-ttl-seconds at or below the forward skew", CONFIG,
+     "        if (maxTtlSeconds <= Math.ceilDiv(forwardSkewMs, 1_000L))\n", "        if (false)\n", CONFIG_TEST),
     ("T7", "local TTLs are stamped without the forward-skew headroom", RUNTIME,
      "        return stampingClock.getAsLong() / 1000 + Math.min(ttlSeconds, localTtlCapSeconds());",
      "        return stampingClock.getAsLong() / 1000 + ttlSeconds;", SHORT_TTL_CLUSTER),

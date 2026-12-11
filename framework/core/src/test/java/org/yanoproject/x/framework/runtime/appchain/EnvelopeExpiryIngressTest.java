@@ -85,15 +85,15 @@ class EnvelopeExpiryIngressTest {
     }
 
     /**
-     * Every TTL this node stamps is capped at max-ttl-seconds less the forward skew in whole seconds (at least 1 s),
-     * so a peer or a block up to that skew behind this node's clock still admits the envelope.
+     * Every TTL this node stamps is capped at max-ttl-seconds less the forward skew in whole seconds (configuration
+     * keeps at least 1 s), so a peer or a block up to that skew behind this node's clock still admits the envelope.
      */
     @Test
     void localStampingLeavesTheForwardSkewAsHeadroom() {
         assertThat(runtime("cap-default", AppChainConfig.DEFAULT_MAX_TTL_SECONDS).localTtlCapSeconds())
                 .isEqualTo(3_595);
         assertThat(runtime("cap-ten", 10).localTtlCapSeconds()).isEqualTo(5);
-        assertThat(runtime("cap-three", 3).localTtlCapSeconds()).isEqualTo(1);
+        assertThat(runtime("cap-six", 6).localTtlCapSeconds()).isEqualTo(1);
     }
 
     /**

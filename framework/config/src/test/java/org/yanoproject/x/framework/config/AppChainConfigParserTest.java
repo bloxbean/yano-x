@@ -174,6 +174,32 @@ class AppChainConfigParserTest {
                 .hasMessageContaining("default-ttl-seconds (61) must be <= max-ttl-seconds (60)");
     }
 
+    /**
+     * ADR-071 D5: a node stamps its own messages at most max-ttl-seconds less the forward skew (in whole seconds)
+     * ahead, so a max-ttl-seconds at or below the skew leaves no TTL and the node refuses to start.
+     */
+    @Test
+    void maxTtlSecondsMustExceedTheForwardSkew() {
+        Map<String, Object> values = base();
+        values.put("max-ttl-seconds", "6");
+        assertThat(AppChainConfigParser.parse(values).maxTtlSeconds()).isEqualTo(6);
+        for (String invalid : new String[] {"5", "1"}) {
+            values.put("max-ttl-seconds", invalid);
+            assertThatThrownBy(() -> AppChainConfigParser.parse(values))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("max-ttl-seconds (" + invalid
+                            + ") must exceed block-time.max-forward-skew-ms (5000 ms)");
+        }
+
+        values.put("block-time.max-forward-skew-ms", "2001");
+        values.put("max-ttl-seconds", "3");
+        assertThatThrownBy(() -> AppChainConfigParser.parse(values))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("max-ttl-seconds (3) must exceed block-time.max-forward-skew-ms (2001 ms)");
+        values.put("max-ttl-seconds", "4");
+        assertThat(AppChainConfigParser.parse(values).maxTtlSeconds()).isEqualTo(4);
+    }
+
     @Test
     void semanticFailuresIdentifyTheOffendingPublicProposer() {
         Map<String, Object> values = base();

@@ -197,6 +197,12 @@ public record AppChainConfig(String chainId,
             throw new IllegalArgumentException("pool.max-messages (" + poolMaxMessages
                     + ") must be >= block.max-messages (" + maxBlockMessages + ")");
         pluginSettings = pluginSettings != null ? Map.copyOf(pluginSettings) : Map.of();
+        long forwardSkewMs = AppChainConsensusProfile.blockMaxForwardSkewMs(pluginSettings);
+        if (maxTtlSeconds <= Math.ceilDiv(forwardSkewMs, 1_000L))
+            throw new IllegalArgumentException("max-ttl-seconds (" + maxTtlSeconds + ") must exceed "
+                    + AppChainConsensusProfile.BLOCK_MAX_FORWARD_SKEW_SETTING + " (" + forwardSkewMs
+                    + " ms) in whole seconds: a node stamps its own messages at most max-ttl-seconds less the "
+                    + "forward skew ahead, so no TTL would remain (ADR-071 D5)");
     }
 
     public static Builder builder(String chainId) {
