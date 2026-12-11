@@ -219,7 +219,9 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
   the open forms (paid ids from `LaneContinuationV1` or `SweepPaidV1`, the lane quantity found by hashing each payout
   asset, the swept-assets digest, the balance-exit form); the bootstrap observer reports the open vault's shards under
   `OpenVaultId` at event ordinal 16. `asset-exit-mode-v1` (`exit-mode.policy-id`, `exit-mode.script-hash`,
-  `min-stability-depth`) reports the exit-mode thread moving to `EXIT`. All are pure functions of the L1 block.
+  `min-stability-depth`) reports the exit-mode thread moving to `EXIT`, and, in the transaction that mints it, the
+  thread placed with `NORMAL` at its validator's enterprise address (`ExitThreadPlacementV1`, a readiness gate of the
+  payments ledger). All are pure functions of the L1 block.
 - **Executor.** `effects.executors.asset-settlement.open-vault.*` adds `exit-delegate-hash`, `continuation-floor` (the
   genesis value) and the three reference-script outpoints (`script-ref`, `shard-script-ref`,
   `exit-delegate-script-ref`). At startup the selected backend's exit delegate and open vault for the configured

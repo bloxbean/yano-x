@@ -550,4 +550,41 @@ class OpenVaultObserversTest {
         assertThatThrownBy(() -> new AssetExitModeObserver("exit-mode", unknown))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    /**
+     * Gateway readiness gates: the transaction that mints the thread reports its placement when the token, named with
+     * the pinned thread validator's hash, sits at that validator's enterprise address with exactly {@code NORMAL}; a
+     * thread minted under another name, elsewhere, or with any other datum is never placed, and a spend never is.
+     */
+    @Test
+    void theExitModeObserverReportsTheThreadPlacedWithNormalByItsMint() {
+        AssetExitModeObserver observer = new AssetExitModeObserver("exit-mode", exitSettings());
+        TransactionBody placed = tx(0x61, List.of(thread()), output(ALICE, null, lovelace(5_000_000)),
+                output(THREAD, constr(0), lovelace(2_000_000), thread()));
+        TransactionBody elsewhere = tx(0x62, List.of(thread()), output(ALICE, constr(0), lovelace(2_000_000),
+                thread()));
+        TransactionBody otherName = tx(0x63, List.of(token(HexFormat.of().formatHex(EXIT_POLICY), filled(28, 0x5a), 1)),
+                output(THREAD, constr(0), lovelace(2_000_000), token(HexFormat.of().formatHex(EXIT_POLICY),
+                        filled(28, 0x5a), 1)));
+        TransactionBody notNormal = tx(0x64, List.of(thread()), output(THREAD, constr(0, integer(1)),
+                lovelace(2_000_000), thread()));
+        TransactionBody exitAtMint = tx(0x65, List.of(thread()), output(THREAD, exitDatum(filled(32, 0x44), 1, 1),
+                lovelace(2_000_000), thread()));
+        TransactionBody spent = tx(0x66, List.of(), output(THREAD, constr(0), lovelace(2_000_000), thread()));
+        Witnesses none = Witnesses.builder().build();
+        List<L1Observation> observations = observer.observe(SLOT, BLOCK_HASH, block(List.of(),
+                List.of(placed, elsewhere, otherName, notNormal, exitAtMint, spent),
+                List.of(none, none, none, none, none, none)));
+        assertThat(observations).singleElement().satisfies(observation -> {
+            org.yanoproject.x.assets.contracts.ExitThreadPlacementV1 claim =
+                    org.yanoproject.x.assets.contracts.ExitThreadPlacementV1.decode(observation.claim());
+            assertThat(claim.txId()).isEqualTo(Hash32.of(filled(32, 0x61)));
+            assertThat(claim.outputIndex()).isEqualTo(1);
+            assertThat(observation.eventOrdinal()).isEqualTo(1);
+            assertThatThrownBy(() -> ExitModeObservationV1.decode(observation.claim()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        });
+        // A phase-2-invalid mint places nothing.
+        assertThat(observer.observe(SLOT, BLOCK_HASH, block(List.of(0), List.of(placed), List.of(none)))).isEmpty();
+    }
 }
