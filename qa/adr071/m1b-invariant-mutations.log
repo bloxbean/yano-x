@@ -1,3 +1,5 @@
+baseline: 5 test selections pass on the unmutated tree
+
 I11  KILLED        the entry key is derived from another height  [:sdk:proof-onchain:test --tests *BlockOutcomeOnChainVerifierTest --tests *HistoricalStateOnChainVerifierTest]
 I11  KILLED        the shared entry key, read by the message-root verifier, is another height's  [:sdk:proof-onchain:test --tests *BlockMessageRoot*]
 D1   KILLED        the decoder reads parentStateRoot from the wrong offset  [:sdk:proof-onchain:test --tests *HistoricalStateOnChainVerifierTest]
@@ -26,5 +28,5 @@ T6   KILLED        the absence proof is checked against the anchored root  [:sdk
 T6   KILLED        the historical reference validator does not fix the key  [:sdk:proof-onchain:test --tests *HistoricalStateOnChainVerifierTest]
 D11  KILLED        the historical reference validator reads only v1 datums  [:sdk:proof-onchain:test --tests *HistoricalStateOnChainVerifierTest]
 
-24 of 27 mutations killed by their tests
+24 of 27 mutations killed by their tests; 3 expected survivors; 0 unexpected
 exit 0
