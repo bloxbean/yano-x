@@ -52,11 +52,14 @@ class MessageProofVerifierCertificateTest {
 
         AppBlock otherHeight = signedBlock(6, filled(9), List.of(target));
         AppBlock otherMessages = signedBlock(5, filled(9), List.of(target, message(2)));
-        for (AppBlock evidenceBlock : List.of(otherHeight, otherMessages)) {
+        AppBlock otherHash = signedBlock(5, filled(8), List.of(target));
+        assertThat(otherHash.messagesRoot()).isEqualTo(proven.messagesRoot());
+        assertThat(AppBlockCodec.blockHash(otherHash)).isNotEqualTo(inclusion.blockHash());
+        for (AppBlock evidenceBlock : List.of(otherHeight, otherMessages, otherHash)) {
             EvidenceBundle evidence = evidence(target, evidenceBlock);
             assertThat(EvidenceVerifier.verify(evidence, CHAIN, Set.of(MEMBER), 1).valid()).isTrue();
             var result = MessageProofVerifier.verify(proofPackage(target, inclusion, evidence), trust());
-            assertThat(result.accepted()).as("evidence at height %d", evidenceBlock.height()).isFalse();
+            assertThat(result.accepted()).as("evidence block %d", evidenceBlock.height()).isFalse();
             assertThat(result.finalityEvidence()).isEqualTo(ProofLabVocabulary.FinalityEvidence.UNVERIFIED);
         }
     }

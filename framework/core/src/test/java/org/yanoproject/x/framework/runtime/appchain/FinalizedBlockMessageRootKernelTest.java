@@ -39,7 +39,7 @@ class FinalizedBlockMessageRootKernelTest {
             assertThat(new String(key, 0, key.length - Long.BYTES, StandardCharsets.US_ASCII))
                     .isEqualTo("~yano/finalized-block-messages/v1/block/");
             assertThat(FinalizedBlockMessageRootIndex.decode(trie.get(key)).height()).isEqualTo(1);
-            assertThat(trie.get(FinalizedBlockMessageRootIndex.CONFIG_KEY)).isEqualTo(config.canonicalBytes());
+            assertThat(trie.get(FinalizedBlockMessageRootIndex.configKey())).isEqualTo(config.canonicalBytes());
             assertThat(trie.get(new byte[] {1})).isEqualTo(new byte[] {2});
         }
     }
@@ -48,7 +48,7 @@ class FinalizedBlockMessageRootKernelTest {
     void applicationWritesUnderTheBlockRecordPrefixAreRefused(@TempDir Path directory) {
         var config = FinalizedBlockMessageRootIndex.Config.primary(true, 10);
         List<byte[]> keys = List.of(FinalizedBlockMessageRootIndex.blockKey(2),
-                FinalizedBlockMessageRootIndex.CONFIG_KEY);
+                FinalizedBlockMessageRootIndex.configKey());
         for (int index = 0; index < keys.size(); index++) {
             byte[] key = keys.get(index);
             try (AppLedgerStore ledger = ledger(directory.resolve("case-" + index))) {

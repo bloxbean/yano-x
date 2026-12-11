@@ -49,7 +49,7 @@ class FinalizedBlockMessageRootIndexTest {
         indexed.indexBlock(AppBlockExecutionContext.fromValidatedBlock(first), writer);
 
         assertThat(writer.values).hasSize(2);
-        assertThat(writer.get(FinalizedBlockMessageRootIndex.CONFIG_KEY))
+        assertThat(writer.get(FinalizedBlockMessageRootIndex.configKey()))
                 .contains(config.canonicalBytes());
         var decoded = FinalizedBlockMessageRootIndex.decode(writer.get(
                 FinalizedBlockMessageRootIndex.blockKey(1)).orElseThrow());
@@ -74,10 +74,10 @@ class FinalizedBlockMessageRootIndexTest {
         assertThat(Arrays.copyOf(key, prefix.length)).isEqualTo(prefix);
         assertThat(Arrays.copyOfRange(key, prefix.length, key.length))
                 .isEqualTo(new byte[] {0, 0, 0, 0, 0, 0, 1, 2});
-        assertThat(FinalizedBlockMessageRootIndex.CONFIG_KEY)
+        assertThat(FinalizedBlockMessageRootIndex.configKey())
                 .isEqualTo("~yano/finalized-block-messages/v1/config".getBytes(StandardCharsets.US_ASCII));
         assertThat(AppChainConsensusProfileCommitment.isReserved(key)).isTrue();
-        assertThat(AppChainConsensusProfileCommitment.isReserved(FinalizedBlockMessageRootIndex.CONFIG_KEY)).isTrue();
+        assertThat(AppChainConsensusProfileCommitment.isReserved(FinalizedBlockMessageRootIndex.configKey())).isTrue();
     }
 
     @Test
@@ -112,7 +112,7 @@ class FinalizedBlockMessageRootIndexTest {
                 .hasMessageContaining("already exists");
 
         MapWriter retained = new MapWriter(5);
-        retained.put(FinalizedBlockMessageRootIndex.CONFIG_KEY,
+        retained.put(FinalizedBlockMessageRootIndex.configKey(),
                 FinalizedBlockMessageRootIndex.Config.primary(true, 9).canonicalBytes());
         assertThatThrownBy(() -> indexed.init(retained,
                 new AppChainInfo("chain", "00".repeat(32), 1)))
