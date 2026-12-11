@@ -76,7 +76,8 @@ class MpfProofPruningRuntimeTest {
                 assertThat(pruning.get(10, TimeUnit.SECONDS)).isGreaterThanOrEqualTo(0);
             } finally {
                 prepared.close();
-                executor.shutdownNow();
+                executor.shutdown(); // never close the store under a running prune, even after a failure
+                assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).as("the prune ended").isTrue();
             }
 
             // CCL's mark-set names: 0.8.0-pre7 onwards, and 0.8.0-pre6.
