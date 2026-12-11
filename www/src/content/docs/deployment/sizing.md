@@ -36,9 +36,9 @@ Unless a row says otherwise, every measurement below used:
 | Aged chain, 1,000/s | Holds, at the edge: p95 up to 1.43 s | same chain, 30-minute soak |
 | Fresh chain | Up to about 1,400/s | empty state at the start of the run |
 | 5 members, threshold 3 of 5 | 960/s sustained; the last good step was 1,088/s | 5 member nodes |
-| WAN, step-up | Offered 1,200/s, finalized 1,097/s | 3 members on 2 VMs, a 200 ms round trip inside every quorum |
-| WAN, 15-minute soak at 1,200/s | Did **not** hold | as above |
-| WAN, sustained | **Pending (being measured)** <!-- TODO wan-soak --> | as above |
+| WAN, step-up | Offered 1,200/s, finalized 1,097/s (fixed proposer); 1,000/s, finalized 943/s (rotating) | 3 members on 2 VMs, a 200 ms round trip inside every quorum (threshold 3 of 3) |
+| WAN, 15-minute soaks | 1,200/s (fixed) and 1,000/s (rotating) did **not** hold | as above |
+| WAN, sustained | **800/s**: 99.7 % finalized over 15 minutes, no rejections, p95 5.5–6.9 s | as above, rotating proposer |
 
 **Recommended sustained figure: 800 payments/s** for one payments ledger at the
 reference setup. It is the highest rate that held with margin on an aged chain.
