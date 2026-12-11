@@ -1,7 +1,8 @@
 # ADR-071 — Bounded live state: current state in the MPF, history proven from blocks
 
-- **Status:** Proposed (2026-12-11, r3). Design only; no implementation. r2 answers the combined Fable and Codex
-  review of r1 (`b0d38be5f`); r3 answers the re-review of r2 (`bfa78b02d`); see the revision history.
+- **Status:** Proposed (2026-12-11, r4). Design only; no implementation. r2 answers the combined Fable and Codex
+  review of r1 (`b0d38be5f`); r3 answers the re-review of r2 (`bfa78b02d`); r4 applies the two text fixes from the
+  verification of r3 (`0d673c98e`); see the revision history.
 - **Builds on:** ADR app-layer/037 (the per-block message-root entry, `finalized-block-messages-v1`, and the
   optional finalized-message index), ADR app-layer/025 (the MPF commitment), ADR-059 D14 r28 and §7 framework
   addition 15 (outcome records and per-block outcome roots), ADR-066 D3 (issuer single-use markers), ADR
@@ -24,8 +25,9 @@
 - **Risk:** high. It changes a block-validity rule (D5), the key and value of a consensus-written record (D1), what
   stock machines commit to state, proof bundles and on-chain verifiers.
 
-**Notation.** D1–D13 are decisions, I1–I15 invariants (I14–I15 new in r2), T1–T26 tests (T21–T25 new in r2, T26
-in r3), milestones M0, M1, M1b, M2, M3a, M3b, M4, M5, M6 (M1b, M3a and M3b split in r2), Q1–Q12 open questions. `api/` is
+**Notation.** D1–D13 are decisions, I1–I15 invariants (I14–I15 new in r2), T1–T26 tests (T21–T25 new in r2,
+T26 in r3), milestones M0, M1, M1b, M2, M3a, M3b, M4, M5, M6 (M1b, M3a and M3b split in r2), Q1–Q12 open
+questions. `api/` is
 `framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/`, `core/` is
 `framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/`, `ap/` (as a path) is
 `ledgers/asset-payments/`. "Entry" means the per-block entry at `entryKey(H)` (D1). "Event-bounded" means a key
@@ -234,8 +236,8 @@ Checked briefly:
   (height, timestamp) and committed state, never on a wall clock (I6). Block timestamps never decrease
   (`AppChainEngine.java:2179`) and lead a voter's clock by at most the profile skew (`maxForwardSkewMs`, `:97`).
 - **Funds and exits.** Keys that a Cardano exit or withdrawal validator proves stay in state until the L1 event that
-  retires them is final (I9). This ADR deletes none of them. Proof pruning keeps the trie version at the latest
-  L1-stable anchored height (I14).
+  retires them is final (I9). This ADR deletes none of them. Proof pruning never removes the trie version of an
+  anchored height at or after the latest L1-stable anchor (I14).
 - **Nothing here is secret.** Outcome bodies and message ids are already served to anyone who may query the chain.
 
 ## 4. Decisions
@@ -431,10 +433,12 @@ signed by end users is D6 with `TIME_MS` expiry.
 - the live MPF at the tip, including every per-block entry (`O(blocks)` small keys);
 - every block header and finality certificate;
 - the E2 dedupe set, by the E2 retention rule (D5);
-- the trie version at the latest **L1-stable** anchored height (r3), in addition to the normal window (I14). Proofs
-  against the current anchor, which on-chain proofs target, stay servable however far the anchor lags, and an L1
-  rollback to the previous stable anchor still finds its root. Only that version is kept, not every version since
-  the anchor, so a stalled anchor does not grow disk without bound. Machine retention floors stay as they are.
+- the trie version of **every anchored height from the latest L1-stable anchor onward** (r4), in addition to the
+  normal window (I14): the stable anchor, every pending (not yet stable) anchor, and so whatever an L1 rollback can
+  restore, since a rollback cannot go below the stable anchor. Versions of earlier anchors need no pin. Proofs
+  against the current anchor, which on-chain proofs target, stay servable however far the anchor lags. Only anchored
+  versions are pinned, not every version since the stable anchor, so a stalled anchor does not grow disk without
+  bound. Machine retention floors stay as they are.
 
 **Tiers** (a node-local profile, `yano.app-chain.storage.tier`, default `full`; it never enters consensus identity,
 like `state.proof-pruning.*`, `core/StateProofPruningSettings.java:23-27`):
@@ -442,8 +446,8 @@ like `state.proof-pruning.*`, `core/StateProofPruningSettings.java:23-27`):
 | Tier | Trie versions | Block bodies | Message ids per block | Outcome records and lookup index |
 |---|---|---|---|---|
 | `archive` | all | all | all | all |
-| `full` (default) | window (`state.proof-pruning.retain-heights`, default 10,000) plus the latest L1-stable anchored version | window (`retention.keep-blocks`) | all | **all** |
-| `pruned` | window plus the latest L1-stable anchored version | window | window | window |
+| `full` (default) | window (`state.proof-pruning.retain-heights`, default 10,000) plus every anchored version from the latest L1-stable anchor onward | window (`retention.keep-blocks`) | all | **all** |
+| `pruned` | window plus every anchored version from the latest L1-stable anchor onward | window | window | window |
 
 - `full` prunes only trie versions and block bodies (r2). It keeps message ids, outcome records and the outcome
   lookup index forever, so it answers Q-B and Q-C for any height (Q5, resolved). Ids are about 32 bytes plus framing
@@ -509,10 +513,13 @@ permanent per-block entry (roots). Nothing is lost; it is moved to blocks, archi
 If H = A, step 2 is skipped: the anchor holds `stateRoot(A)`. Without D3, step 2 would be the header chain from H
 to A (off-chain only) or a certificate for H checked against the membership at H.
 
-**Who can answer.** Step 3 needs trie version H: an `archive` node always; any node for H equal to the latest
-L1-stable anchored height (I14); a `full` or `pruned` node inside its `retain-heights` window; outside it, any node
-after replaying from a snapshot at or below H. Step 2 needs only the tip trie (entries are permanent), so every node can
-serve it.
+**Who can answer.** Step 3 needs trie version H: an `archive` node always; any node when H is an anchored height at
+or after the latest L1-stable anchor (I14); a `full` or `pruned` node inside its `retain-heights` window; outside it,
+any node after replaying from a snapshot at or below H. Step 2 (r4) is generated from the trie version of the trusted
+root actually used (the anchor's version at A), not from the tip: a path generated from the tip verifies only
+against the tip root. Because entries are permanent, every node that holds version A can serve it, which by I14 is
+every node when A is an anchored height at or after the latest L1-stable anchor. The same holds for every MPF proof
+against a trusted root in Q-B and Q-C.
 
 **On Cardano.** `HistoricalStateOnChainVerifier` (D11): the anchor reference input read with
 `MpfAnchorLib.acceptedAnchorState` (v1 and v2 datums), two MPF inclusion proofs, one CBOR decode. T14 measures the
@@ -550,7 +557,7 @@ contract can act on an application fact.
 | Query | `archive` | `full` | `pruned` |
 |---|---|---|---|
 | Current state (any key) | yes | yes | yes |
-| Q-A state at H | any H | H in window or at the latest L1-stable anchor, else replay | same as `full` |
+| Q-A state at H | any H | H in window or an anchored height at/after the latest L1-stable anchor, else replay | same as `full` |
 | Q-B message X | any | any | H in window |
 | Q-C outcome of X | any | any | H in window |
 | Re-verify a saved proof | yes (no node needed) | yes | yes |
@@ -613,7 +620,7 @@ the removed settings (`docs/appchain/PROOF_LAB.md`, `docs/appchain/state-machine
 | I11 | Every verifier, on-chain included, derives the entry key from the height; no verifier accepts a key from its input. | D1, D11 |
 | I12 | A non-durable envelope in block H satisfies E1 against H's own timestamp in every path that builds or accepts H; a finalized non-durable id stays in the dedupe set until a block with `ts > expiresAt` is finalized; no non-durable id appears in two finalized blocks. | D5 |
 | I13 | Replay from genesis or a snapshot reproduces every state root, entry, outcome record, E2 dedupe set and D6 window bit for bit; an after-commit cascade source is processed at most once. | D2, D5, D6, D9, D10 |
-| I14 | Proof pruning keeps the normal window plus the trie version at the latest L1-stable anchored height. (new in r2; floor and scope revised in r3) | D9 |
+| I14 | Proof pruning keeps the normal window and never removes the trie version of an anchored height at or after the latest L1-stable anchor (stable and pending anchors). (new in r2; revised in r3 and r4) | D9 |
 | I15 | A message-proof package accepted on certificate finality binds the certified block to the inclusion proof's height, `messagesRoot` and leaf count. (new in r2) | D4, D11 |
 
 ## 9. MPF cost
@@ -666,7 +673,8 @@ Independent evidence only: no expected value is derived from the code under test
 - **T5** Outcome path on-chain: pass-through steps, count binding, domain binding; negative: wrong count, wrong
   domain, swapped sides, record with wrong `source`.
 - **T6** Historical state on-chain: balance at H via `entry(H+1)`; negative: `entry(H)` used instead of `entry(H+1)`,
-  wrong height.
+  wrong height. (r4) With distinct anchor and tip roots, the `entry(H+1)` path generated from the anchor's trie
+  version verifies against the anchor root, and the path generated from the tip is rejected against it.
 - **T7** E1 boundaries in seconds: `expiresAt = ts` accepted, `ts − 1` rejected; `expiresAt − ts = max-ttl-seconds`
   accepted, one more rejected; `expiresAt = 0` rejected at ingress and in a block on a non-durable topic;
   `expiresAt = Long.MAX_VALUE` on a non-durable topic rejected without overflow; durable topics exempt;
@@ -713,7 +721,9 @@ Independent evidence only: no expected value is derived from the code under test
 - **T21** Anchor lag (narrowed in r3): with `retain-heights` smaller than the distance to the latest L1-stable
   anchor, the anchored version is kept and versions between it and the window are pruned; a state proof (Q-A step 2
   or 3) against the current anchor is served by any node, and a message proof (Q-B) by nodes that hold that block's
-  message ids. An L1 rollback to the previous anchor still finds its root (I14).
+  message ids. An L1 rollback to the previous anchor still finds its root (I14). (r4) With a stable anchor at 100
+  and a pending anchor at 200: a proof at 200 is served before 200 is stable; after a rollback, a proof at 100 is
+  served; when 200 is promoted to stable after leaving the normal window, its version is still there.
 - **T22** After-commit idempotency: a drained after-commit entry is never cascaded twice, across restart, catch-up and
   replay, with the binding claim key removed (I13).
 - **T23** Largest receipts: binding receipts at exactly 16,384 bytes are accepted and provable as outcomes; one byte
@@ -868,3 +878,11 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
     bytes is refused before any write; tested with 128 mutations and 128-byte keys.
   - D6, T9: buckets numbered densely, `b/<seq>`, head and tail sequence in meta.
   - D6, M4, new T26: `statementDigest` must cover `deadlineHeight`, checked before M4.
+- **r4** (2026-12-11; text fixes from the verification of `0d673c98e`, confirmed by Fable):
+  - D9, I14, §3, §5, T21: pruning never removes the trie version of any anchored height from the latest L1-stable
+    anchor onward (the stable anchor, pending anchors, and so anything an L1 rollback can restore); earlier anchors
+    need no pin; T21 adds a proof at a pending anchor, a proof at 100 after rollback, and promotion of 200 to stable
+    after it left the normal window.
+  - §5 Q-A step 2: the `entry(H+1)` path is generated from the trie version of the trusted root used, not the tip;
+    the serving wording is corrected; T6 adds the anchor-generated versus tip-generated pair.
+  - Notation lines wrapped to 120 characters.
