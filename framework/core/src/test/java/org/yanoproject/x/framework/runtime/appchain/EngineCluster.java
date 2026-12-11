@@ -42,9 +42,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
 /**
- * Three engines over an in-memory network that delivers every broadcast to the other two, unless a rule drops, holds
- * or delays it. A (sorted first) is the fixed view-0 proposer, so B leads view 1 and C view 2. Each member's plugin
- * settings and config can differ.
+ * {@code n} engines (three by default) over an in-memory network that delivers every broadcast to the others, unless
+ * a rule drops, holds or delays it, or the receiver is down. A (sorted first) is the fixed proposer, so with A as the
+ * sticky leader B leads view 1 and C view 2. Each member's plugin settings and config can differ. A member can be
+ * stopped (it neither sends nor receives) and started again on its retained ledger.
  *
  * <p>Every signed send is recorded with the signer's durable tip at that moment, the state machine counts concurrent
  * executions per member, and every native write batch is tracked, so a test can require that all are closed.</p>
@@ -66,23 +67,25 @@ final class EngineCluster implements AutoCloseable {
 
     final Path directory;
     final List<AppMessageSigner> signers = new ArrayList<>();
-    final List<AppLedgerStore> ledgers = new ArrayList<>(Arrays.asList(null, null, null));
-    final AppChainEngine[] engines = new AppChainEngine[3];
-    final AppMsgPool[] pools = new AppMsgPool[3];
-    final Machine[] machines = new Machine[3];
+    final int size;
+    final List<AppLedgerStore> ledgers;
+    final AppChainEngine[] engines;
+    final AppMsgPool[] pools;
+    final Machine[] machines;
     final List<Sent> sent = new CopyOnWriteArrayList<>();
     final Set<String> members;
-    final List<Map<String, String>> settings = new ArrayList<>(List.of(new HashMap<>(), new HashMap<>(),
-            new HashMap<>()));
+    final List<Map<String, String>> settings = new ArrayList<>();
     final AtomicLong sequence = new AtomicLong(1_000);
     /** Members whose system-work probe reports pending work. */
     final Set<Integer> systemWorkPending = ConcurrentHashMap.newKeySet();
     /** Every native write batch the engines created, per member, in creation order. */
-    final List<List<WriteBatch>> batches = List.of(new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>(),
-            new CopyOnWriteArrayList<>());
+    final List<List<WriteBatch>> batches = new ArrayList<>();
     /** Envelopes a member relayed as they were (a stored envelope re-sent, never newly signed), per member. */
-    final List<List<AppMessage>> relayed = List.of(new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>(),
-            new CopyOnWriteArrayList<>());
+    final List<List<AppMessage>> relayed = new ArrayList<>();
+    /** Members that are stopped: nothing is delivered to them and they send nothing. */
+    final Set<Integer> down = ConcurrentHashMap.newKeySet();
+    /** When each member committed each height (nanos), for the blocks-per-minute meter. */
+    final List<Map<Long, Long>> commitNanos = new ArrayList<>();
     volatile Route dropRule = (from, to, envelope) -> false;
     /** Deliveries held back while this is true for them; {@link #releaseHeld()} delivers them in order. */
     volatile Route holdRule = (from, to, envelope) -> false;
@@ -109,28 +112,62 @@ final class EngineCluster implements AutoCloseable {
     });
     private final AtomicBoolean ticking = new AtomicBoolean();
     long blockMaxBytes;
+    /** Engines log through SLF4J instead of a mock (for diagnosis). */
+    boolean realLogs;
 
     EngineCluster(Path directory) {
+        this(directory, 3);
+    }
+
+    /** {@code size} members, sorted by key: index 0 (A) is the fixed proposer. */
+    EngineCluster(Path directory, int size) {
+        if (size < 1 || size > MAX_SIZE) {
+            throw new IllegalArgumentException("size must be 1.." + MAX_SIZE);
+        }
         this.directory = directory;
-        List<AppMessageSigner> created = List.of(signer(91), signer(92), signer(93));
+        this.size = size;
+        this.ledgers = new ArrayList<>(Arrays.asList(new AppLedgerStore[size]));
+        this.engines = new AppChainEngine[size];
+        this.pools = new AppMsgPool[size];
+        this.machines = new Machine[size];
+        List<AppMessageSigner> created = new ArrayList<>();
+        for (int member = 0; member < size; member++) {
+            created.add(signer(FIRST_SEED + member));
+        }
         signers.addAll(created.stream().sorted((left, right) -> left.publicKeyHex().compareTo(right.publicKeyHex()))
                 .toList());
         members = new HashSet<>(signers.stream().map(AppMessageSigner::publicKeyHex).toList());
-        for (int member = 0; member < 3; member++) {
+        for (int member = 0; member < size; member++) {
             machines[member] = new Machine();
+            settings.add(new HashMap<>());
+            batches.add(new CopyOnWriteArrayList<>());
+            relayed.add(new CopyOnWriteArrayList<>());
+            commitNanos.add(new ConcurrentHashMap<>());
         }
     }
 
-    /** Sets {@code key=value} on {@code on} (all three when none are named). */
+    static final int FIRST_SEED = 91;
+    static final int MAX_SIZE = 16;
+
+    /** Every member index. */
+    int[] all() {
+        int[] all = new int[size];
+        for (int member = 0; member < size; member++) {
+            all[member] = member;
+        }
+        return all;
+    }
+
+    /** Sets {@code key=value} on {@code on} (all members when none are named). */
     EngineCluster set(String key, String value, int... on) {
-        for (int member : on.length == 0 ? new int[]{A, B, C} : on) {
+        for (int member : on.length == 0 ? all() : on) {
             settings.get(member).put(key, value);
         }
         return this;
     }
 
     void start() {
-        for (int member = 0; member < 3; member++) {
+        for (int member = 0; member < size; member++) {
             openLedger(member);
             createEngine(member);
         }
@@ -160,7 +197,7 @@ final class EngineCluster implements AutoCloseable {
                     AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
                     sent(member, envelope);
                     return envelope;
-                }, mock(Logger.class), () -> {
+                }, realLogs ? org.slf4j.LoggerFactory.getLogger("engine-" + member) : mock(Logger.class), () -> {
                     WriteBatch batch = new WriteBatch();
                     batches.get(member).add(batch);
                     return batch;
@@ -170,12 +207,50 @@ final class EngineCluster implements AutoCloseable {
             relayed.get(member).add(envelope);
             deliverToOthers(member, envelope);
         });
+        engines[member].setOnBlockFinalized((block, hash) ->
+                commitNanos.get(member).putIfAbsent(block.height(), System.nanoTime()));
     }
 
     /** Stops {@code member}'s engine (its ledger stays open). */
     void stop(int member) throws Exception {
         engines[member].close();
         engines[member].closeCompletion().toCompletableFuture().get(10, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Takes {@code member} down as a crash does: from now on nothing is delivered to it or from it, its engine stops
+     * and its ledger closes. {@link #bringUp} starts it again on that ledger.
+     */
+    void takeDown(int member) throws Exception {
+        down.add(member);
+        stop(member);
+        ledgers.get(member).close();
+    }
+
+    /**
+     * Starts a member that {@link #takeDown} stopped, on its retained ledger, and catches it up from {@code source}'s
+     * certified blocks before it rejoins the network.
+     */
+    void bringUp(int member, int source) throws Exception {
+        openLedger(member);
+        createEngine(member);
+        catchUp(member, source);
+        down.remove(member);
+    }
+
+    /** Feeds {@code member} every certified block {@code source} holds above {@code member}'s tip. */
+    void catchUp(int member, int source) throws InterruptedException {
+        long target = ledgers.get(source).tipHeight();
+        long from = engines[member].tipHeight() + 1;
+        List<byte[]> blocks = new ArrayList<>();
+        for (long height = from; height <= target; height++) {
+            blocks.add(AppBlockCodec.serialize(ledgers.get(source).block(height).orElseThrow()));
+        }
+        for (int index = 0; index < blocks.size(); index += 64) {
+            engines[member].onCertifiedBlocks(blocks.subList(index, Math.min(blocks.size(), index + 64)));
+        }
+        await("member " + member + " catches up to " + target, 60_000,
+                () -> engines[member].tipHeight() >= target);
     }
 
     /** Stops {@code member} and starts a new engine on the same ledger, as a restart does. */
@@ -190,9 +265,12 @@ final class EngineCluster implements AutoCloseable {
     void startTicking(long periodMs) {
         if (ticking.compareAndSet(false, true)) {
             ticker.scheduleAtFixedRate(() -> {
-                for (AppChainEngine engine : engines) {
+                for (int member = 0; member < size; member++) {
+                    if (down.contains(member)) {
+                        continue;
+                    }
                     try {
-                        engine.proposeTick();
+                        engines[member].proposeTick();
                     } catch (RuntimeException ignored) {
                         // a stopped engine
                     }
@@ -202,6 +280,9 @@ final class EngineCluster implements AutoCloseable {
     }
 
     private void sent(int from, AppMessage envelope) {
+        if (down.contains(from)) {
+            return; // a stopped member's late send never leaves it
+        }
         AppLedgerStore ledger = ledgers.get(from);
         Sent record = new Sent(from, envelope, ledger.tipHeight(), ledger.tipHash(), System.nanoTime());
         sent.add(record);
@@ -210,8 +291,11 @@ final class EngineCluster implements AutoCloseable {
     }
 
     private void deliverToOthers(int from, AppMessage envelope) {
-        for (int to = 0; to < 3; to++) {
-            if (to == from || dropRule.test(from, to, envelope)) {
+        if (down.contains(from)) {
+            return;
+        }
+        for (int to = 0; to < size; to++) {
+            if (to == from || down.contains(to) || dropRule.test(from, to, envelope)) {
                 continue;
             }
             int receiver = to;
@@ -222,7 +306,7 @@ final class EngineCluster implements AutoCloseable {
             long delay = deliveryDelayMs;
             if (delay > 0) {
                 delivery.schedule(() -> {
-                    if (!dropRule.test(from, receiver, envelope)) {
+                    if (!down.contains(receiver) && !dropRule.test(from, receiver, envelope)) {
                         engines[receiver].onConsensusMessage(envelope);
                     }
                 }, delay, TimeUnit.MILLISECONDS);
@@ -230,6 +314,24 @@ final class EngineCluster implements AutoCloseable {
             }
             engines[receiver].onConsensusMessage(envelope);
         }
+    }
+
+    /**
+     * Blocks per minute that {@code member} committed between the commits of heights {@code fromHeight} and
+     * {@code toHeight}: {@code (toHeight - fromHeight)} blocks over the time between those two commits.
+     */
+    double blocksPerMinute(int member, long fromHeight, long toHeight) {
+        Long start = commitNanos.get(member).get(fromHeight);
+        Long end = commitNanos.get(member).get(toHeight);
+        if (start == null || end == null || toHeight <= fromHeight) {
+            throw new IllegalArgumentException("no commits recorded for " + fromHeight + ".." + toHeight);
+        }
+        return (toHeight - fromHeight) * 60_000_000_000.0 / Math.max(1, end - start);
+    }
+
+    /** The members that are up. */
+    int[] upMembers() {
+        return Arrays.stream(all()).filter(member -> !down.contains(member)).toArray();
     }
 
     void releaseHeld() {
@@ -247,10 +349,25 @@ final class EngineCluster implements AutoCloseable {
     /** Adds {@code count} messages from A to every member's pool, numbered from {@code first}. */
     void fill(int first, int count) {
         for (int index = first; index < first + count; index++) {
-            AppMessage message = signed(signers.get(A), "orders", ("m" + index).getBytes(StandardCharsets.UTF_8),
-                    index, fillExpiresAt);
+            AppMessage message = message(index);
             for (AppMsgPool pool : pools) {
                 pool.add(message);
+            }
+        }
+    }
+
+    /** The message {@link #fill} makes for {@code index}. */
+    AppMessage message(int index) {
+        return signed(signers.get(A), "orders", ("m" + index).getBytes(StandardCharsets.UTF_8), index,
+                fillExpiresAt);
+    }
+
+    /** Adds {@code count} messages, numbered from {@code first}, to the pools of {@code on} only. */
+    void fillOnly(int first, int count, int... on) {
+        for (int index = first; index < first + count; index++) {
+            AppMessage message = message(index);
+            for (int member : on) {
+                pools[member].add(message);
             }
         }
     }
@@ -305,7 +422,7 @@ final class EngineCluster implements AutoCloseable {
     }
 
     void awaitAll(String what, long height) throws InterruptedException {
-        await(what, () -> Arrays.stream(engines).allMatch(engine -> engine.tipHeight() >= height));
+        await(what, () -> Arrays.stream(upMembers()).allMatch(member -> engines[member].tipHeight() >= height));
     }
 
     /**
@@ -313,19 +430,21 @@ final class EngineCluster implements AutoCloseable {
      * is empty and every tip is equal.
      */
     void sameChain() throws InterruptedException {
+        int reference = upMembers()[0];
         await("the cluster drains its pools and agrees on a tip", 30_000, () -> {
-            long first = engines[A].tipHeight();
-            return Arrays.stream(pools).allMatch(pool -> pool.size() == 0)
-                    && Arrays.stream(engines).allMatch(engine -> engine.tipHeight() == first);
+            long first = engines[reference].tipHeight();
+            return Arrays.stream(upMembers()).allMatch(member -> pools[member].size() == 0
+                    && engines[member].tipHeight() == first);
         });
-        long tip = ledgers.get(A).tipHeight();
-        for (int member = 1; member < 3; member++) {
+        AppLedgerStore expected = ledgers.get(reference);
+        long tip = expected.tipHeight();
+        for (int member : upMembers()) {
             assertThat(ledgers.get(member).tipHeight()).as("tip of %d", member).isEqualTo(tip);
-            assertThat(ledgers.get(member).tipHash()).as("tip hash of %d", member).isEqualTo(ledgers.get(A).tipHash());
-            assertThat(ledgers.get(member).stateRoot()).isEqualTo(ledgers.get(A).stateRoot());
+            assertThat(ledgers.get(member).tipHash()).as("tip hash of %d", member).isEqualTo(expected.tipHash());
+            assertThat(ledgers.get(member).stateRoot()).isEqualTo(expected.stateRoot());
             for (long height = 1; height <= tip; height++) {
                 assertThat(AppBlockCodec.blockHash(ledgers.get(member).block(height).orElseThrow()))
-                        .isEqualTo(AppBlockCodec.blockHash(ledgers.get(A).block(height).orElseThrow()));
+                        .isEqualTo(AppBlockCodec.blockHash(expected.block(height).orElseThrow()));
             }
         }
     }
@@ -367,7 +486,7 @@ final class EngineCluster implements AutoCloseable {
 
     /** Every native write batch any engine created is closed (after the engines stopped). */
     void assertEveryBatchClosed() {
-        for (int member = 0; member < 3; member++) {
+        for (int member = 0; member < size; member++) {
             assertThat(batches.get(member)).as("open write batches of %d", member)
                     .noneMatch(WriteBatch::isOwningHandle);
         }
@@ -384,14 +503,16 @@ final class EngineCluster implements AutoCloseable {
     public void close() throws Exception {
         ticker.shutdownNow();
         delivery.shutdownNow();
-        for (AppChainEngine engine : engines) {
-            if (engine != null) {
+        for (int member = 0; member < size; member++) {
+            AppChainEngine engine = engines[member];
+            if (engine != null && !down.contains(member)) {
                 engine.close();
                 engine.closeCompletion().toCompletableFuture().get(10, TimeUnit.SECONDS);
             }
         }
-        for (AppLedgerStore ledger : ledgers) {
-            if (ledger != null) {
+        for (int member = 0; member < size; member++) {
+            AppLedgerStore ledger = ledgers.get(member);
+            if (ledger != null && !down.contains(member)) {
                 ledger.close();
             }
         }
@@ -437,7 +558,7 @@ final class EngineCluster implements AutoCloseable {
     }
 
     static int seedOf(AppMessageSigner signer) {
-        for (int fill = 91; fill <= 93; fill++) {
+        for (int fill = FIRST_SEED; fill < FIRST_SEED + MAX_SIZE; fill++) {
             if (signer(fill).publicKeyHex().equals(signer.publicKeyHex())) {
                 return fill;
             }
