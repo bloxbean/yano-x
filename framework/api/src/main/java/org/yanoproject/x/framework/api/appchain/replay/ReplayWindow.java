@@ -264,6 +264,9 @@ public final class ReplayWindow {
                     break;
                 }
                 List<byte[]> ids = bucket.ids();
+                if (offset >= ids.size()) {
+                    throw new IllegalStateException("replay window meta offset is past its bucket");
+                }
                 while (offset < ids.size() && markersDeleted < budget) {
                     state.delete(markerKey(ids.get((int) offset)));
                     offset++;

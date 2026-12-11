@@ -217,13 +217,20 @@ class ReplayWindowTest {
     }
 
     @Test
-    void aMissingBucketIsAnError() {
+    void inconsistentWindowStateIsAnError() {
         MemoryStore state = new MemoryStore();
         insertBlock(window, state, 1_000, List.of(id(1)), 2_000);
         state.delete(window.bucketKey(0));
         assertThatThrownBy(() -> window.open(state, 3_000).close())
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("bucket is missing");
+
+        MemoryStore offsetPastBucket = new MemoryStore();
+        insertBlock(window, offsetPastBucket, 1_000, List.of(id(1)), 2_000);
+        offsetPastBucket.put(window.metaKey(), HEX.parseHex("83000101"));
+        assertThatThrownBy(() -> window.open(offsetPastBucket, 3_000).close())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("offset is past its bucket");
     }
 
     /**
