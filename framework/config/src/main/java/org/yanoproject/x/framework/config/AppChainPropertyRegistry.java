@@ -344,6 +344,10 @@ public final class AppChainPropertyRegistry {
                 PropertyType.INTEGER, "0", PropertyScope.CONSENSUS_SHARED,
                 ChangePolicy.NEW_CHAIN_REQUIRED, true,
                 "Minimum stable L1 depth referenced by app blocks"));
+        definitions.add(plain(AppChainPropertyKeys.L1_EPOCH_STABILITY_DEPTH,
+                PropertyType.INTEGER, null, PropertyScope.CONSENSUS_SHARED,
+                ChangePolicy.NEW_CHAIN_REQUIRED, true,
+                "Stable L1 depth for epoch observations (unset: l1.stability-depth)"));
         definitions.add(plain(AppChainPropertyKeys.WEBHOOKS, PropertyType.STRING_LIST, null,
                 PropertyScope.INFRASTRUCTURE, ChangePolicy.RESTART_REQUIRED, true,
                 "Finalized-block webhook sink URLs"));
