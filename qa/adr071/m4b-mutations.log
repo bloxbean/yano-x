@@ -1,0 +1,12 @@
+M1   BindingReceiptV1.java:35  receipt cap one byte above the outcome body cap  KILLED  [:composition:runtime:test --tests *EventBindingWorkflowTest]
+M2   BindingReceiptV1.java:35  receipt cap left at 65,536  KILLED  [:composition:runtime:test --tests *EventBindingWorkflowTest]
+M3   BindingReceiptV1.java:42  condition bound 119 (worst compacted failed step no longer fits)  KILLED  [:composition:runtime:test --tests *BindingReceiptCompactionTest]
+M4   EventBindingWorkflow.java:628  binding receipt not emitted as an outcome record  KILLED  [:composition:runtime:test --tests *EventBindingWorkflowTest]
+M5   EventBindingWorkflow.java:628  binding receipt written to workflow state instead of emitted  KILLED  [:composition:runtime:test --tests *EventBindingWorkflowTest]
+M6   EventBindingWorkflow.java:628  binding receipt emitted under the component source  KILLED  [:composition:runtime:test --tests *EventBindingWorkflowTest]
+M7   GovernedRoleApprovalWorkflow.java:122  governed role approval result not emitted  KILLED  [:state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+M8   DomainActorRegistryComponent.java:185  actor registry governance result not emitted  KILLED  [:state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+M9   EventBindingWorkflow.java:288  after-commit entry left in its queue after its cascade  KILLED  [:composition:runtime:test --tests *AfterCommitDrainTest]
+M10  EventBindingWorkflow.java:625  binding cascade claims its source id again  KILLED  [:composition:runtime:test --tests *AfterCommitDrainTest :composition:runtime:test --tests *EventBindingWorkflowTest]
+
+10 of 10 mutations killed by their tests
