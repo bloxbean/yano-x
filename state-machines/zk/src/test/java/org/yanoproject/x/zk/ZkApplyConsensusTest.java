@@ -11,7 +11,6 @@ import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
-import org.yanoproject.x.framework.api.appchain.transition.FinalizedMessageIndex;
 import org.zeroj.bbs.BbsKeyPair;
 import org.zeroj.verifier.core.VerifierRegistry;
 

@@ -3,12 +3,15 @@ package org.yanoproject.x.zk;
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
+import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
-import org.yanoproject.x.framework.api.appchain.transition.FinalizedMessageIndex;
+import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionContext;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionPlans;
+
+import java.util.List;
 
 /**
  * E7.1 ZK admission/consensus gate (ADR app-layer/006). Each message body is an
@@ -16,8 +19,10 @@ import org.yanoproject.x.framework.api.appchain.transition.TransitionPlans;
  * <em>every</em> member (deterministic — identical proof + VK yields the same
  * result), so verification is enforced by consensus, not merely at the
  * proposer's mempool. {@link #validate} is a proposer-side fast-fail only.
- * Verified messages are recorded ordered-log style, so each is provable against
- * the anchored root.
+ * Verified messages are recorded in ZkGate's private {@link FinalizedMessageIndex}
+ * (one key per message, typed subject {@code finalized-message-v1}), so each is
+ * provable against the anchored root. ADR-071 D4 removed that index from the
+ * framework; this experimental machine keeps it, with its per-message growth.
  * <p>
  * The private predicate ("amount ≤ limit", "age ≥ 18", "KYC holds") lives
  * entirely in the proof — the chain and the other members never see the
@@ -38,6 +43,21 @@ public final class ZkGateStateMachine implements AppStateMachine {
     @Override
     public String id() {
         return ID;
+    }
+
+    @Override
+    public AppCapabilityManifest capabilityManifest() {
+        return AppCapabilityManifest.builder(ID, "1.0.0")
+                .proofSubject(new AppCapabilityManifest.ProofSubject(
+                        FinalizedMessageProofSubjectProvider.SUBJECT_ID, 1, "",
+                        FinalizedMessageIndex.LOGICAL_NAMESPACE, "state-proof",
+                        FinalizedMessageProofSubjectProvider.DESCRIPTOR.descriptorDigest()))
+                .build();
+    }
+
+    @Override
+    public List<ProofSubjectProvider> proofSubjectProviders() {
+        return List.of(new FinalizedMessageProofSubjectProvider());
     }
 
     @Override

@@ -1,4 +1,4 @@
-package org.yanoproject.x.framework.api.appchain.transition;
+package org.yanoproject.x.zk;
 
 import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
 import org.yanoproject.x.framework.api.appchain.proof.ProofLabVocabulary;
@@ -9,10 +9,10 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
-/** Released typed contract for the optional finalized-message-v1 fast path. */
-public final class FinalizedMessageProofSubjectProvider implements ProofSubjectProvider {
-    public static final String SUBJECT_ID = "finalized-message-v1";
-    public static final ProofSubjectDescriptorV1 DESCRIPTOR = new ProofSubjectDescriptorV1(
+/** ZkGate's typed proof subject over its private {@link FinalizedMessageIndex} record (ADR-071 D4). */
+final class FinalizedMessageProofSubjectProvider implements ProofSubjectProvider {
+    static final String SUBJECT_ID = "finalized-message-v1";
+    static final ProofSubjectDescriptorV1 DESCRIPTOR = new ProofSubjectDescriptorV1(
             1, SUBJECT_ID, 1, "", "Finalized message record",
             "The authenticated block position, topic, and sender recorded for a message.", "",
             ProofLabVocabulary.StorageScope.PRIMARY_STATE,
