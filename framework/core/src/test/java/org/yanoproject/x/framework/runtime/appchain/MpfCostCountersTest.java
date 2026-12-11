@@ -54,6 +54,12 @@ class MpfCostCountersTest {
             // Nothing pending: a second root read flushes nothing.
             candidate.stateRoot();
             assertThat(cost.snapshot().flushes()).isEqualTo(1);
+            // A parallel executor's frozen reader counts its trie reads too; a read of a block write does not.
+            var frozen = candidate.concurrentReader().orElseThrow();
+            assertThat(frozen.get(bytes("key-7"))).isPresent();
+            assertThat(cost.snapshot().stateReads()).isEqualTo(1);
+            assertThat(frozen.get(bytes("absent-too"))).isEmpty();
+            assertThat(cost.snapshot().stateReads()).isEqualTo(2);
             candidate.discard();
         }
     }
