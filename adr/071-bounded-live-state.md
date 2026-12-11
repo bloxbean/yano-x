@@ -763,11 +763,13 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
 ## 12. Risks
 
 - **E1 rejects honest messages** if a client's TTL choice is at the edge. Mitigation: ingress already refuses
-  `expiresAt` beyond the TTL bound; M3a adds an admission refusal of `expiresAt < ts(tip)`, so a client learns at
-  submission. E1's upper bound is relative to the block timestamp, so a message stamped at exactly
-  `now + max-ttl-seconds` by a node whose clock leads the proposer's could exceed it; the default TTL (600 s,
-  `AppChainConfig.java:79`) is far below the 3,600 s bound, and M3a makes ingress cap at the bound minus
-  `maxForwardSkewMs`. T7.
+  `expiresAt` beyond the TTL bound; M3a adds an admission refusal of `expiresAt < ts(tip)`, for peer envelopes and
+  local submissions alike, so a client learns at submission. E1's upper bound is relative to the block timestamp,
+  so a message stamped at exactly `now + max-ttl-seconds` by a node whose clock leads the proposer's could exceed
+  it. M3a therefore stamps every local TTL (submissions, consensus, observations, anchors) at most
+  `max-ttl-seconds` less `maxForwardSkewMs` in whole seconds, and `default-ttl-seconds` may not exceed the bound.
+  There is no separate ingress cap: a peer envelope stamped beyond a candidate's bound stays pooled, takes no
+  block slot, and is carried once a block's time admits it. T7.
 - **Sweep backlog under sustained overload.** The budget is twice the ids inserted, so the backlog drains; replay
   safety never depends on the sweep (I5). T17, T24.
 - **Losing history if no archive exists.** Bodies and old trie versions outside every node's window are gone. Operator
@@ -888,3 +890,5 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   - Notation lines wrapped to 120 characters.
 - **r4.1** (2026-12-12; text alignment with M2, after acceptance): D4 and §6 say the ordered log writes no state; the
   tip key goes with the per-message records.
+- **r4.2** (2026-12-12; text alignment with M3a, after acceptance): §12 describes the local stamping headroom
+  (`max-ttl-seconds` less the forward skew) and drops the separate ingress cap.
