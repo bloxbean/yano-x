@@ -114,8 +114,11 @@ final class SharedAppPeerLink implements AppPeerLink {
                 return;
             }
             // ADR-060 D2: a consensus or anchor envelope bypasses the FIFO into the shared agent's priority lane while
-            // the session is up; it waits in the FIFO only for the grace window or the fallback.
-            if (AppChainSystemTopics.isPriorityDiffusion(message.getTopic()) && transport.isUp(endpointKey)
+            // the session is up; it waits in the FIFO only for the grace window or the fallback. With priority
+            // envelopes still queued (from a down session), it is appended instead, so the pump keeps them oldest
+            // first.
+            if (AppChainSystemTopics.isPriorityDiffusion(message.getTopic()) && queuedPriority == 0
+                    && transport.isUp(endpointKey)
                     && transport.enqueue(endpointKey, message) != AgentOffer.Result.RETRY) {
                 return;
             }
