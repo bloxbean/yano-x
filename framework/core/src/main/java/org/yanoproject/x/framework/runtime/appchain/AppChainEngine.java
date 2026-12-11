@@ -2318,6 +2318,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (rebuilt != null && rebuilt.height == block.height() && Arrays.equals(rebuilt.blockHash, blockHash)) {
                 compactMetrics.prepared(block.height(), System.nanoTime() - rebuilt.arrivedNanos);
             }
+            replayEarlyVotes(blockHash);
             maybePrepare();
         } catch (Throwable failure) {
             if (pendingRound == round) {
@@ -2712,13 +2713,42 @@ public final class AppChainEngine implements AutoCloseable {
         }
         early.addAll(round.earlyCommits.values());
         dropEarlyVotes(round);
+        earlyVoteReplay = early.isEmpty() ? null : new EarlyVoteReplay(blockHash, early);
+    }
+
+    /** ADR-070 D4: early votes for the round that just opened, drained once its own prepare is durable. */
+    private record EarlyVoteReplay(byte[] blockHash, List<AppMessage> votes) {
+    }
+
+    /** Engine thread: set when a round opens on a rebuilt block; drained by {@link #replayEarlyVotes}. */
+    private EarlyVoteReplay earlyVoteReplay;
+
+    /**
+     * D4: right after this member's prepare for {@code blockHash} is durable and sent, its buffered early votes go
+     * through the unchanged handlers synchronously, in order (prepares, the prepared certificate, commits), so a live
+     * commit can never overtake a buffered certificate.
+     */
+    private void replayEarlyVotes(byte[] blockHash) {
+        EarlyVoteReplay replay = earlyVoteReplay;
+        earlyVoteReplay = null;
+        if (replay == null || !Arrays.equals(replay.blockHash(), blockHash)) {
+            return;
+        }
         int replayed = 0;
-        for (AppMessage vote : early) {
+        for (AppMessage vote : replay.votes()) {
             try {
-                executor.execute(() -> doHandleConsensusMessage(vote));
+                switch (vote.getTopic()) {
+                    case ConsensusCodec.TOPIC_PREPARE -> handlePrepare(vote);
+                    case ConsensusCodec.TOPIC_PREPARED -> handlePrepared(vote);
+                    case ConsensusCodec.TOPIC_COMMIT -> handleCommit(vote);
+                    default -> {
+                        continue;
+                    }
+                }
                 replayed++;
-            } catch (RejectedExecutionException closing) {
-                break; // the engine is stopping
+            } catch (RuntimeException failure) {
+                log.warn("Replaying an early {} at height {} failed (errorType={})", vote.getTopic(),
+                        ledger.tipHeight() + 1, callbackFailureType(failure));
             }
         }
         compactMetrics.earlyVotesReplayed(replayed);
@@ -2732,8 +2762,8 @@ public final class AppChainEngine implements AutoCloseable {
     private void bufferEarlyVote(AppMessage envelope, CertifiedConsensusCodec.Vote vote) {
         CompactRound round = compactRound;
         if (round == null || round.state == CompactState.REJECTED || envelope.getSender() == null
-                || vote.height() != round.height || vote.height() != ledger.tipHeight() + 1
-                || !Arrays.equals(vote.blockHash(), round.blockHash)) {
+                || vote.height() != round.height || vote.view() != round.view
+                || vote.height() != ledger.tipHeight() + 1 || !Arrays.equals(vote.blockHash(), round.blockHash)) {
             return;
         }
         String voter = HexUtil.encodeHexString(envelope.getSender()).toLowerCase(Locale.ROOT);
@@ -2758,7 +2788,7 @@ public final class AppChainEngine implements AutoCloseable {
         }
         CertifiedConsensusCodec.QuorumCertificate qc = CertifiedConsensusCodec.decodeQc(envelope.getBody());
         if (qc.phase() == CertifiedConsensusCodec.Phase.PREPARE && qc.height() == round.height
-                && qc.height() == ledger.tipHeight() + 1 && Arrays.equals(qc.blockHash(), round.blockHash)) {
+                && qc.view() == round.view && qc.height() == ledger.tipHeight() + 1 && Arrays.equals(qc.blockHash(), round.blockHash)) {
             round.earlyPrepared = envelope;
             compactMetrics.earlyVoteBuffered();
         }
