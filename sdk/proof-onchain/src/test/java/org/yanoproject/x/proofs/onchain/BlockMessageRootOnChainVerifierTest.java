@@ -36,7 +36,7 @@ class BlockMessageRootOnChainVerifierTest extends ContractTest {
         byte[] key = FinalizedBlockMessageRootIndex.blockKey(9);
         byte[] value = entry(messageId, 1);
         byte[] root = singleLeafRoot(key, value);
-        var proof = new BlockMessageRootOnChainVerifier.EntryProof(value, leafSuffix(key), JulcList.empty());
+        var proof = new BlockEntryOnChainLib.EntryProof(value, leafSuffix(key), JulcList.empty());
         var claim = new BlockMessageRootOnChainVerifier.Claim(proof, BigInteger.valueOf(9), messageId,
                 BigInteger.ZERO, JulcList.empty());
 
@@ -126,7 +126,7 @@ class BlockMessageRootOnChainVerifierTest extends ContractTest {
         for (byte[] key : List.of(FinalizedBlockMessageRootIndex.blockKey(10), filled(8),
                 "~ox/root/".getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
             byte[] root = singleLeafRoot(key, value);
-            var proof = new BlockMessageRootOnChainVerifier.EntryProof(value, leafSuffix(key), JulcList.empty());
+            var proof = new BlockEntryOnChainLib.EntryProof(value, leafSuffix(key), JulcList.empty());
             var claim = new BlockMessageRootOnChainVerifier.Claim(proof, BigInteger.valueOf(9), messageId,
                     BigInteger.ZERO, JulcList.empty());
             assertThat(BlockMessageRootOnChainVerifier.verifyAtRoot(claim, root)).isFalse();

@@ -127,6 +127,27 @@ The export endpoint verifies native MPF before normalization and labels output
 `NOT_YET_EXECUTED_ON_CHAIN`; transaction construction and evaluation must still enforce the target
 network's current size/CPU/memory limits.
 
+Two more on-chain libraries read the same entry, through the same anchor check
+(`MpfAnchorLib.acceptedAnchorState`, v1 and v2 anchor datums):
+
+- `BlockOutcomeOnChainVerifier` proves an application outcome. The claim carries the entry proof, the
+  height, and the record's fields (`ordinal`, `source`, `lookupKey`, `body`) with its list path, one
+  `[side, sibling]` step per level (0 left, 1 right, 2 pass-through with an empty sibling). The script
+  encodes the canonical `OutcomeRecordV1` itself, folds the path with the outcome list rule (an odd last
+  node passes through), binds the root to the domain `yano:ox:list-root:v1` and to the entry's
+  `outcomeCount`, and compares it with the entry's `outcomesRoot`. The calling validator compares
+  `source` and `lookupKey` with its parameters; `BlockOutcomeAnchorValidator` fixes both as parameters.
+- `HistoricalStateOnChainVerifier` proves a key's value, or its absence, at a past height H: the MPF
+  inclusion of `entry(H+1)` under the anchored root gives `parentStateRoot = stateRoot(H)`, and a second
+  MPF proof checks the key under that root. Generate the `entry(H+1)` path from the anchored height's
+  trie version, not from the tip: a path generated at the tip folds to the tip's root.
+  `HistoricalStateAnchorValidator` fixes the state key as a parameter.
+
+Measured through the reference validators against a 20,000-account state (12-level message and outcome
+paths), each verifier uses about 4% of the transaction CPU limit and 9–10% of its memory limit
+(`EntryVerifierBudgetTest`). An outcome body of the full 16,384 bytes fits the execution units but not the
+16,384-byte transaction size, so a validator that acts on such a record needs a smaller body.
+
 ## Presenter scenarios
 
 1. Prove a finalized message and point out inclusion, signed finality, state-root binding, anchor

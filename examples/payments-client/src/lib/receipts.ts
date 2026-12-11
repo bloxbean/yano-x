@@ -234,7 +234,8 @@ export function anchorDatumRoot(datumHex: string, pins: AnchorPins): { height: b
     const genesis = bytes(2);
     const stateRoot = bytes(8);
     if (!chainId || !genesis || !stateRoot || stateRoot.length !== 32 || fields[6]?.kind !== 'uint') return null;
-    if (new TextDecoder().decode(chainId) !== pins.chainId || toHex(genesis) !== pins.genesisId) return null;
+    if (new TextDecoder('utf-8', { ignoreBOM: true }).decode(chainId) !== pins.chainId
+      || toHex(genesis) !== pins.genesisId) return null;
     return { height: (fields[6] as { value: bigint }).value, stateRoot: toHex(stateRoot) };
   } catch {
     return null;
