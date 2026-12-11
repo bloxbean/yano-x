@@ -62,6 +62,41 @@ class AppChainProofResourceTest {
     }
 
     @Test
+    void statusCommitmentViewKeepsTheMpfNodeCacheCounters() {
+        StateCommitmentIdentity identity = StateCommitmentIdentity.explicit(
+                StateCommitmentProfiles.MPF, filled(0x22, 32));
+        byte[] root = filled(0x41, 32);
+        Map<String, Object> nodeCache = Map.of("enabled", true, "maxBytes", 268_435_456L,
+                "bytes", 4_096L, "entries", 12L, "hits", 90L, "misses", 10L, "hitRate", 0.9d,
+                "evictions", 3L, "admitted", 15L, "clears", 0L);
+        AppChainGateway gateway = (AppChainGateway) Proxy.newProxyInstance(
+                AppChainGateway.class.getClassLoader(),
+                new Class<?>[]{AppChainGateway.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "status" -> Map.of("stateCommitment",
+                            Map.of("profile", "mpf-blake2b256-v1", "mpfNodeCache", nodeCache));
+                    case "stateCommitmentIdentity" -> Optional.of(identity);
+                    case "tipHeight" -> 7L;
+                    case "stateRoot" -> root;
+                    case "oldestProvableHeight" -> 3L;
+                    case "toString" -> "node-cache-status-gateway";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == arguments[0];
+                    default -> defaultValue(method.getReturnType());
+                });
+
+        Map<?, ?> status = (Map<?, ?>) new AppChainResource.ChainScopedResource(gateway)
+                .status().getEntity();
+        Map<?, ?> commitment = (Map<?, ?>) status.get("stateCommitment");
+        assertEquals("mpf-blake2b256-v1", commitment.get("profile"));
+        assertEquals(7L, commitment.get("version"));
+        assertEquals(HexUtil.encodeHexString(root), commitment.get("stateRoot"));
+        assertEquals(3L, commitment.get("oldestProvableHeight"));
+        assertEquals(HexUtil.encodeHexString(identity.digest()), commitment.get("generationId"));
+        assertEquals(nodeCache, commitment.get("mpfNodeCache"));
+    }
+
+    @Test
     void profileTaggedProofBindsCommitmentBlockCertificateAndOperationsViews() {
         byte[] root = filled(0x41, 32);
         byte[] key = new byte[]{0x0a};

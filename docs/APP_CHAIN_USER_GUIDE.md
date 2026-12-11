@@ -1029,7 +1029,7 @@ Flat (single-chain) keys. The same suffixes apply per chain under
 | `membership.anchor-handoff-gate` | — | Id of the registered `membership-handoff-gate` contribution that finalizes handoffs; required with `membership.anchor-handoff: true`, rejected without it; consensus profile. Keys starting `membership.anchor` / `membership.handoff` must be one of these two exactly |
 | `block-time.max-backward-skew-ms` | `0` (off) | Opt-in: voters refuse a fresh proposal more than this many ms behind their clock (consensus profile); 0 or 1000..600000 |
 | `state.proof-pruning.l1-stable-anchor-floor` | `false` | Keep proofs from the latest L1-stable anchor height when pruning |
-| `state.mpf-node-cache.max-bytes` | 256 MiB, or an eighth of the JVM heap if that is less | Node-local, per chain: memory for committed MPF trie nodes kept across blocks, so state reads skip the store; each chain on the node has its own budget. An explicit value is used as given; `0` disables. Changes only speed, never a root, proof or read; in no digest. `stateCommitment.mpfNodeCache.maxBytes` in the status shows the bound in effect |
+| `state.mpf-node-cache.max-bytes` | 256 MiB, or an eighth of the JVM heap if that is less | Node-local, per chain: memory for committed MPF trie nodes kept across blocks, so state reads skip the store; each chain on the node has its own budget. An explicit value is used as given; `0` disables. Changes only speed, never a root, proof or read; in no digest. `stateCommitment.mpfNodeCache` in the chain status shows the bound in effect (`maxBytes`), the heap it holds (`bytes`) and, since the store opened, node reads answered from it (`hits`), read from the store (`misses`), `hitRate`, and nodes dropped to stay in the bound (`evictions`); also as `yano_appchain_mpf_node_cache_*` metrics (§14.4). A low hit rate on a large state, with `bytes` at `maxBytes` and `evictions` rising, suggests raising the bound if heap allows |
 | `observers.<id>.type` | — | L1 observer instance (§5.5): `address-deposit`, `metadata-label`, or a plugin provider id. Further `observers.<id>.*` keys are provider settings (e.g. `address`, `label`). Must be identical on all members; requires `l1.stability-depth > 0` |
 | `observation.l1-network-genesis-id` | — | Required when any block or epoch observer is configured: 32-byte L1 network genesis identity as 64 lowercase hex characters. Use the SHA-256 of the exact Shelley genesis file and configure the same value on every member (§5.5) |
 | `anchor.validity-slots` | `7200` | Anchor tx TTL = current L1 slot + this; a resubmitted anchor can never race a late-landing original |
@@ -1501,6 +1501,17 @@ Standard Quarkus Prometheus endpoint `/q/metrics`, per-chain `chain` tag:
 `yano_appchain_blocks_finalized_total`,
 `yano_appchain_messages_finalized_total` (counters),
 `yano_appchain_block_interval` (timer).
+
+Chains on the MPF state backend add the node-local MPF node cache
+(`state.mpf-node-cache.max-bytes`, §7): `yano_appchain_mpf_node_cache_hits_total`,
+`yano_appchain_mpf_node_cache_misses_total` and
+`yano_appchain_mpf_node_cache_evictions_total` (counters since the state store
+opened), and `yano_appchain_mpf_node_cache_bytes` and
+`yano_appchain_mpf_node_cache_max_bytes` (gauges). Use them to size the cache:
+the hit rate is `hits / (hits + misses)`. A low hit rate on a large state, with
+`bytes` at `max_bytes` and evictions rising, means the working set does not fit;
+raise the bound if the heap allows. The default is 256 MiB, or an eighth of the
+heap if less, so a 2 GB heap gets the full 256 MiB.
 
 Effects add `yano_appchain_effects_open`, `queue_depth`, `in_flight`,
 `runtime_status{status}`, `result_backlog`,

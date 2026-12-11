@@ -3,6 +3,7 @@ package org.yanoproject.x.framework.rest;
 import org.yanoproject.x.framework.api.appchain.AppChainGateway;
 import org.yanoproject.x.framework.api.appchain.AppChainGateways;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
+import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfile;
 import org.yanoproject.x.framework.config.AppChainPropertyKeys;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.FunctionCounter;
@@ -41,6 +42,12 @@ import java.util.concurrent.TimeUnit;
  *   yano_appchain_state_version{chain,profile,backend} gauge
  *   yano_appchain_state_root_word{chain,profile,backend,word} gauge (8 x u32)
  *   yano_appchain_state_oldest_provable_height{chain,profile,backend} gauge
+ *   yano_appchain_mpf_node_cache_hits_total{chain}      function counter (MPF backend only; node-local,
+ *                                                      since the state store opened)
+ *   yano_appchain_mpf_node_cache_misses_total{chain}    function counter
+ *   yano_appchain_mpf_node_cache_evictions_total{chain} function counter
+ *   yano_appchain_mpf_node_cache_bytes{chain}           gauge (estimated heap held by cached nodes)
+ *   yano_appchain_mpf_node_cache_max_bytes{chain}       gauge (state.mpf-node-cache.max-bytes; 0 = disabled)
  *   yano_appchain_pool_size{chain}           gauge
  *   yano_appchain_peers_connected{chain}     gauge
  *   yano_appchain_stalled{chain}             gauge (0/1 — peer ahead, no progress)
@@ -183,8 +190,12 @@ public class AppChainMetrics {
         EffectStatsSnapshot effectSnapshot = new EffectStatsSnapshot(chain, gateway);
         effectSnapshots.add(effectSnapshot); // Micrometer also holds these weakly
 
-        stateIdentity(gateway).ifPresent(identity ->
-                registerStateCommitmentMetrics(chain, gateway, identity));
+        stateIdentity(gateway).ifPresent(identity -> {
+            registerStateCommitmentMetrics(chain, gateway, identity);
+            if (identity.profile().backendFamily() == StateCommitmentProfile.BackendFamily.MPF) {
+                registerMpfNodeCacheMetrics(chain, new MpfNodeCacheReading(snapshot));
+            }
+        });
 
         Gauge.builder("yano.appchain.tip.height", gateway, g -> (double) g.tipHeight())
                 .tag("chain", chain)
@@ -354,6 +365,35 @@ public class AppChainMetrics {
                     .description("Big-endian unsigned 32-bit word of the current state root")
                     .register(registry);
         }
+    }
+
+    /**
+     * The MPF node cache's counters from {@code status().stateCommitment.mpfNodeCache}, for cache sizing. Node-local
+     * values: they count reads on this node since its state store opened.
+     */
+    private void registerMpfNodeCacheMetrics(String chain, MpfNodeCacheReading cache) {
+        FunctionCounter.builder("yano.appchain.mpf.node.cache.hits", cache, c -> c.number("hits"))
+                .tag("chain", chain)
+                .description("MPF trie node reads answered by the node cache")
+                .register(registry);
+        FunctionCounter.builder("yano.appchain.mpf.node.cache.misses", cache, c -> c.number("misses"))
+                .tag("chain", chain)
+                .description("MPF trie node reads that went to the state store")
+                .register(registry);
+        FunctionCounter.builder("yano.appchain.mpf.node.cache.evictions", cache, c -> c.number("evictions"))
+                .tag("chain", chain)
+                .description("MPF trie nodes evicted from the node cache to stay within its bound")
+                .register(registry);
+        Gauge.builder("yano.appchain.mpf.node.cache.bytes", cache, c -> c.number("bytes"))
+                .tag("chain", chain)
+                .baseUnit("bytes")
+                .description("Estimated heap held by the MPF node cache")
+                .register(registry);
+        Gauge.builder("yano.appchain.mpf.node.cache.max.bytes", cache, c -> c.number("maxBytes"))
+                .tag("chain", chain)
+                .baseUnit("bytes")
+                .description("MPF node cache bound (state.mpf-node-cache.max-bytes); 0 when disabled")
+                .register(registry);
     }
 
     private static Optional<StateCommitmentIdentity> stateIdentity(AppChainGateway gateway) {
@@ -538,6 +578,27 @@ public class AppChainMetrics {
             } catch (RuntimeException unavailable) {
                 return 0d;
             }
+        }
+    }
+
+    /**
+     * The status's {@code stateCommitment.mpfNodeCache} section. A status read without it (a failed read, or a
+     * ledger not open yet) keeps the last values, so a counter never dips to zero and back.
+     */
+    private static final class MpfNodeCacheReading {
+        private final StatusSnapshot status;
+        private volatile Map<?, ?> last = Map.of();
+
+        private MpfNodeCacheReading(StatusSnapshot status) {
+            this.status = status;
+        }
+
+        double number(String key) {
+            if (status.get().get("stateCommitment") instanceof Map<?, ?> commitment
+                    && commitment.get("mpfNodeCache") instanceof Map<?, ?> cache) {
+                last = cache;
+            }
+            return last.get(key) instanceof Number n ? n.doubleValue() : 0d;
         }
     }
 
