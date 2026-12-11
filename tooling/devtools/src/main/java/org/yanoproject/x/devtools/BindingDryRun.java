@@ -7,6 +7,7 @@ import org.yanoproject.x.composite.contracts.BindingCbor;
 import org.yanoproject.x.composite.contracts.BindingReceiptV1;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
 import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile;
 import org.yanoproject.x.framework.api.appchain.AppChainInfo;
 import org.yanoproject.x.framework.api.appchain.AppQueryContext;
@@ -136,7 +137,9 @@ final class BindingDryRun {
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, context.chainId(), fixture.height(),
                 new byte[32], 0, new byte[0], fixture.timestamp(), new byte[32], new byte[32], messages,
                 hex(member, 32, 32), FinalityCert.empty());
-        machine.apply(AppBlockExecutionContext.fromValidatedBlock(block), state, emitter);
+        // ADR-071 D2: components emit outcome records (authenticated-map receipts); collect them as the runtime would.
+        machine.apply(AppBlockExecutionContext.fromValidatedBlock(block)
+                .withOutcomes(new OutcomeBuffer(fixture.height()), machine.id()), state, emitter);
         List<Map<String, Object>> receipts = new ArrayList<>();
         AppQueryContext query = new AppQueryContext() {
             @Override public Optional<byte[]> get(byte[] key) { return state.get(key); }
