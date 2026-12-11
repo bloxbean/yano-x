@@ -45,7 +45,12 @@ public interface SequencerMode {
                 + "' does not judge view-0 proposals (built-in modes use the engine's leader rule)");
     }
 
-    /** Mode-specific status for observability. */
+    /**
+     * Mode-specific status for observability. A custom mode that decides view 0 itself should report the proposer it
+     * schedules for the open height as {@code currentProposer}: the node's role and the epoch-observation gate (which
+     * offers L1 epoch observations only from the scheduled proposer) read it, and fall back to the engine's leader
+     * rule without it.
+     */
     default Map<String, Object> status() {
         return Map.of();
     }

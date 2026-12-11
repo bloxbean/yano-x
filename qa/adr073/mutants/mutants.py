@@ -3,8 +3,17 @@ E = 'framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/A
 R = 'framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/FixedLeaderRule.java'
 G = 'framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/ConsensusProfileGuard.java'
 C = 'framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/AppChainConsensusProfileCommitment.java'
+S = 'framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/AppLedgerStore.java'
+DR = 'tooling/deployment/src/main/java/org/yanoproject/x/deployment/DeploymentRenderer.java'
+SA = 'tooling/deployment/src/main/java/org/yanoproject/x/deployment/ShowcaseAuthenticatedMapConfig.java'
+TG = 'fixtures/governed-recipes/src/main/java/org/yanoproject/x/trust/profile/TrustRegistryGenesis.java'
+CS = 'framework/config/src/main/java/org/yanoproject/x/framework/config/AppChainConfigSemantics.java'
 CORE = ':framework:core:test'
 API = ':framework:api:test'
+CONFIG = ':framework:config:test'
+DEPLOY = ':tooling:deployment:test'
+RECIPES = ':fixtures:governed-recipes:test'
+STDLIB = ':state-machines:stdlib:test'
 
 LEADER_CALL = '''            return FixedLeaderRule.leader(members, fixedProposerHex, parent == null ? null : parent.proposerHex(),
                     height, view, handBackInterval);'''
@@ -112,4 +121,46 @@ MUTANTS = [
                     ? keyed : members.get(before.indexOf(keyed));
             return FixedLeaderRule.leader(members, fixedProposerHex, indexed, height, view, handBackInterval);''')],
          tests=[(CORE, 'StickyViewGovernanceTest')]),
+    dict(id='M16', inv='D9 genesis', what='the deployment renderer hands the genesis generator the first validator '
+         'in the fixed mode, not the selected proposer',
+         edits=[(DR, '''                "fixed".equals(document.sequencerMode()) ? document.sequencerProposerPublicKey() : ""));''',
+                 '''                "fixed".equals(document.sequencerMode())
+                        ? validators.getFirst().memberPublicKey() : ""));''')],
+         tests=[(DEPLOY, 'DeploymentRendererTest')]),
+    dict(id='M17', inv='D9 genesis', what='the showcase MPF/JMT genesis is built with the first member as proposer '
+         'and without the mode',
+         edits=[(SA, '''                .proposerKeyHex(proposer)
+                .threshold(threshold)
+                .blockIntervalMs(1_000)
+                .stateMachineId(AuthenticatedMapContract.STATE_MACHINE_ID)
+                .pluginSettings(Map.of("membership.mode", "governed", "sequencer.mode", sequencerMode))''',
+                 '''                .proposerKeyHex(normalizedMembers.getFirst())
+                .threshold(threshold)
+                .blockIntervalMs(1_000)
+                .stateMachineId(AuthenticatedMapContract.STATE_MACHINE_ID)
+                .pluginSettings(Map.of("membership.mode", "governed"))''')],
+         tests=[(DEPLOY, 'ShowcaseAuthenticatedMapConfigTest')]),
+    dict(id='M18', inv='D9 genesis', what='the governed-recipe (trust, DPP, feed) genesis is built with the first '
+         'member as proposer and without the mode',
+         edits=[(TG, '''                .proposerKeyHex(proposer)
+                .threshold(threshold)
+                .blockIntervalMs(BLOCK_INTERVAL_MS)
+                .stateMachineId(AuthenticatedMapContract.STATE_MACHINE_ID)
+                .pluginSettings(Map.of("membership.mode", "governed", "sequencer.mode", sequencerMode))''',
+                 '''                .proposerKeyHex(normalized.getFirst())
+                .threshold(threshold)
+                .blockIntervalMs(BLOCK_INTERVAL_MS)
+                .stateMachineId(AuthenticatedMapContract.STATE_MACHINE_ID)
+                .pluginSettings(Map.of("membership.mode", "governed"))''')],
+         tests=[(RECIPES, 'TrustRegistryGenesisTest'), (STDLIB, 'GovernedGenesisSequencerRuntimeTest')]),
+    dict(id='M19', inv='D9 records', what='a member writes its vote lock and the locked envelope in two writes',
+         edits=[(E, '''                ledger.putVoteLockWithEnvelope(block.height(), round.view, blockHash,
+                        ConsensusCodec.encodeEnvelope(envelope));''',
+                 '''                ledger.putVoteLock(block.height(), round.view, blockHash);
+                ledger.putVoteLockEnvelope(block.height(), ConsensusCodec.encodeEnvelope(envelope));''')],
+         tests=[(CORE, 'AppChainEngineConsensusHardeningTest')]),
+    dict(id='M20', inv='D9 config', what='startup does not check that the fixed proposer is a member',
+         edits=[(CS, '''        validateFixedProposer(config, members);
+''', '')],
+         tests=[(CONFIG, 'AppChainConfigParserTest')]),
 ]

@@ -127,6 +127,35 @@ class AppChainEngineConsensusHardeningTest extends ThreeMemberEngineHarness {
         assertThat(ledgers.get(C).metaLong("consensus_current_view", 0)).isEqualTo(1L);
     }
 
+    /**
+     * ADR-073 D9: a member's vote lock and the envelope it voted for are one atomic record, so a store at tip 0 never
+     * holds a height-1 lock without the envelope that carries its consensus context.
+     */
+    @Test
+    void failedLockedEnvelopeWriteLeavesNeitherTheLockNorTheEnvelope() throws Exception {
+        startGroup();
+        engines[A].proposeTick();
+        pools[A].add(message(signers.get(A), "x", 1));
+        engines[A].proposeTick();
+        await("A proposes", () -> topics(A).contains(ConsensusCodec.TOPIC_PROPOSE));
+        ledgers.get(B).injectMetaKeysWriteFault(keys -> {
+            if (keys.contains("vote_lock_env_1")) {
+                throw new IllegalStateException("disk unavailable");
+            }
+        });
+        deliver(A, B, ConsensusCodec.TOPIC_PROPOSE);
+        verify(loggers[B], timeout(5_000)).error(eq(CONSUMED_ERROR), eq(ConsensusCodec.TOPIC_PROPOSE), any());
+        assertThat(ledgers.get(B).prepareVoteLock(1)).as("no lock without its envelope").isEmpty();
+        assertThat(ledgers.get(B).voteLockEnvelope(1)).isEmpty();
+        assertThat(topics(B)).doesNotContain(ConsensusCodec.TOPIC_PREPARE);
+
+        ledgers.get(B).injectMetaKeysWriteFault(null);
+        deliver(A, B, ConsensusCodec.TOPIC_PROPOSE);
+        await("B prepares once the record persists", () -> topics(B).contains(ConsensusCodec.TOPIC_PREPARE));
+        assertThat(ledgers.get(B).prepareVoteLock(1)).isPresent();
+        assertThat(ledgers.get(B).voteLockEnvelope(1)).isPresent();
+    }
+
     /** Fix 2: the prepared certificate and its value are one atomic record. */
     @Test
     void failedPreparedValueWriteLeavesNeitherRecordAndARetryCommits() throws Exception {
