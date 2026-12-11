@@ -366,7 +366,7 @@ a single-chain convenience.
 | `GET /tip` | `{chainId, height, stateRoot}` of the last finalized block. |
 | `GET /blocks/{height}` | Finalized block: hashes, roots, proposer, cert signature count, full message list. |
 | `GET /blocks?from=&limit=` | Paged block summaries, ascending (default: window ending at the tip) (§15). |
-| `GET /state/proof/{keyHex}` | MPF inclusion proof (wire format) for a state key against the committed root. OrderedLog derives a canonical key from its namespace and message id; prefer the `finalized-message-v1` typed proof subject. The endpoint supports retained `?height=` queries. |
+| `GET /state/proof/{keyHex}` | MPF inclusion proof (wire format) for a state key against the committed root. To prove a message, use `messages/{messageId}/proof-package` (its path plus its block's entry) or the `finalized-block-messages-v1` typed proof subject. The endpoint supports retained `?height=` queries. |
 | `GET /evidence/{messageIdHex}` | Portable, offline-verifiable evidence bundle for a finalized message (§13). |
 | `GET /stream?fromHeight=&topic=` | SSE stream of finalized messages: replay, then live (§10). |
 | `POST /snapshot` | Atomic ledger snapshot for fast member onboarding (§14). Body: `{"path": "<fresh dir>"}`. |
