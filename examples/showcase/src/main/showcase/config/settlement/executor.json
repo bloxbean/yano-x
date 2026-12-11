@@ -1,7 +1,7 @@
 {
   "effects.executor.enabled" : "true",
-  "effects.executors.eutxo-settlement.vault-address" : "addr_test1wq99z7tcyqejk4f363rfvewvtf6n4we6hdwzs5ae0wga2tqhuck5w",
-  "effects.executors.eutxo-settlement.shard-address" : "addr_test1wq7star4jhjvfk6r9rjfuhyr5xcftcn80hdpx0d6tz4vuhsgj7dt9",
+  "effects.executors.eutxo-settlement.vault-address" : "addr_test1wqqte25feqxulvtlu268e5p5gefxdhgsrr4zqgjkl33azhgxyqx62",
+  "effects.executors.eutxo-settlement.shard-address" : "addr_test1wz69v8jvgs9q0muldp933jgfgcwkj32cqf9za5t78st63fs777lq2",
   "effects.executors.eutxo-settlement.root-address" : "addr_test1wq6du4qq8g07vvw6jmufn6cn052f0l5lrps2rcdgym30w5cpq55vp",
   "effects.executors.eutxo-settlement.root-unit" : "57f1b65a38d0bfc2ce88071973137972eaa365e89bb43ef857982c0659616e6f536574746c65526f6f74",
   "effects.executors.eutxo-settlement.shard-thread-policy-id" : "40e030d0fcb636b69d60c2206965e7759446ae2e7bd7cf92ec3cb5a0",

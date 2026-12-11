@@ -6,6 +6,7 @@ import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import org.rocksdb.WriteBatch;
 import org.slf4j.Logger;
 import org.yanoproject.runtime.util.LifecycleFailures;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
@@ -89,6 +90,8 @@ public final class AppChainEngine implements AutoCloseable {
     private final long maxFutureViewLead;
     /** ADR app-layer/039 D12: how far a fresh proposal's timestamp may lead the voter's clock. */
     private final long maxForwardSkewMs;
+    /** ADR-059 framework addition 8: how far a fresh proposal's timestamp may trail the clock; 0 = off. */
+    private final long maxBackwardSkewMs;
     /** Wall clock for block timestamps and the D12 forward bound (replaceable in tests). */
     private volatile LongSupplier wallClock = System::currentTimeMillis;
     /** Partial rounds observed competing with our lock (008.2 §0 residual case). */
@@ -466,6 +469,7 @@ public final class AppChainEngine implements AutoCloseable {
         this.writeBatchFactory = Objects.requireNonNull(writeBatchFactory, "writeBatchFactory");
         this.effectsSettings = resolvedConsensus.settings();
         this.maxForwardSkewMs = resolvedConsensus.profile().blockMaxForwardSkewMs();
+        this.maxBackwardSkewMs = resolvedConsensus.profile().blockMaxBackwardSkewMs();
         this.consensusProfileGuard = new ConsensusProfileGuard(
                 resolvedConsensus.profile());
         this.consensusProfileGuard.verifyRetained(ledger, config.chainId());
@@ -719,6 +723,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             ledger.stageFx(applied.batch, block.height(), applied.systemInputs.effects());
             ledger.stageObservations(applied.batch, block.height(), applied.systemInputs.observations());
+            ledger.stageOutcomes(applied.batch, block.height(), applied.systemInputs.outcomes());
             blockCommitHook.accept(block, applied.batch);
             ledger.commitBlock(block, blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(block));
@@ -1000,6 +1005,8 @@ public final class AppChainEngine implements AutoCloseable {
                 consensusProfileGuard.profile().maxMessageBytes());
         String generation = generationId();
         Set<String> statementsInBlock = new HashSet<>();
+        // ADR-059 addition 16: proposal selection admits against the parent block's timestamp.
+        long parentTimestamp = ledger.tipTimestamp();
         candidates.removeIf(m -> {
             TopicRegistryKernel.Verdict verdict = TopicRegistryKernel.judge(m, config.chainId(), generation,
                     blockTime, parentTopics, statementsInBlock);
@@ -1017,7 +1024,8 @@ public final class AppChainEngine implements AutoCloseable {
             }
             TopicWriteRules.Result write = verdict.write();
             AppStateMachine.AdmissionResult result = stateMachine.validateForBlock(
-                    verdict.machineMessage(), candidateHeight, new CommittedStateReader());
+                    verdict.machineMessage(), new AdmissionContext(
+                            candidateHeight, new CommittedStateReader(), parentTimestamp));
             if (!result.isAccepted()) {
                 // Admission reasons are plugin-controlled free text. Do not
                 // copy a possibly secret-bearing reason into the default node
@@ -1273,6 +1281,16 @@ public final class AppChainEngine implements AutoCloseable {
                 && recovery != RecoveryProposal.PREPARED_VALUE) {
             log.warn("Proposal timestamp is more than {} ms ahead of the local clock at height {} "
                     + "— rejecting", maxForwardSkewMs, block.height());
+            return;
+        }
+        // ADR-059 framework addition 8 (opt-in): a fresh value may trail this voter's
+        // clock by at most the profile's backward skew, so an idle chain's proposer
+        // cannot backdate block time. A re-proposed prepared value is exempt, as above.
+        if (maxBackwardSkewMs > 0
+                && block.timestamp() < wallClock.getAsLong() - maxBackwardSkewMs
+                && recovery != RecoveryProposal.PREPARED_VALUE) {
+            log.warn("Proposal timestamp is more than {} ms behind the local clock at height {} "
+                    + "— rejecting", maxBackwardSkewMs, block.height());
             return;
         }
         if (!verifyProposalL1Ref(envelope, block, parent)) {
@@ -2128,6 +2146,7 @@ public final class AppChainEngine implements AutoCloseable {
         try (AppliedBlock applied = round.applied) {
             ledger.stageFx(applied.batch, finalBlock.height(), applied.systemInputs.effects());
             ledger.stageObservations(applied.batch, finalBlock.height(), applied.systemInputs.observations());
+            ledger.stageOutcomes(applied.batch, finalBlock.height(), applied.systemInputs.outcomes());
             blockCommitHook.accept(finalBlock, applied.batch);
             ledger.commitBlock(finalBlock, round.blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(finalBlock));
@@ -2289,7 +2308,8 @@ public final class AppChainEngine implements AutoCloseable {
     /**
      * The envelopes (by identity) whose Ed25519 signature verifies. A block's signatures are independent and the
      * check has no side effects, so they are verified in parallel ahead of the ordered per-message rules, which
-     * still decide in order; the block outcome is the same as checking one by one.
+     * still decide in order; the block outcome is the same as checking one by one. Envelopes this node already
+     * verified at admission are cache hits (ADR-060 D3).
      */
     static Set<AppMessage> signedEnvelopes(List<AppMessage> messages) {
         Set<AppMessage> signed = Collections.newSetFromMap(new IdentityHashMap<>(messages.size() * 2));
@@ -2297,10 +2317,7 @@ public final class AppChainEngine implements AutoCloseable {
         IntStream range = IntStream.range(0, messages.size());
         (messages.size() >= PARALLEL_SIGNATURE_THRESHOLD ? range.parallel() : range).forEach(i -> {
             AppMessage message = messages.get(i);
-            valid[i] = message != null && message.getAuthProof() != null && message.getSender() != null
-                    && message.getSender().length == 32
-                    && AppMessageSigner.verify(message.getAuthProof(), message.signedBodyBytes(),
-                    message.getSender());
+            valid[i] = AppMessageSigner.verifyEnvelope(message);
         });
         for (int i = 0; i < valid.length; i++) {
             if (valid[i]) {

@@ -51,10 +51,11 @@ final class SnapshotManifest {
             // A build that lists fewer CFs cannot open this snapshot (RocksDB
             // refuses unlisted families) — this field turns that into an
             // operator-readable diagnostic instead of a bare RocksDB error.
-            manifest.put("ledgerFormat", 3);
+            // 4 (ADR-059 addition 15): adds app_outcomes, the outcome records and their lookup index.
+            manifest.put("ledgerFormat", 4);
             manifest.put("columnFamilies", java.util.List.of("default", "app_blocks", "app_meta",
                     "app_msgs", "mpf_nodes", "app_query_index", "app_fx_records", "app_fx_runtime",
-                    "jmt_nodes", "jmt_values", "jmt_roots", "jmt_stale", "jmt_metadata"));
+                    "jmt_nodes", "jmt_values", "jmt_roots", "jmt_stale", "jmt_metadata", "app_outcomes"));
             manifest.put("chainId", chainId);
             manifest.put("height", height);
             manifest.put("blockHash", tipBlockHash != null ? HexUtil.encodeHexString(tipBlockHash) : "");

@@ -9,6 +9,7 @@ import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.state.CandidateState;
 
 import java.util.List;
+import java.util.OptionalLong;
 
 /**
  * Apply-and-commit one block through the FxKernel pipeline against a ledger —
@@ -23,7 +24,7 @@ final class FxBlockApplier {
 
     /** The committed block (state root filled in), its hash, and the kernel result. */
     record Applied(AppBlock block, byte[] blockHash, FxKernel.Result fx,
-                   ObservationKernel.Result observations) {
+                   ObservationKernel.Result observations, OutcomeKernel.Result outcomes) {
     }
 
     private FxBlockApplier() {
@@ -32,10 +33,14 @@ final class FxBlockApplier {
     /** Mirrors AppChainEngine.applyBlock + stageFx + commitBlock in one immediate step. */
     static Applied applyAndCommit(AppLedgerStore store, FxKernel kernel,
                                   AppStateMachine machine, AppBlock block) {
-        return applyAndCommit(store, (candidateMachine, context, state, fxReader,
-                                      observationReader) -> new SystemInputKernel.Result(
-                kernel.apply(candidateMachine, context, state, fxReader),
-                ObservationKernel.Result.NONE), machine, block);
+        // The effects-only pipeline still runs the shared outcome step (ADR-059 addition 15).
+        OutcomeKernel outcomes = new OutcomeKernel();
+        return applyAndCommit(store, (candidateMachine, context, state, fxReader, observationReader) -> {
+            OptionalLong retention = outcomes.retention(candidateMachine, state);
+            OutcomeKernel.Block outcomeBlock = outcomes.begin(candidateMachine, context, state, retention);
+            FxKernel.Result effects = kernel.apply(candidateMachine, outcomeBlock.context(), state, fxReader);
+            return new SystemInputKernel.Result(effects, ObservationKernel.Result.NONE, outcomeBlock.finish(state));
+        }, machine, block);
     }
 
     static Applied applyAndCommit(AppLedgerStore store, SystemInputKernel kernel,
@@ -75,9 +80,10 @@ final class FxBlockApplier {
                     block.justification(), block.cert());
             store.stageFx(batch, block.height(), result.effects());
             store.stageObservations(batch, block.height(), result.observations());
+            store.stageOutcomes(batch, block.height(), result.outcomes());
             byte[] blockHash = AppBlockCodec.blockHash(applied);
             store.commitBlock(applied, blockHash, stateCommit, batch, List.of());
-            return new Applied(applied, blockHash, result.effects(), result.observations());
+            return new Applied(applied, blockHash, result.effects(), result.observations(), result.outcomes());
         } catch (Throwable failure) {
             if (failure instanceof Error error) {
                 throw error;

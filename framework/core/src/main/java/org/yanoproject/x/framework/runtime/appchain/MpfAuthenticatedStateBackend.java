@@ -9,6 +9,7 @@ import com.bloxbean.cardano.vds.mpf.rocksdb.gc.strategy.OnDiskMarkSweepStrategy;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.WriteBatch;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
+import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
 import org.yanoproject.x.framework.api.appchain.state.CandidateState;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
@@ -24,6 +25,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.StampedLock;
 
 /** CCL MPF adapter with side-effect-free candidates and external-batch preparation. */
@@ -36,6 +39,8 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     private final StateCommitFaultInjector faults;
     /** Candidates/proofs are readers; destructive reachability GC is the sole writer. */
     private final StampedLock access = new StampedLock();
+    /** Export leases (ADR-059 addition 14, design A.2): heights a running export reads, which pruning keeps. */
+    private final Set<ExportLease> leases = ConcurrentHashMap.newKeySet();
 
     MpfAuthenticatedStateBackend(
             AppLedgerStore ledger,
@@ -168,13 +173,49 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         return ledger.tipHeight() == 0 ? 0 : ledger.mpfProofPruneWatermark();
     }
 
+    /**
+     * Recomputes, under the backend's write lock (no candidate open, so no block can commit meanwhile), the height to
+     * prune below from the committed state at the locked tip: a retention decision read before the lock may predate a
+     * block that changed it.
+     */
+    @FunctionalInterface
+    interface LockedRetention {
+        long retainFrom(long tip, AppStateReader committed);
+    }
+
     @Override
     public int pruneBefore(long retainFromHeight) {
+        return pruneBefore(retainFromHeight, null);
+    }
+
+    /**
+     * {@link #pruneBefore(long)}, with {@code recheck} applied under the write lock: the prune goes no further than it
+     * allows, and prunes nothing when it allows nothing or only heights already pruned.
+     */
+    int pruneBefore(long requestedHeight, LockedRetention recheck) {
         long stamp = access.writeLock();
         int deleted;
+        long retainFromHeight = requestedHeight;
         try {
             long tip = ledger.tipHeight();
             long current = oldestProvableHeight();
+            if (recheck != null) {
+                long allowed = recheck.retainFrom(tip, lockedReader(tip));
+                if (allowed < retainFromHeight) {
+                    if (allowed <= 0 || allowed <= current) {
+                        return 0;
+                    }
+                    retainFromHeight = allowed;
+                }
+            }
+            // Export leases, honored under the write lock: no export loses the roots it is walking.
+            long leased = lowestActiveLease(tip);
+            if (leased < retainFromHeight) {
+                if (leased <= current) {
+                    return 0;
+                }
+                retainFromHeight = leased;
+            }
             if (retainFromHeight < current) {
                 throw new IllegalArgumentException(
                         "MPF proof pruning cannot restore an older proof height");
@@ -227,6 +268,109 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         ledger.compactMpfNodes();
         ledger.completeMpfProofGc(retainFromHeight);
         return deleted;
+    }
+
+    /**
+     * Registers an export lease on {@code height} under a brief read lock, after checking that its proofs are still
+     * retained (design A.2). Pruning then keeps every height from the lowest active lease on, until the lease is
+     * closed or the tip passes {@code tipAtAcquire + maxAgeBlocks}, when it expires and pruning ignores it.
+     *
+     * @throws IllegalStateException when {@code height} is no longer provable: the export must restart at a newer
+     *                               height
+     */
+    ExportLease acquireExportLease(long height, long maxAgeBlocks) {
+        if (maxAgeBlocks < 1) {
+            throw new IllegalArgumentException("lease age must be positive");
+        }
+        long stamp = access.readLock();
+        try {
+            long tip = ledger.tipHeight();
+            if (height < 1 || height > tip || height < oldestProvableHeight()) {
+                throw new IllegalStateException("state at height " + height + " is not retained (provable "
+                        + oldestProvableHeight() + ".." + tip + ")");
+            }
+            long expiresAfterTip = tip > Long.MAX_VALUE - maxAgeBlocks ? Long.MAX_VALUE : tip + maxAgeBlocks;
+            ExportLease lease = new ExportLease(height, expiresAfterTip);
+            leases.add(lease);
+            return lease;
+        } finally {
+            access.unlockRead(stamp);
+        }
+    }
+
+    /** The lowest height an active lease holds, dropping expired leases; {@code Long.MAX_VALUE} without one. */
+    private long lowestActiveLease(long tip) {
+        long lowest = Long.MAX_VALUE;
+        for (ExportLease lease : leases) {
+            if (tip > lease.expiresAfterTip) {
+                lease.expired = true;
+                leases.remove(lease);
+            } else {
+                lowest = Math.min(lowest, lease.height);
+            }
+        }
+        return lowest;
+    }
+
+    /** One export lease: the height it keeps, until it is closed or expires. */
+    final class ExportLease implements AutoCloseable {
+        private final long height;
+        private final long expiresAfterTip;
+        private volatile boolean expired;
+
+        private ExportLease(long height, long expiresAfterTip) {
+            this.height = height;
+            this.expiresAfterTip = expiresAfterTip;
+        }
+
+        long height() {
+            return height;
+        }
+
+        /**
+         * True while pruning still honors the lease: not closed, and the committed tip not past its deadline. Expiry
+         * is visible from the tip at once, before any prune drops the lease.
+         */
+        boolean active() {
+            return !expired && leases.contains(this) && ledger.tipHeight() <= expiresAfterTip;
+        }
+
+        /** The last committed tip at which the lease still holds. */
+        long expiresAfterTip() {
+            return expiresAfterTip;
+        }
+
+        @Override
+        public void close() {
+            leases.remove(this);
+        }
+    }
+
+    /** The node store the walker reads; nodes are immutable by hash. */
+    RocksDbNodeStore nodes() {
+        return durableNodes;
+    }
+
+    /** The committed state at {@code tip}, read without the lock: only for a caller that holds it. */
+    private AppStateReader lockedReader(long tip) {
+        return new AppStateReader() {
+            @Override
+            public Optional<byte[]> get(byte[] key) {
+                Objects.requireNonNull(key, "key");
+                return tip == 0 ? Optional.empty() : snapshot(tip).flatMap(snapshot -> Optional.ofNullable(
+                        new MpfTrie(durableNodes, snapshot.stateRoot()).get(key)));
+            }
+
+            @Override
+            public byte[] stateRoot() {
+                return committedRoot();
+            }
+
+            @Override
+            public long committedHeight() {
+                return tip;
+            }
+        };
     }
 
     private void verifyRetainedRoots(List<StateSnapshot> retained) {
