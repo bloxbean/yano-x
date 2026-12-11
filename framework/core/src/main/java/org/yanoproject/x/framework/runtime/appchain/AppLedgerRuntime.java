@@ -4879,6 +4879,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             status.put("oldestProvableHeight", currentLedger.stateBackend().oldestProvableHeight());
             currentLedger.mpfNodeCache().ifPresent(cache -> status.put("mpfNodeCache",
                     Collections.unmodifiableMap(cache.stats().toStatus())));
+            currentLedger.mpfCost().ifPresent(cost -> status.put("mpfCost",
+                    Collections.unmodifiableMap(cost.snapshot().toStatus())));
         }
         Map<String, Object> pruning = new LinkedHashMap<>();
         pruning.put("enabled", proofPruningSettings.enabled());
