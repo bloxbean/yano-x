@@ -42,6 +42,7 @@ credentials unless a guide explicitly says otherwise.
 | Reuse stock transitions and verify portable proofs | [Composable state and proofs](COMPOSABLE_STATE_AND_PROOFS.md) | Java/configuration |
 | Archive and prove large immutable period datasets | [Authenticated snapshots](AUTHENTICATED_SNAPSHOTS.md) | Configuration/API |
 | Query and prove historical Cardano parameters, stake, and governance | [Cardano History product](CARDANO_HISTORY.md) | Plugin configuration/CLI |
+| Set up a payments ledger with other operators, and see how users register, deposit, pay and withdraw | [Run a payments chain](deployment/payments-chain.md) | Operations work; no code |
 | Keep a payments ledger's exits working with every operator gone: data-availability modes, published state and its stores | [State publication and data availability](STATE_PUBLICATION.md) | Configuration and store operations |
 | Hand the anchor leader role to another member, or ride out a store outage | [Anchor leader handover runbook](ANCHOR_LEADER_HANDOVER.md) | Operations work |
 | Take an app ledger from a demonstration to a deployment: the genesis ceremony, members and threshold, where keys live, what each service may reach, anchoring, and what the demo does that production must not | [Production deployment](PRODUCTION_DEPLOYMENT.md) | Operations and governance work |
