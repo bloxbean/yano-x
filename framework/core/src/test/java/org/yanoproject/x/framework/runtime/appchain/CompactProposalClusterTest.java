@@ -307,11 +307,12 @@ class CompactProposalClusterTest {
         await("A re-opens its round from its own locked envelope", () ->
                 compactStatus(A).get("rebuilt").equals(1L));
         assertThat(sentBy(A, FULL)).isEmpty();
+        byte[] locked = cluster.ledgers.get(A).metaBytes(AppLedgerStore.lockedValueKey(1)); // deleted at commit
+        assertThat(locked).isNotNull();
         cluster.engines[A].onConsensusMessage(injected(C, NEED_FULL, CompactProposalCodec.encodeNeedFull(
                 new CompactProposalCodec.NeedFull(1, 0, compact.blockHash()))));
         await("A answers from its durable lock", () -> sentBy(A, FULL).size() == 1);
-        assertThat(sentBy(A, FULL).getFirst().getBody())
-                .isEqualTo(cluster.ledgers.get(A).metaBytes(AppLedgerStore.lockedValueKey(1)));
+        assertThat(sentBy(A, FULL).getFirst().getBody()).isEqualTo(locked);
         cluster.awaitAll("height 1 finalizes with C's vote", 1);
         assertThat(compactStatus(C).get("completedByFull")).isEqualTo(1L);
         assertSameStoredBlocks();
@@ -336,6 +337,101 @@ class CompactProposalClusterTest {
         cluster.createEngine(B);
         assertThat(cluster.ledgers.get(B).metaBytes(AppLedgerStore.lockedValueKey(1))).isNull();
         assertThat(cluster.ledgers.get(B).metaBytes(AppLedgerStore.lockedValueKey(5))).isEqualTo(new byte[]{5});
+    }
+
+    /**
+     * D8 after a crash between the leader's lock batch (lock and full bytes) and its envelope write: after the restart
+     * A holds no envelope to re-gossip, yet a need-full for its block is answered from its locked full bytes.
+     */
+    @Test
+    void aLeaderThatCrashedBeforeItsEnvelopeWriteStillAnswersNeedFull() throws Exception {
+        compactCluster();
+        cluster.threshold = 3;
+        cluster.set(AppChainEngine.GOSSIP_WAIT_PERCENT_SETTING, "100");
+        cluster.start();
+        put(1, 3, A, B, C);
+        put(4, 1, A, B); // C never receives this body
+        cluster.engines[A].proposeTick();
+        await("C waits for a body", () -> compactStatus(C).get("received").equals(1L));
+        CompactProposalCodec.Compact compact = CompactProposalCodec.decode(sentBy(A, COMPACT).getFirst().getBody(),
+                cluster.blockMaxBytes);
+        cluster.stop(A);
+        AppLedgerStore ledger = cluster.ledgers.get(A);
+        ledger.metaDeleteSync("vote_lock_env_1"); // the crash came before the envelope write
+        assertThat(ledger.voteLockEnvelope(1)).isEmpty();
+        byte[] locked = ledger.metaBytes(AppLedgerStore.lockedValueKey(1));
+        assertThat(locked).isNotNull();
+        ledger.close();
+        cluster.openLedger(A);
+        cluster.createEngine(A);
+        cluster.engines[A].onConsensusMessage(injected(C, NEED_FULL, CompactProposalCodec.encodeNeedFull(
+                new CompactProposalCodec.NeedFull(1, 0, compact.blockHash()))));
+        await("A answers from its locked full bytes", () -> sentBy(A, FULL).size() == 1);
+        assertThat(sentBy(A, FULL).getFirst().getBody()).isEqualTo(locked);
+        await("C prepares the answered block", () -> !cluster.preparedHashes(C, 1, 0).isEmpty());
+        assertThat(cluster.preparedHashes(C, 1, 0)).containsExactly(HexUtil.encodeHexString(compact.blockHash()));
+        assertThat(compactStatus(C).get("completedByFull")).isEqualTo(1L);
+    }
+
+    /**
+     * A member's mandatory L1 observation prefix is still being produced when the proposal arrives (AHEAD): the
+     * rebuilt block is retried, not rejected, and the member votes once its observation is ready.
+     */
+    @Test
+    void aRebuiltBlockWhoseObservationPrefixIsAheadIsRetriedNotRejected() throws Exception {
+        compactCluster();
+        cluster.threshold = 3;
+        cluster.configCustomizer = builder -> builder.l1StabilityDepth(1);
+        cluster.start();
+        java.util.concurrent.atomic.AtomicInteger aheadChecks = new java.util.concurrent.atomic.AtomicInteger();
+        for (int member = 0; member < 3; member++) {
+            int self = member;
+            withL1(member);
+            cluster.engines[member].setObservationPrefixValidator((context, certified) ->
+                    self == C && !certified && aheadChecks.incrementAndGet() <= 2
+                            ? AppChainEngine.L1RefVerdict.AHEAD : AppChainEngine.L1RefVerdict.OK);
+        }
+        put(1, 3, A, B, C);
+        cluster.engines[A].proposeTick();
+        cluster.awaitAll("height 1 finalizes with C's vote", 1);
+        assertThat(aheadChecks.get()).as("C waited for its observation first").isGreaterThan(2);
+        assertThat(rejected(C, "judged")).isZero();
+        assertSameStoredBlocks();
+    }
+
+    /**
+     * D2 with the seam off: a block of one L1 observation, which only the leader holds, goes inline, so its compact
+     * form is larger than the block. The leader sends the full proposal and counts a format fallback.
+     */
+    @Test
+    void aBlockOfInlineObservationsGoesFullBecauseCompactIsLarger() throws Exception {
+        compactCluster();
+        cluster.configCustomizer = builder -> builder.l1StabilityDepth(1);
+        cluster.start();
+        org.yanoproject.x.framework.api.appchain.l1view.L1Observation observation =
+                org.yanoproject.x.framework.api.appchain.l1view.L1Observation.transaction("observer",
+                        EngineCluster.seed(61), 0, 50, EngineCluster.seed(62), new byte[]{7});
+        java.util.concurrent.atomic.AtomicBoolean offered = new java.util.concurrent.atomic.AtomicBoolean();
+        for (int member = 0; member < 3; member++) {
+            withL1(member);
+        }
+        cluster.engines[A].setMandatoryInputProvider(reference -> offered.compareAndSet(false, true)
+                ? List.of(EngineCluster.signed(signer(A), observation.topic(), observation.encode(), 0))
+                : List.of());
+        cluster.engines[A].proposeTick();
+        await("A proposes", () -> !sentBy(A, FULL).isEmpty());
+        assertThat(sentBy(A, COMPACT)).as("compact is not smaller").isEmpty();
+        assertThat(compactStatus(A).get("formatFallbacks")).isEqualTo(1L);
+        assertThat(AppBlockCodec.deserializeCanonical(sentBy(A, FULL).getFirst().getBody(), cluster.blockMaxBytes)
+                .messages()).hasSize(1);
+    }
+
+    /** A stable L1 reference at slot 100 that every check accepts, on {@code member}. */
+    private void withL1(int member) {
+        cluster.engines[member].setL1RefSupplier(() -> new AppChainEngine.L1Ref(100, EngineCluster.seed(63)));
+        cluster.engines[member].setL1RefValidator((slot, hash) -> AppChainEngine.L1RefVerdict.OK);
+        cluster.engines[member].setObservationValidator((sequenced, history) -> AppChainEngine.L1RefVerdict.OK);
+        cluster.engines[member].setObservationPrefixValidator((context, certified) -> AppChainEngine.L1RefVerdict.OK);
     }
 
     // ------------------------------------------------------------------ D3: the auth digest

@@ -2837,15 +2837,18 @@ public final class AppChainEngine implements AutoCloseable {
             }
             // Not marked compact: a round re-opened from re-gossip after a restart. Its durable lock decides.
         }
+        // Compact is the only format a leader chooses, so its own locked bytes are answered unless the block went out
+        // in full (the D2 fallback, whose envelope is stored after the broadcast). No stored envelope means a crash
+        // between the lock batch and the envelope write; a duplicate full proposal is dropped by the echo guard.
         byte[] locked = ledger.metaBytes(AppLedgerStore.lockedValueKey(request.height()));
-        return ownBlock(locked, request) && lockedEnvelopeIsCompact(request.height()) ? locked : null;
+        return ownBlock(locked, request) && !lockedEnvelopeIsFull(request.height()) ? locked : null;
     }
 
-    /** The envelope vote-locked at {@code height} is a compact proposal. */
-    private boolean lockedEnvelopeIsCompact(long height) {
+    /** The envelope vote-locked at {@code height} is a full proposal. */
+    private boolean lockedEnvelopeIsFull(long height) {
         try {
             return ledger.voteLockEnvelope(height).map(ConsensusCodec::decodeEnvelope)
-                    .map(envelope -> ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic())).orElse(false);
+                    .map(envelope -> ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())).orElse(false);
         } catch (RuntimeException undecodable) {
             return false;
         }
@@ -4591,6 +4594,10 @@ public final class AppChainEngine implements AutoCloseable {
         ObservationPrefixValidator prefixValidator = observationPrefixValidator;
         if (prefixValidator != null) {
             L1RefVerdict prefixVerdict = prefixValidator.check(executionContext, false);
+            if (prefixVerdict == L1RefVerdict.AHEAD) {
+                // An observation the prefix needs is still being produced here: a bounded retry, not a rejection.
+                return deferAheadOfL1(envelope, block, "mandatory L1 observation prefix");
+            }
             if (prefixVerdict != L1RefVerdict.OK) {
                 log.warn("Proposal at height {} has an incomplete or unverifiable mandatory "
                                 + "L1 observation prefix ({}) — not voting",
