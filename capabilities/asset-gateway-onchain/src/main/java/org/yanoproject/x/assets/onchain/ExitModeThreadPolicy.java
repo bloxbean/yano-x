@@ -49,7 +49,6 @@ public final class ExitModeThreadPolicy {
         JulcList<TxOut> carriers = carriers(tx.outputs(), ownPolicy);
         if (!consumesSeed(tx.inputs())
                 || !Builtins.nullList(Builtins.tailList(minted))
-                || Builtins.lengthOfByteString(name) != 28
                 || !Builtins.unIData(Builtins.sndPair(token)).equals(BigInteger.ONE)
                 || carriers.isEmpty() || !carriers.tail().isEmpty()) {
             return false;

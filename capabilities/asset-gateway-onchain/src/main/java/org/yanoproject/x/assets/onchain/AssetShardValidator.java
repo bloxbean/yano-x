@@ -36,7 +36,7 @@ import java.math.BigInteger;
  * spent in the same transaction; every id is 32 bytes, routes to this shard by its last nibble and is absent under the
  * running root, which then advances to the post-insert root (I6, I17); exactly one output has this script's payment
  * credential, at the exact enterprise address, with no reference script, holding only lovelace (at least the spent
- * shard's, so a payout cannot drain the shard's min-ADA into its fee) and the one thread token, with
+ * shard's, so a payout keeps the shard's min-ADA out of its fee) and the one thread token, with
  * {@code ShardDatumV1(1, shardIndex, finalRoot)}; and the mint never touches this policy. The MPF value of an id is
  * the id itself.
  */

@@ -222,10 +222,10 @@ class ExitThreadProvenanceTest extends OpenVaultTestBase {
                 EXIT_HASH, exit)).spending(ref(0x79, 0)));
         rejected(inbox(), inboxRefund(carrier(GatewayFixtures.ledgerAddress(HOLDER_ADDRESS), EXIT_HASH, exit))
                 .spending(ref(0x79, 0)));
-        // Two tokens of the thread policy in one output are not the thread.
+        // Two tokens of the thread policy in one output are not the thread (the other name sorts after the thread's).
         TxOut doubled = new TxOut(GatewayFixtures.scriptAddress(EXIT_HASH), lovelace(2_000_000)
-                .merge(threadToken(EXIT_HASH)).merge(threadToken(OTHER_SCRIPT)), new OutputDatum.OutputDatumInline(
-                exit), Optional.empty());
+                .merge(threadToken(filled(0x7f, 28))).merge(threadToken(EXIT_HASH)),
+                new OutputDatum.OutputDatumInline(exit), Optional.empty());
         rejected(inbox(), inboxRefund(doubled).spending(ref(0x79, 0)));
         rejected(inbox(), inboxRefund(carrier(GatewayFixtures.scriptAddress(EXIT_HASH), EXIT_HASH, normalMode()))
                 .spending(ref(0x79, 0)));

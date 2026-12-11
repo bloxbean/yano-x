@@ -67,7 +67,7 @@ figures above:
 
 | Template | before | after |
 |---|---:|---:|
-| `ExitModeThreadPolicy` | 787 | 1,003 |
+| `ExitModeThreadPolicy` | 787 | 989 |
 | `ForcedInboxValidator` | 8,467 | 8,507 |
 | `AssetShardValidator` (template / applied) | 3,920 / 3,989 | 4,476 / 4,521 |
 | `AssetShardValidatorAiken` (template / applied) | 4,995 / 5,064 | 5,592 / 5,636 |
