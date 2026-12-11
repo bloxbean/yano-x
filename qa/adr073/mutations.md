@@ -1,6 +1,6 @@
 # ADR-073 M1: mutation evidence
 
-Each mutant removes or breaks one rule of ADR-073 in the implementation at `0021d93ae; M7, M9, M11, M13 and M14 re-run at 7d8c5147c`; the tests named for it are
+Each mutant removes or breaks one rule of ADR-073 in the implementation at `0021d93ae for M1-M15 (M7, M9, M11, M13 and M14 re-run at 7d8c5147c) and 338deed1c for M16-M20`; the tests named for it are
 run on the mutated code and must fail. Produced by applying each mutant to a clean worktree, running
 `./gradlew <module>:test --tests <class>`, reading the JUnit reports and restoring the code
 (the runner and the mutant definitions are in `qa/adr073/mutants/`).
@@ -22,6 +22,11 @@ run on the mutated code and must fail. Produced by applying each mutant to a cle
 | M13 | D9 | no check of retained height-1 consensus records at tip 0 | StickyViewProfileTest (5) | 2: StickyViewProfileTest.aStoreHoldingOnlyAnInstalledViewStarts; StickyViewProfileTest.retainedHeightOneRecordsOfAnotherProfileAreRefusedAtTipZero | yes |
 | M14 | D9 | the installed view's NewView is not counted among the checked records | StickyViewProfileTest (5) | 1: StickyViewProfileTest.aStoreHoldingOnlyAnInstalledViewStarts | yes |
 | M15 | D1/D4 | s as an index (the parent proposer's position in M(h - 1)) instead of a key | StickyViewGovernanceTest (4) | 3: StickyViewGovernanceTest.addingAMemberKeepsTheStickyLeader; StickyViewGovernanceTest.aParentThatRemovesItsOwnProposerCostsNoViewChange; StickyViewGovernanceTest.removingTheStickyLeaderHandsViewZeroToTheFixedProposer | yes |
+| M16 | D9 genesis | the deployment renderer hands the genesis generator the first validator in the fixed mode, not the selected proposer | DeploymentRendererTest (17) | 1: DeploymentRendererTest.passesTheSelectedSequencerToTheGenesisGenerator(Path) | yes |
+| M17 | D9 genesis | the showcase MPF/JMT genesis is built with the first member as proposer and without the mode | ShowcaseAuthenticatedMapConfigTest (2) | 1: ShowcaseAuthenticatedMapConfigTest.theMpfAndJmtGenesesCommitTheSelectedSequencer | yes |
+| M18 | D9 genesis | the governed-recipe (trust, DPP, feed) genesis is built with the first member as proposer and without the mode | TrustRegistryGenesisTest (4); GovernedGenesisSequencerRuntimeTest (3) | 3: TrustRegistryGenesisTest.theGenesisCommitsTheSelectedSequencer; GovernedGenesisSequencerRuntimeTest.aRotatingGenesisStarts; GovernedGenesisSequencerRuntimeTest.aFixedGenesisWithTheSecondValidatorAsProposerStarts | yes |
+| M19 | D9 records | a member writes its vote lock and the locked envelope in two writes | AppChainEngineConsensusHardeningTest (26) | 1: AppChainEngineConsensusHardeningTest.failedLockedEnvelopeWriteLeavesNeitherTheLockNorTheEnvelope | yes |
+| M20 | D9 config | startup does not check that the fixed proposer is a member | AppChainConfigParserTest (10) | 1: AppChainConfigParserTest.theFixedProposerMustBeAMemberWhereverItIsConfigured | yes |
 
 ## First failure message per mutant
 
@@ -40,3 +45,8 @@ run on the mutated code and must fail. Produced by applying each mutant to a cle
 - **M13** `StickyViewProfileTest.aStoreHoldingOnlyAnInstalledViewStarts()`: java.lang.AssertionError:  Expecting code to raise a throwable.
 - **M14** `StickyViewProfileTest.aStoreHoldingOnlyAnInstalledViewStarts()`: java.lang.AssertionError:  Expecting code not to raise a throwable but caught   "java.lang.IllegalStateException: App-chain 'engine-cluster' retained consensus profile is incompatible at tip 0: retained height-1 consensus records carry no consensus context to verify (expected=b45e87ecb809d3fc5f755b5
 - **M15** `StickyViewGovernanceTest.addingAMemberKeepsTheStickyLeader()`: org.opentest4j.AssertionFailedError: [view of height 16]  expected: 0L  but was: 1L
+- **M16** `DeploymentRendererTest.passesTheSelectedSequencerToTheGenesisGenerator(Path)`: java.lang.AssertionError:  Expecting actual:   ["fixed", "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"]
+- **M17** `ShowcaseAuthenticatedMapConfigTest.theMpfAndJmtGenesesCommitTheSelectedSequencer()`: java.lang.AssertionError: [jmt=false]  Found duplicate(s):   ["d3b1bedb6155b87acc36f955f58e11ac2095483cf1ac6169c15e947165c9be8d"]
+- **M18** `TrustRegistryGenesisTest.theGenesisCommitsTheSelectedSequencer()`: java.lang.AssertionError:  Found duplicate(s):   ["69cd7da8a80a154608df6ed500de0550ccf0e37a8281f083c3873ec976a5a1ec"]
+- **M19** `AppChainEngineConsensusHardeningTest.failedLockedEnvelopeWriteLeavesNeitherTheLockNorTheEnvelope()`: java.lang.AssertionError: [no lock without its envelope]  Expecting an empty Optional but was containing value: PrepareVoteLock[view=0, blockHash=[B@4887de2b]
+- **M20** `AppChainConfigParserTest.theFixedProposerMustBeAMemberWhereverItIsConfigured()`: java.lang.AssertionError:  Expecting code to raise a throwable.
