@@ -14,8 +14,9 @@ I11  KILLED        the outcome verifier derives the key from the proof's state h
 I11  KILLED        the on-chain verifier derives another height's key  [:sdk:proof-onchain:test --tests *BlockMessageRoot*]
 I15  KILLED        certificate evidence is accepted for any block  [:sdk:client:test --tests *MessageProofVerifierCertificateTest]
 I15  KILLED        the evidence block's hash is not compared  [:sdk:client:test --tests *MessageProofVerifierCertificateTest]
-I15  SURVIVED      the evidence block's height is not compared (the hash still binds it)  [:sdk:client:test --tests *MessageProofVerifierCertificateTest]
-I15  SURVIVED      the evidence block's messages root is not compared (the hash still binds it)  [:sdk:client:test --tests *MessageProofVerifierCertificateTest]
+I15  KILLED        the evidence block's height is not compared  [:sdk:client:test --tests *MessageProofVerifierCertificateTest]
+I15  KILLED        the evidence block's leaf count is not compared  [:sdk:client:test --tests *MessageProofVerifierCertificateTest]
+I15  KILLED        the evidence block's messages root is not compared  [:sdk:client:test --tests *MessageProofVerifierCertificateTest]
+I15  KILLED        the portable bundle ignores the certified message count  [:sdk:client:test --tests *PortableProofBundleTest]
 
-16 of 18 mutations killed by their tests
-exit 0
+20 of 20 mutations killed by their tests

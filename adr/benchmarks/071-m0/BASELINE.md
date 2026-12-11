@@ -25,6 +25,20 @@ counters) give, per window of blocks:
 T1 also records an in-process JFR profile of the payment phase and splits the samples of block work (the applier's
 thread and pool workers inside the MPF batch update) into state-root computation, Blake2b inside it, and state reads.
 
+### Limits of these numbers
+
+- **State reads.** The runs apply blocks with `execution.parallel.mode` off, so no parallel executor and no frozen
+  reader was used: every trie read was the applying thread's and is in the counters. (The counters now also count a
+  frozen reader's trie reads; that path was not exercised here.)
+- **Running compactions.** `num-running-compactions` is a database-wide RocksDB property. The harness used for these
+  runs summed it over the column families, so the `runningCompactions` field in the JSON rows is inflated by their
+  number (21); the harness now reads it once. No other field is affected.
+- **The per-block record.** The harness applies the machine without the block-message wrapper that a node adds, so
+  these runs omit its one write per block: about 1 in 5,400 MPF updates here (1,000 payments of about 5.4 updates
+  each). That is below the noise of these measurements, so the baselines are not regenerated for it.
+- **500 M entries.** The ADR asks for T15 at 100 M and 500 M entries. Only 100 M is recorded here; the 500 M run is
+  deferred to before M6, where it is compared with the bounded live state.
+
 ## Commands
 
 ```bash

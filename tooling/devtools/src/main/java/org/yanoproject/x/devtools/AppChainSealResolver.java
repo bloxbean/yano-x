@@ -118,20 +118,19 @@ public final class AppChainSealResolver {
      *
      * @param key relative to {@code yano.app-chain.chains[i].}
      */
-    /** The settings of the former block-message wrapper, removed by ADR-071 D1, under the open machines.* space. */
-    private static final String REMOVED_BLOCK_ENTRY_SETTINGS = "machines.finalized-block-message-root.";
-    /** The settings of the former finalized-message index, removed by ADR-071 D4, under machines.*. */
-    private static final String REMOVED_MESSAGE_INDEX_SETTINGS = "machines.finalized-message-index.";
+    /**
+     * Settings removed by ADR-071 under the open machines.* space: the former block-message wrapper's (D1), the
+     * payments receipt retention, now each node's storage tier (D2), and the former finalized-message index's (D4).
+     */
+    private static final List<String> REMOVED_MACHINE_SETTINGS = List.of("machines.finalized-block-message-root.",
+            "machines.asset-payments.receipts.retention", "machines.finalized-message-index.");
 
     public static SettingPlace settingPlace(String key) {
         if (key.isEmpty() || !key.equals(key.strip())) {
             return SettingPlace.UNKNOWN; // the node reads the key as written, so a padded key is never read
         }
-        if (key.startsWith(REMOVED_BLOCK_ENTRY_SETTINGS)) {
-            return SettingPlace.UNKNOWN; // ADR-071 D1: every chain writes the per-block entry; no node reads these
-        }
-        if (key.startsWith(REMOVED_MESSAGE_INDEX_SETTINGS)) {
-            return SettingPlace.UNKNOWN; // ADR-071 D4: the finalized-message index is gone; no node reads these
+        if (REMOVED_MACHINE_SETTINGS.stream().anyMatch(key::startsWith)) {
+            return SettingPlace.UNKNOWN; // ADR-071: no node reads these
         }
         if (key.startsWith("effects.executors.") || key.startsWith("sinks.") || key.equals("webhooks")
                 || key.startsWith("webhooks.")) {

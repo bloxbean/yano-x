@@ -172,7 +172,8 @@ public final class LargeStateHarness implements AutoCloseable {
                 directoryBytes(dir), totalSst.getOrDefault("mpf_nodes", 0L),
                 totalSst.values().stream().mapToLong(Long::longValue).sum(),
                 pending.values().stream().mapToLong(Long::longValue).sum(),
-                running.values().stream().mapToLong(Long::longValue).sum(), compaction[0], compaction[1]);
+                // A database-wide property: every column family reports the same count, so read it once.
+                running.values().stream().mapToLong(Long::longValue).max().orElse(0), compaction[0], compaction[1]);
     }
 
     /**

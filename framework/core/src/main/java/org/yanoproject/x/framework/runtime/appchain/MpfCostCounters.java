@@ -17,7 +17,8 @@ import java.util.concurrent.atomic.LongAdder;
  *       the per-update hash count of ADR-071 §9.</li>
  *   <li>{@code flushNanos}: wall time of those flushes (the state-root computation), serial or batch.</li>
  *   <li>{@code stateReads}, {@code stateReadNanos}: candidate reads that went to the trie (a value not written or read
- *       ahead in the block), and their wall time.</li>
+ *       ahead in the block), on the applying thread or through a parallel executor's frozen reader, and their wall
+ *       time.</li>
  * </ul>
  * <p>Store read latency and the cache hit rate are the node cache's ({@link MpfNodeCache.Stats}).</p>
  */
