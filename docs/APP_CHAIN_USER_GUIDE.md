@@ -1314,11 +1314,36 @@ Every snapshot carries a **signed manifest** (`snapshot-manifest.json` +
 `.sig`): the snapshotting member signs the chain id, height, tip block hash,
 state root, membership-epoch hash, last confirmed anchor and a sha256 of every
 file. On first start after a restore the node verifies — *before opening the
-database* — that the manifest is signed by a configured member key and that
-every file hash matches, then binds the opened ledger to the attested tip
-(height, block hash, state root, membership). Any mismatch refuses to start.
-A `.manifest-verified` marker skips re-verification on later restarts; legacy
-snapshots without a manifest still restore (integrity checks only).
+database* — that the manifest is signed by a configured member key, names the
+configured chain id, and that every file hash matches. It then binds the
+opened ledger to the attested tip (height, block hash, chain id, state root,
+membership, last anchor). Any mismatch refuses to start. Only after binding
+succeeds does the node write a `.manifest-verified-v2` marker, which skips
+re-verification on later restarts. A start that stopped after the store was
+opened but before that marker is refused on every later start until the
+snapshot is copied in again (below). Legacy snapshots without a manifest still restore (integrity
+checks only). The manifest and markers protect against a corrupt, mismatched or
+incomplete restore; they do not protect against someone with write access to the
+ledger directory, who could equally remove the manifest. Keep that directory
+writable only by the node's operator.
+
+Older builds wrote a `.manifest-verified` marker before binding. A ledger that
+carries only that marker is checked again on its first start after an upgrade:
+the manifest signature and chain id are verified, but not the file hashes,
+because the files have changed since that ledger was first opened. Then:
+
+- **tip above the manifest height** — the node has committed blocks since its
+  restore. It starts and writes the new marker; no action is needed.
+- **tip equal to the manifest height** — the ledger is bound to the manifest
+  in full, as on a fresh restore.
+- **tip below the manifest height** — a restore the older build should have
+  refused. The node refuses to start; re-copy the snapshot.
+
+Opening the database changes its files, so a restore must not be reused once
+its first start has begun. **If a restore is interrupted** (the node stops
+before it reports `Restored snapshot bound to manifest`), move the
+half-restored ledger directory to an archive path, **copy the snapshot** into
+the ledger path again, and start again.
 
 Independently of manifests, **every** start now recomputes the tip block hash
 and verifies the tip's finality certificate against membership-at-height — a
@@ -1497,6 +1522,136 @@ member key or change the membership with the admin API (§14.2). Until then the
 marker still binds each node to the member key and membership the cutover
 checked, and a direct admin membership, threshold or reset change is refused
 with `MEMBERSHIP_CUTOVER_TARGET_NOT_PASSED`.
+
+### 14.6 Resyncing a stranded member
+
+A member whose tip hash differs from the group's at the same height is
+stranded (consensus guide §8.5): it repeats `Catch-up block prev-hash mismatch`
+and falls behind. It is repaired from a healthy member's snapshot. Never touch
+L1 `chainstate`, the member key or the genesis id. Paths below:
+`<store>` is `<storage-path>/<chain-id>`.
+
+1. **Stop the stranded member** (stop preserves its stores).
+2. **Snapshot a healthy member (the donor).** Choose a donor whose tip is at
+   least the stranded store's tip − 2. A member keeps its own consensus records
+   only for its open height and its two newest committed heights, so
+   `export-sidecar` refuses a snapshot further below the stranded store's tip:
+   the sidecar would miss the member's own votes or timeouts at heights the
+   restore reopens. If no member is at or above that height, the group is
+   behind this member's certified branch: stop and investigate, do not resync.
+   - Donor running: `POST /api/v1/app-chain[/chains/{id}]/snapshot` with
+     `{"path":"<new directory>"}` (§14.3).
+   - Every member stopped (a cutover that halted on case (c), or a member
+     that needs a snapshot resync): on the donor's host, from its stopped store,
+
+     ```bash
+     ./yano.sh appchain cutover snapshot --store <donor store> --chain <chain-id> \
+         --signing-key-file <donor signing-key file> --out <new directory>
+     ```
+
+     The key file must be the donor's own signing key: the snapshot's
+     signature decides, on the restored node, whether it restores its own
+     snapshot or a donor's. The tool refuses a store a running node holds, a
+     key file that does not hold a 32-byte hex seed, and a key other than the
+     member the store's cutover marker names (checked when the marker names a
+     member and the store's tip is at or below the marker's target; a genesis
+     marker names no member); it never prints the key file's contents. It writes into `<new directory>.partial` and renames it once
+     the manifest is written. A donor whose signer is external
+     (`scheme:reference`, no key file) cannot take an offline snapshot. During
+     a stop-all cutover, choose a donor with a key file; on a chain that has
+     already cut over, the donor can instead be started alone and snapshotted
+     with the running snapshot above.
+3. **Export the stranded member's own records** from its stopped store,
+   against the snapshot that will replace it (a copy on this host):
+
+   ```bash
+   ./yano.sh appchain cutover export-sidecar --store <store> --chain <chain-id> \
+       --member <this member's public key> --snapshot <snapshot directory>
+   ```
+
+   It refuses a snapshot whose tip is below the store's tip − 2 (step 2).
+   It takes the member's own records above the snapshot's height (timeouts,
+   vote locks, prepared certificates and values, commit votes), finds the
+   height where the store's blocks first differ from the snapshot's (the fork
+   height, which it prints), and writes `<store>.resync-sidecar.json` beside
+   the store, bound to the snapshot's height and tip hash.
+
+   If the export reports a prepared certificate or commit vote (a
+   `consensus_highest_prepared_*` or `consensus_commit_vote_*` key under the
+   sidecar's `meta`, for example `jq '.meta | keys' <store>.resync-sidecar.json`),
+   stop: with intersecting quorums a stranded member cannot hold one above its
+   fork, so two quorums have diverged. Do not resync; investigate.
+
+   It refuses a store that is neither forked from the snapshot nor behind it
+   (the same blocks up to the snapshot's tip, and at or above it): that member
+   is not stranded. On a chain that has already cut over, restart it, or
+   choose a donor at or above its tip. During a stop-all cutover, leave it
+   stopped and go on with report, plan and mark (§14.5; it is on the target
+   or a prefix of it); if the donor's snapshot may predate a suspected
+   divergence, take one from a donor at or above this store's tip.
+
+   It also refuses when a sink would resume below the bodies the snapshot
+   keeps (its pruning horizon). Take the snapshot from a donor that keeps
+   those bodies; on a chain that has already cut over, the stranded node can
+   instead be started alone until its sinks have delivered. The refusal names
+   the sink's cursor key. A cursor left by a sink that is no longer configured
+   on this node has no consumer to protect: leave it out with
+   `--drop-sink-cursor <key>` (comma-separated for several) and export again.
+
+   Then **move, do not delete**, the
+   stranded store, its `<store>.cutover.json` marker, and the
+   chain's `appchain-indexers` directory to an archive path; the indexers are
+   derived and rebuild.
+4. **Place the snapshot.** Copy it unchanged into `<store>`, leaving the
+   sidecar beside it. Check the copy, then give the store its marker:
+
+   ```bash
+   ./yano.sh appchain cutover verify-snapshot --store <store> --chain <chain-id> \
+       --members <k1>,<k2>,...
+   ./yano.sh appchain cutover adopt --store <store> \
+       --from-marker <donor store>.cutover.json --member <this member's public key>
+   ```
+
+   With every member stopped during a cutover, do not adopt: report, plan and
+   mark every member again (§14.5); the restored member is now on the target
+   or a prefix of it.
+5. **Start the member.** Its first start verifies the manifest, binds the
+   store, discards the donor's records above the tip, imports the sidecar, and
+   then marks the restore verified (consensus guide §8.5). Keep the original
+   snapshot copy and the sidecar until the log shows `Restored snapshot bound
+   to manifest`: if the first start stops before that, the next start refuses
+   with "A restore ... was interrupted". Move the half-restored `<store>`
+   directory to an archive path, copy the snapshot into `<store>` again (the
+   sidecar stays beside it) and start again. A sidecar of another member, or
+   one exported against another snapshot, refuses the start: export it again
+   against this snapshot. A restore with no sidecar logs a WARN naming the
+   path it expected. The member then catches up over protocol 103.
+
+   Restoring a member's **own** snapshot (signed by its own key) keeps every
+   record in it: nothing is discarded and no sidecar is used. A sidecar beside
+   it refuses the start, because a sidecar goes with the donor's snapshot it
+   was exported against: place that snapshot instead. An older own snapshot
+   holds only the promises made before it was taken: the timeouts, votes and
+   locks the member signed after it are dropped, so restore an own snapshot
+   only when the member signed nothing at the heights above it.
+6. **Success check.** For one height `k` at or above the fork height, every
+   member's `GET /api/v1/app-chain/chains/{chainId}/state/proof/{keyHex}?height=k`
+   names the same certified `blockHash`, and at `k+1` the block's `prevHash`
+   equals it. `appchain status` shows `members agree`.
+
+**Observers and sinks.** The restored member keeps its own observation journal
+(from the sidecar; the donor's is bound to the donor's reporter key and is
+discarded) and its own sink cursors. Each sink resumes no later than the
+snapshot's height, and before the fork height: the stranded member delivered
+a block at the fork height that the group never finalized, and the group's
+block there is delivered again. Consumers receive some heights twice and must
+treat a later delivery of a height as replacing the earlier one. A metadata anchor the stranded member
+submitted stays on L1; the next anchor supersedes it.
+
+Without a snapshot, a member can start from an empty store and catch up from
+height 1 if the others still serve the whole history and the chain has no
+static admin membership epochs; give the empty store its marker with `adopt`
+first. Archived directories stay until reviewed.
 
 ## 15. Query surface
 

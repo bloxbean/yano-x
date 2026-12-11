@@ -44,6 +44,13 @@ class CutoverStoreLockTest {
 
             assertThatThrownBy(() -> AppChainCutover.report(store, "chain", KEY, BuildIdentity.current()))
                     .hasMessageContaining("is open in a running node");
+            // The §8 offline snapshot and sidecar export follow the same rule.
+            assertThatThrownBy(() -> AppChainCutover.snapshot(store, directory.resolve("snapshot"), "chain",
+                    new AppMessageSigner("11".repeat(32)))).hasMessageContaining("is open in a running node");
+            assertThatThrownBy(() -> AppChainCutover.exportSidecar(store, "chain", KEY,
+                    directory.resolve("snapshot")))
+                    .hasMessageContaining("is open in a running node");
+            assertThat(ResyncSidecar.pathFor(store)).doesNotExist();
         } finally {
             holder.destroy();
             holder.waitFor();

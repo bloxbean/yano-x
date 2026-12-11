@@ -19,6 +19,8 @@ import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.consensus.ConsensusDigests;
+import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
+import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
 
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -144,6 +146,8 @@ public final class AppChainCutover {
         private final List<ColumnFamilyHandle> handles = new ArrayList<>();
         private final ColumnFamilyHandle blocks;
         private final ColumnFamilyHandle meta;
+        /** The observation journal, or null for a store without one. */
+        private final ColumnFamilyHandle observations;
         /** Null for a store nothing has opened read-write (a checkpoint has no LOCK file). */
         private final java.nio.channels.FileChannel lockChannel;
         private final java.nio.channels.FileLock lock;
@@ -177,10 +181,15 @@ public final class AppChainCutover {
             RocksDB.loadLibrary();
             this.options = new DBOptions();
             this.columnOptions = new ColumnFamilyOptions();
-            List<ColumnFamilyDescriptor> descriptors = List.of(
+            List<ColumnFamilyDescriptor> descriptors = new ArrayList<>(List.of(
                     new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, columnOptions),
                     new ColumnFamilyDescriptor("app_blocks".getBytes(StandardCharsets.UTF_8), columnOptions),
-                    new ColumnFamilyDescriptor("app_meta".getBytes(StandardCharsets.UTF_8), columnOptions));
+                    new ColumnFamilyDescriptor("app_meta".getBytes(StandardCharsets.UTF_8), columnOptions)));
+            boolean withObservations = hasColumnFamily(storeDir, OBSERVATION_JOURNAL);
+            if (withObservations) {
+                descriptors.add(new ColumnFamilyDescriptor(OBSERVATION_JOURNAL.getBytes(StandardCharsets.UTF_8),
+                        columnOptions));
+            }
             try {
                 this.db = RocksDB.openReadOnly(options, storeDir.toString(), descriptors, handles);
             } catch (RocksDBException failure) {
@@ -192,6 +201,45 @@ public final class AppChainCutover {
             }
             this.blocks = handles.get(1);
             this.meta = handles.get(2);
+            this.observations = withObservations ? handles.get(3) : null;
+        }
+
+        private static final String OBSERVATION_JOURNAL = "app_observation_runtime_v1";
+
+        private static boolean hasColumnFamily(Path storeDir, String name) {
+            try (org.rocksdb.Options listing = new org.rocksdb.Options()) {
+                return RocksDB.listColumnFamilies(listing, storeDir.toString()).stream()
+                        .anyMatch(family -> name.equals(new String(family, StandardCharsets.UTF_8)));
+            } catch (RocksDBException failure) {
+                throw new IllegalStateException("Cannot list the column families of " + storeDir, failure);
+            }
+        }
+
+        /** Each meta record under {@code prefix}: its key and a reader for its value (read only when asked). */
+        void forEachMeta(String prefix, java.util.function.BiConsumer<String, java.util.function.Supplier<byte[]>>
+                action) {
+            byte[] start = prefix.getBytes(StandardCharsets.UTF_8);
+            try (RocksIterator iterator = db.newIterator(meta)) {
+                for (iterator.seek(start); iterator.isValid(); iterator.next()) {
+                    String key = new String(iterator.key(), StandardCharsets.UTF_8);
+                    if (!key.startsWith(prefix)) {
+                        break;
+                    }
+                    action.accept(key, iterator::value);
+                }
+            }
+        }
+
+        /** Each observation journal entry. */
+        void forEachObservation(java.util.function.BiConsumer<byte[], byte[]> action) {
+            if (observations == null) {
+                return;
+            }
+            try (RocksIterator iterator = db.newIterator(observations)) {
+                for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
+                    action.accept(iterator.key(), iterator.value());
+                }
+            }
         }
 
         long tipHeight() {
@@ -202,6 +250,22 @@ public final class AppChainCutover {
         byte[] tipHash() {
             byte[] value = meta("tip_hash");
             return value != null ? value : AppBlock.GENESIS_PREV_HASH;
+        }
+
+        /** The store's retained state-commitment identity; an empty store has none. */
+        StateCommitmentIdentity stateCommitmentIdentity() {
+            byte[] profile = meta("state_commitment_profile");
+            byte[] fingerprint = meta("state_commitment_fingerprint");
+            byte[] genesis = meta("state_commitment_genesis_id");
+            if (profile == null || fingerprint == null || genesis == null) {
+                throw new IllegalStateException("The store has no state-commitment identity (an empty store)");
+            }
+            StateCommitmentIdentity identity = StateCommitmentIdentity.explicit(
+                    StateCommitmentProfiles.require(new String(profile, StandardCharsets.US_ASCII)), genesis);
+            if (!Arrays.equals(identity.profile().formatFingerprint(), fingerprint)) {
+                throw new IllegalStateException("The store's state-commitment fingerprint is not its profile's");
+            }
+            return identity;
         }
 
         byte[] blockBytes(long height) {
@@ -917,6 +981,124 @@ public final class AppChainCutover {
         }
     }
 
+    // ==================================================================
+    // §8 resync: offline snapshot, sidecar export, snapshot check
+    // ==================================================================
+
+    /**
+     * The files a snapshot carries: the store's RocksDB files only. Anything else in the store directory (its lock,
+     * its info log, an earlier restore's manifest and markers, or a file an operator left there) is not copied.
+     */
+    private static boolean rocksDbFile(String name) {
+        return name.equals("CURRENT") || name.equals("IDENTITY") || name.matches("MANIFEST-[0-9]+")
+                || name.matches("OPTIONS-[0-9]+") || name.matches("[0-9]+\\.(sst|log|blob)");
+    }
+
+    /**
+     * ADR-068 §8 offline snapshot of a stopped store: its files (held under the store's LOCK, by the same rule as
+     * {@code report}), then the manifest #147 writes, built from the copy itself and signed with this member's key.
+     * A stopped store is a consistent checkpoint.
+     *
+     * @return the snapshot height
+     */
+    static long snapshot(Path storeDir, Path outDir, String chainId, AppMessageSigner signer) {
+        Path target = outDir.toAbsolutePath().normalize();
+        if (Files.exists(target)) {
+            throw new IllegalArgumentException(outDir + " exists; a snapshot goes into a new directory");
+        }
+        // Written beside its final name and renamed once its manifest is written: a snapshot directory under the
+        // final name is always complete.
+        Path partial = target.resolveSibling(target.getFileName() + ".partial");
+        if (Files.exists(partial)) {
+            throw new IllegalArgumentException(partial + " exists (an interrupted snapshot); remove it first");
+        }
+        StateCommitmentIdentity identity;
+        try (StoreReader store = new StoreReader(storeDir)) {
+            // The marker binds the store to its member until the tip passes the target (as the node's start does;
+            // a documented key rotation after the target changes the key). A genesis marker names no member.
+            CutoverMarker marker = CutoverMarker.read(storeDir);
+            if (marker != null && !marker.member.isEmpty() && store.tipHeight() <= marker.targetHeight
+                    && !marker.member.equalsIgnoreCase(signer.publicKeyHex())) {
+                throw new IllegalArgumentException("The store's cutover marker names member " + marker.member
+                        + ", not the signing key's " + signer.publicKeyHex() + ": an offline snapshot is signed "
+                        + "with the key of the member whose store it is");
+            }
+            identity = store.stateCommitmentIdentity();
+            try (var files = Files.list(storeDir)) {
+                Files.createDirectories(partial);
+                for (Path file : files.filter(Files::isRegularFile).toList()) {
+                    String name = file.getFileName().toString();
+                    if (rocksDbFile(name)) {
+                        Files.copy(file, partial.resolve(name));
+                    }
+                }
+            } catch (IOException failure) {
+                throw new IllegalStateException("Cannot copy the store " + storeDir + " to " + partial, failure);
+            }
+        }
+        AppLedgerStore.CheckpointTip tip = AppLedgerStore.readCheckpointTip(partial.toString(),
+                List.of(MEMBER_EPOCHS, "anchor_last_tx", "anchor_last_height"));
+        SnapshotManifest.write(partial, chainId, tip.height(), tip.blockHash(), tip.stateRoot(),
+                tip.metaBytes(MEMBER_EPOCHS), tip.metaString("anchor_last_tx"),
+                tip.metaLong("anchor_last_height", 0L), tip.columnFamilies(), identity, signer);
+        try {
+            Files.move(partial, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot rename the snapshot " + partial + " to " + target, failure);
+        }
+        return tip.height();
+    }
+
+    /**
+     * ADR-068 §8 step 4, before the restored member starts: the copied snapshot's signature (by a member key) and
+     * file hashes, then the copy opened read-only and compared with the manifest (height, tip hash, chain id, state
+     * root, membership epochs, last anchor). Writes nothing.
+     */
+    static long verifySnapshot(Path snapshotDir, String chainId, Set<String> members) {
+        Set<String> trusted = new TreeSet<>();
+        members.forEach(key -> trusted.add(requireKey(key, "members")));
+        SnapshotManifest.PreOpen verified = SnapshotManifest.verifyPreOpen(snapshotDir, trusted, chainId,
+                org.slf4j.helpers.NOPLogger.NOP_LOGGER, false);
+        if (verified == null) {
+            throw new IllegalStateException("No snapshot to check in " + snapshotDir
+                    + " (no manifest, or the restore already completed)");
+        }
+        try (StoreReader store = new StoreReader(snapshotDir)) {
+            long tip = store.tipHeight();
+            byte[] tipBlock = tip == 0 ? null : store.blockBytes(tip);
+            AppBlock block = tipBlock == null ? null : AppBlockCodec.deserialize(tipBlock);
+            byte[] anchorHeight = store.meta("anchor_last_height");
+            byte[] anchorTx = store.meta("anchor_last_tx");
+            SnapshotManifest.verifyPostOpen(verified.manifest(), tip,
+                    block == null ? null : AppBlockCodec.blockHash(block), block == null ? null : block.chainId(),
+                    store.meta("state_root"), store.meta(MEMBER_EPOCHS),
+                    anchorTx == null ? null : new String(anchorTx, StandardCharsets.UTF_8),
+                    anchorHeight == null ? 0L : ByteBuffer.wrap(anchorHeight).getLong(),
+                    store.stateCommitmentIdentity());
+            return tip;
+        }
+    }
+
+    /**
+     * ADR-068 §8 step 3: the stranded member's own records, from its stopped store, against the snapshot that will
+     * replace it (the records above its tip, its tip hash, the fork height), into the sidecar beside the store.
+     */
+    static ResyncSidecar exportSidecar(Path storeDir, String chainId, String member, Path snapshotDir) {
+        return exportSidecar(storeDir, chainId, member, snapshotDir, Set.of());
+    }
+
+    /** As {@link #exportSidecar(Path, String, String, Path)}, leaving out the named sink cursors. */
+    static ResyncSidecar exportSidecar(Path storeDir, String chainId, String member, Path snapshotDir,
+                                       Set<String> droppedSinkCursors) {
+        String memberKey = requireKey(member, "member");
+        ResyncSidecar sidecar;
+        try (StoreReader store = new StoreReader(storeDir); StoreReader snapshot = new StoreReader(snapshotDir)) {
+            sidecar = ResyncSidecar.export(store, snapshot, chainId, memberKey, droppedSinkCursors);
+        }
+        sidecar.write(storeDir);
+        return sidecar;
+    }
+
     static String digest(JsonNode document) {
         try {
             byte[] canonical = new ObjectMapper().writeValueAsBytes(document);
@@ -961,6 +1143,17 @@ public final class AppChainCutover {
                                                       join: a marker for an empty or restored store
               release-pruning-hold --store <dir>      lift the body-pruning hold once every member is at T
               show   --store <dir>                    print the marker beside a store
+
+            Resync (§8), every store stopped:
+              snapshot --store <dir> --chain <id> --signing-key-file <file> --out <new dir>
+                                                      offline snapshot of a stopped (healthy) store
+              verify-snapshot --store <copied snapshot> --chain <id> --members <hex,...>
+                                                      check a copied snapshot before its first start
+              export-sidecar --store <dir> --chain <id> --member <hex> --snapshot <snapshot dir>
+                             [--drop-sink-cursor <key>[,<key>...]]
+                                                      the stranded member's own records above the snapshot's
+                                                      tip, and its fork height, beside its store (a cursor
+                                                      of a sink no longer configured can be left out)
 
             The members, threshold and sizes are the chain's genesis configuration. The node refuses to start on a
             marker whose member, sizes or build differ from its own.
@@ -1040,6 +1233,31 @@ public final class AppChainCutover {
                     releasePruningHold(Path.of(required(options, "store")));
                     out.println("Body-pruning hold released");
                 }
+                case "snapshot" -> {
+                    String key = signingKeyFile(Path.of(required(options, "signing-key-file")));
+                    long height = snapshot(Path.of(required(options, "store")), Path.of(required(options, "out")),
+                            required(options, "chain"), new AppMessageSigner(key));
+                    out.println("Snapshot written to " + required(options, "out") + " at height " + height);
+                }
+                case "verify-snapshot" -> {
+                    long height = verifySnapshot(Path.of(required(options, "store")), required(options, "chain"),
+                            Set.of(required(options, "members").split(",")));
+                    out.println("Snapshot verified: height " + height + "; its manifest, files and contents agree");
+                }
+                case "export-sidecar" -> {
+                    String dropped = options.getOrDefault("drop-sink-cursor", "");
+                    ResyncSidecar sidecar = exportSidecar(Path.of(required(options, "store")),
+                            required(options, "chain"), required(options, "member"),
+                            Path.of(required(options, "snapshot")), dropped.isBlank() ? Set.of()
+                                    : Set.of(dropped.split(",")));
+                    if (sidecar.forkHeight > 0) {
+                        out.println("The store forked from the snapshot at height " + sidecar.forkHeight
+                                + "; its sinks resume before it");
+                    }
+                    out.println("Sidecar written: " + ResyncSidecar.pathFor(Path.of(required(options, "store")))
+                            + " (" + sidecar.meta.size() + " consensus records, " + sidecar.observations.size()
+                            + " observation journal entries, " + sidecar.sinkCursors.size() + " sink cursors)");
+                }
                 case "show" -> {
                     CutoverMarker marker = CutoverMarker.read(Path.of(required(options, "store")));
                     out.println(marker == null ? "No cutover marker" : marker.toString());
@@ -1058,6 +1276,21 @@ public final class AppChainCutover {
             err.println("Cutover command failed: " + failure.getMessage());
             return 1;
         }
+    }
+
+    /**
+     * The signing seed from a key file: exactly 64 hex characters after trimming. Validate the key file; never echo
+     * its contents (no message, exception or log line carries them).
+     */
+    private static String signingKeyFile(Path file) throws IOException {
+        if (!Files.isRegularFile(file) || Files.size(file) > 1024) {
+            throw new IllegalArgumentException("the signing-key file does not hold a 32-byte hex seed");
+        }
+        String key = Files.readString(file, StandardCharsets.UTF_8).trim();
+        if (!key.matches("[0-9a-fA-F]{64}")) {
+            throw new IllegalArgumentException("the signing-key file does not hold a 32-byte hex seed");
+        }
+        return key.toLowerCase(Locale.ROOT);
     }
 
     private static Map<String, String> options(String[] args) {

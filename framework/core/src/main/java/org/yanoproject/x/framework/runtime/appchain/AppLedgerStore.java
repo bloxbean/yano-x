@@ -33,6 +33,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -41,6 +42,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 
 /**
@@ -99,7 +101,6 @@ public final class AppLedgerStore implements AutoCloseable {
             "mpf_proof_prune_watermark";
     private static final String KEY_MPF_PROOF_GC_COMPLETED_WATERMARK =
             "mpf_proof_gc_completed_watermark";
-    private static final String KEY_VOTE_LOCK_PREFIX = "vote_lock_";
 
     private final RocksDB db;
     private final DBOptions dbOptions;
@@ -710,14 +711,114 @@ public final class AppLedgerStore implements AutoCloseable {
      * state (blocks, MPF trie, message index) with no replay. The new member
      * then catches up any blocks after the snapshot over protocol 103.
      *
+     * <p>The returned tip is read back from the checkpoint itself, not from the
+     * live ledger: blocks keep committing while the snapshot is taken, so only
+     * the checkpoint's own contents can describe it.
+     *
      * @param snapshotPath directory to create the checkpoint in (must not exist)
+     * @return the tip and state root the checkpoint holds
      */
-    void createSnapshot(String snapshotPath) {
-        try (org.rocksdb.Checkpoint checkpoint = org.rocksdb.Checkpoint.create(db)) {
+    CheckpointTip createSnapshot(String snapshotPath) {
+        return createSnapshot(snapshotPath, List.of());
+    }
+
+    /** As {@link #createSnapshot(String)}, also reading {@code metaKeys} from the checkpoint. */
+    CheckpointTip createSnapshot(String snapshotPath, Collection<String> metaKeys) {
+        try (Checkpoint checkpoint = Checkpoint.create(db)) {
             checkpoint.createCheckpoint(snapshotPath);
-            log.info("App-chain ledger snapshot created at {} (tip height {})", snapshotPath, tipHeight());
         } catch (RocksDBException e) {
             throw new RuntimeException("Failed to snapshot app ledger to " + snapshotPath, e);
+        }
+        afterSnapshotCheckpoint.run();
+        CheckpointTip tip = readCheckpointTip(snapshotPath, metaKeys);
+        log.info("App-chain ledger snapshot created at {} (tip height {})", snapshotPath, tip.height());
+        return tip;
+    }
+
+    /**
+     * Test hook between the checkpoint and reading it back, inert in production;
+     * it lets a test commit a block exactly inside that window.
+     */
+    private volatile Runnable afterSnapshotCheckpoint = () -> { };
+
+    void injectAfterSnapshotCheckpoint(Runnable hook) {
+        this.afterSnapshotCheckpoint = hook != null ? hook : () -> { };
+    }
+
+    /**
+     * Open a checkpoint read-only and read its tip. A read-only open writes no
+     * file (not even the info log), so the files the manifest hashes are exactly
+     * the checkpoint's.
+     */
+    static CheckpointTip readCheckpointTip(String checkpointPath, Collection<String> metaKeys) {
+        List<ColumnFamilyHandle> handles = new ArrayList<>();
+        try (Options listOptions = new Options();
+             DBOptions options = new DBOptions();
+             ColumnFamilyOptions cfOptions = new ColumnFamilyOptions()) {
+            List<String> columnFamilies = RocksDB.listColumnFamilies(listOptions, checkpointPath).stream()
+                    .map(name -> new String(name, StandardCharsets.UTF_8))
+                    .toList();
+            // Read-only open may name a subset of the column families
+            List<ColumnFamilyDescriptor> descriptors = List.of(
+                    new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, cfOptions),
+                    new ColumnFamilyDescriptor(CF_BLOCKS, cfOptions),
+                    new ColumnFamilyDescriptor(CF_META, cfOptions));
+            RocksDB checkpointDb = RocksDB.openReadOnly(options, checkpointPath, descriptors, handles);
+            try {
+                ColumnFamilyHandle blocks = handles.get(1);
+                ColumnFamilyHandle meta = handles.get(2);
+                byte[] heightBytes = checkpointDb.get(meta, KEY_TIP_HEIGHT);
+                long height = heightBytes != null ? ByteBuffer.wrap(heightBytes).getLong() : 0L;
+                byte[] blockHash = null;
+                if (height > 0) {
+                    byte[] blockBytes = checkpointDb.get(blocks, heightKey(height));
+                    if (blockBytes == null) {
+                        throw new IllegalStateException(
+                                "Snapshot checkpoint has no block at its tip height " + height);
+                    }
+                    blockHash = AppBlockCodec.blockHash(AppBlockCodec.deserialize(blockBytes));
+                }
+                Map<String, byte[]> metaValues = new LinkedHashMap<>();
+                for (String key : metaKeys) {
+                    byte[] value = checkpointDb.get(meta, key.getBytes(StandardCharsets.UTF_8));
+                    if (value != null) {
+                        metaValues.put(key, value);
+                    }
+                }
+                return new CheckpointTip(height, blockHash,
+                        checkpointDb.get(meta, KEY_STATE_ROOT), metaValues, columnFamilies);
+            } finally {
+                handles.forEach(ColumnFamilyHandle::close);
+                checkpointDb.close();
+            }
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to read the tip of app ledger snapshot " + checkpointPath, e);
+        }
+    }
+
+    /**
+     * Tip of a snapshot checkpoint and the column families it carries;
+     * {@code blockHash} and {@code stateRoot} are null for an empty ledger.
+     */
+    record CheckpointTip(long height, byte[] blockHash, byte[] stateRoot, Map<String, byte[]> meta,
+                         List<String> columnFamilies) {
+        CheckpointTip {
+            meta = Map.copyOf(meta);
+            columnFamilies = List.copyOf(columnFamilies);
+        }
+
+        byte[] metaBytes(String key) {
+            return meta.get(key);
+        }
+
+        String metaString(String key) {
+            byte[] value = meta.get(key);
+            return value != null ? new String(value, StandardCharsets.UTF_8) : null;
+        }
+
+        long metaLong(String key, long defaultValue) {
+            byte[] value = meta.get(key);
+            return value != null ? ByteBuffer.wrap(value).getLong() : defaultValue;
         }
     }
 
@@ -1043,11 +1144,107 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     private static byte[] voteLockEnvelopeKey(long height) {
-        return (KEY_VOTE_LOCK_PREFIX + "env_" + height).getBytes(StandardCharsets.UTF_8);
+        return ConsensusRecordKeys.voteLockEnvelope(height);
     }
 
     private static byte[] voteLockViewKey(long height) {
-        return (KEY_VOTE_LOCK_PREFIX + "view_" + height).getBytes(StandardCharsets.UTF_8);
+        return ConsensusRecordKeys.voteLockView(height);
+    }
+
+    /**
+     * Stage the removal of every per-height consensus record of {@code height} without reading: deletes of the exact
+     * keys, and one range delete of each {@code <family><height>_} interval that holds that height's view-suffixed
+     * records (no other height's key falls in it).
+     */
+    private void stageConsensusRecordDeletes(WriteBatch batch, long height) throws RocksDBException {
+        for (byte[] key : ConsensusRecordKeys.exactKeys(height)) {
+            batch.delete(metaCf, key);
+        }
+        for (byte[] prefix : ConsensusRecordKeys.suffixedPrefixes(height)) {
+            batch.deleteRange(metaCf, prefix, ConsensusRecordKeys.upperBound(prefix));
+        }
+    }
+
+    private final Object consensusRecordSweepLock = new Object();
+    private int consensusRecordSweepFamily;
+    private byte[] consensusRecordSweepResume;
+    private long consensusRecordSweepCleaned;
+
+    /**
+     * One bounded step of the startup sweep that removes the per-height consensus records of committed heights
+     * that commit-time removal never saw: records written before it existed, or carried in a ledger copied from
+     * another node. Only heights at most {@code tip - RETAINED_HEIGHTS} are touched, so the open height's vote lock
+     * and every record a reader can ask for stay. Each family is scanned once in key order from an in-memory
+     * position; a height skipped because it was still recent is removed by a later commit. Safe to repeat.
+     *
+     * @param maxHeights the most heights cleaned by this step
+     * @param maxKeys the most keys this step examines, whatever heights they name
+     * @return true while families remain to be scanned
+     */
+    boolean sweepConsensusRecords(int maxHeights, int maxKeys) {
+        if (maxHeights <= 0 || maxKeys <= 0) {
+            throw new IllegalArgumentException("sweep bounds must be positive");
+        }
+        synchronized (consensusRecordSweepLock) {
+            List<ConsensusRecordKeys.Family> families = ConsensusRecordKeys.SWEEP_FAMILIES;
+            long bound = tipHeight() - ConsensusRecordKeys.RETAINED_HEIGHTS;
+            TreeSet<Long> heights = new TreeSet<>();
+            int[] visited = {0};
+            try {
+                while (consensusRecordSweepFamily < families.size()
+                        && heights.size() < maxHeights && visited[0] < maxKeys) {
+                    if (scanConsensusRecordFamily(families.get(consensusRecordSweepFamily), bound, heights,
+                            maxHeights, visited, maxKeys)) {
+                        consensusRecordSweepFamily++;
+                        consensusRecordSweepResume = null;
+                    }
+                }
+                if (!heights.isEmpty()) {
+                    try (WriteBatch batch = new WriteBatch(); WriteOptions options = new WriteOptions()) {
+                        for (long height : heights) {
+                            stageConsensusRecordDeletes(batch, height);
+                        }
+                        db.write(options, batch);
+                    }
+                    consensusRecordSweepCleaned += heights.size();
+                }
+            } catch (RocksDBException failure) {
+                throw new RuntimeException("Failed to sweep committed consensus records", failure);
+            }
+            boolean more = consensusRecordSweepFamily < families.size();
+            if (!more && consensusRecordSweepCleaned > 0) {
+                log.info("Removed the consensus records of {} committed app-chain height(s)",
+                        consensusRecordSweepCleaned);
+                consensusRecordSweepCleaned = 0;
+            }
+            return more;
+        }
+    }
+
+    /** Collect collectible heights from one family within the step's budgets; true when the family is exhausted. */
+    private boolean scanConsensusRecordFamily(ConsensusRecordKeys.Family family, long bound, TreeSet<Long> heights,
+                                              int maxHeights, int[] visited, int maxKeys) throws RocksDBException {
+        try (Slice upper = new Slice(family.upper());
+             ReadOptions options = new ReadOptions().setIterateUpperBound(upper);
+             RocksIterator iterator = db.newIterator(metaCf, options)) {
+            byte[] resume = consensusRecordSweepResume;
+            iterator.seek(resume != null ? resume : family.lower());
+            if (resume != null && iterator.isValid() && Arrays.equals(iterator.key(), resume)) {
+                iterator.next();
+            }
+            while (iterator.isValid() && heights.size() < maxHeights && visited[0] < maxKeys) {
+                byte[] key = iterator.key();
+                long height = ConsensusRecordKeys.height(family, key);
+                if (height >= 1 && height <= bound) {
+                    heights.add(height);
+                }
+                consensusRecordSweepResume = key;
+                visited[0]++;
+                iterator.next();
+            }
+            iterator.status();
+            return !iterator.isValid();
+        }
     }
 
     /**
@@ -1146,6 +1343,12 @@ public final class AppLedgerStore implements AutoCloseable {
                 byte[] committed = getMeta(key);
                 long floor = Math.max(committed == null ? 0 : ByteBuffer.wrap(committed).getLong(), seqEntry.getValue());
                 batch.put(metaCf, key, longBytes(floor));
+            }
+            // The per-height consensus records of a committed height are never read again (see
+            // ConsensusRecordKeys); remove an older height's records atomically with this commit.
+            long collectible = block.height() - ConsensusRecordKeys.RETAINED_HEIGHTS;
+            if (collectible >= 1) {
+                stageConsensusRecordDeletes(batch, collectible);
             }
             stateCommitFaults.at(StateCommitFaultInjector.FaultPoint.BEFORE_DURABLE_WRITE);
             try (WriteOptions writeOptions = new WriteOptions().setSync(true)) {
@@ -2613,6 +2816,49 @@ public final class AppLedgerStore implements AutoCloseable {
         }
     }
 
+    /** Every meta key under {@code prefix}, in key order; values are not read. */
+    List<String> metaKeys(String prefix) {
+        byte[] keyPrefix = prefix.getBytes(StandardCharsets.UTF_8);
+        List<String> keys = new ArrayList<>();
+        try (RocksIterator iterator = db.newIterator(metaCf)) {
+            for (iterator.seek(keyPrefix); iterator.isValid() && startsWith(iterator.key(), keyPrefix);
+                 iterator.next()) {
+                keys.add(new String(iterator.key(), StandardCharsets.UTF_8));
+            }
+            iterator.status();
+            return keys;
+        } catch (RocksDBException failure) {
+            throw new RuntimeException("Failed to scan app ledger metadata keys", failure);
+        }
+    }
+
+    /**
+     * ADR-068 §8 first start of a restored store, as one synchronous batch: remove the donor's records (meta keys
+     * and its observation journal) and write this member's own from its sidecar. Either all of it reaches disk or
+     * none.
+     */
+    void resyncReplace(Collection<String> metaDeletes, Map<String, byte[]> metaPuts,
+                       Collection<byte[]> observationDeletes, List<ObservationRuntimeEntry> observationPuts) {
+        try (WriteBatch batch = new WriteBatch();
+             WriteOptions options = new WriteOptions().setSync(true)) {
+            for (String key : metaDeletes) {
+                batch.delete(metaCf, key.getBytes(StandardCharsets.UTF_8));
+            }
+            for (byte[] key : observationDeletes) {
+                batch.delete(observationRuntimeCf, key);
+            }
+            for (Map.Entry<String, byte[]> entry : metaPuts.entrySet()) {
+                batch.put(metaCf, entry.getKey().getBytes(StandardCharsets.UTF_8), entry.getValue());
+            }
+            for (ObservationRuntimeEntry entry : observationPuts) {
+                batch.put(observationRuntimeCf, entry.key(), entry.value());
+            }
+            db.write(options, batch);
+        } catch (RocksDBException failure) {
+            throw new RuntimeException("Failed to replace the donor's records with this member's own", failure);
+        }
+    }
+
     Map<String, byte[]> metaEntries(String prefix, int limit) {
         if (prefix == null || prefix.isEmpty() || limit <= 0) {
             throw new IllegalArgumentException("invalid metadata prefix scan");
@@ -2809,7 +3055,7 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     private static byte[] voteLockKey(long height) {
-        return (KEY_VOTE_LOCK_PREFIX + height).getBytes(StandardCharsets.UTF_8);
+        return ConsensusRecordKeys.voteLock(height);
     }
 
     private static byte[] heightKey(long height) {

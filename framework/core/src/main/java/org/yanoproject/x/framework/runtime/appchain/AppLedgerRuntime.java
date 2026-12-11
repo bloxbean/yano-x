@@ -153,6 +153,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private static final int SEEN_IDS_HARD_CAP = 200_000;
     private static final long CONNECT_INTERVAL_SECONDS = 5;
     private static final long KEEPALIVE_INTERVAL_SECONDS = 20;
+    /** Bounds of one step of the startup sweep of committed consensus records (see AppLedgerStore). */
+    private static final int CONSENSUS_RECORD_SWEEP_HEIGHTS_PER_STEP = 1_000;
+    private static final int CONSENSUS_RECORD_SWEEP_KEYS_PER_STEP = 10_000;
+    private static final long CONSENSUS_RECORD_SWEEP_DELAY_MS = 100;
+    /** Delay of the first sweep step after the scheduler starts, and of a retry while startup is still running. */
+    volatile long consensusRecordSweepStartDelayMs = 5_000;
     private static final int QUERY_QUEUE_CAPACITY = 16;
     private static final long QUERY_TIMEOUT_SECONDS = 2;
     private static final int MAX_QUERY_PATH_CHARACTERS = AppQueryPath.MAX_LENGTH;
@@ -181,6 +187,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     protected final SignerProvider signer;
     protected final MemberGroup group;
+    /** The configured member keys; trusted to sign a restored snapshot's manifest. */
+    private final Set<String> configuredMembers;
     /**
      * Own envelope sequence. Seeded from the wall clock so a restart never
      * reuses a lower seq (ADR 008.1 I1.2 — replay floor would reject it);
@@ -571,7 +579,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             this.log = Objects.requireNonNull(log, "log");
             this.signer = SignerProviders.resolveFromRegistry(
                     config.signingKeyHex(), pluginProviders, log);
-            this.group = new MemberGroup(normalizedMembers, config.threshold());
+            this.configuredMembers = Set.copyOf(normalizedMembers);
+            this.group = new MemberGroup(configuredMembers, config.threshold());
             this.observationSettings = ObservationSettings.from(config, group);
             this.seenMessageIds = new SeenMessageIds(SEEN_IDS_HARD_CAP);
             this.pool = new AppMsgPool(config.poolMaxMessages(), observationSettings.profile().maxTicksInPool());
@@ -3438,6 +3447,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private void loadMemberOverride(AppLedgerStore ledgerStore) {
         String encoded = ledgerStore.metaString(META_MEMBER_EPOCHS);
         if (encoded == null || encoded.isBlank()) {
+            // No stored override: the configured membership, even if an earlier
+            // start on this runtime loaded another ledger's membership
+            group.load(List.of(new MemberGroup.Epoch(0, configuredMembers, config.threshold())));
             return;
         }
         group.load(MemberGroup.decode(encoded));
@@ -3724,23 +3736,20 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (currentLedger == null) {
             throw new IllegalStateException("App chain has no ledger (sequencing disabled)");
         }
-        currentLedger.createSnapshot(snapshotPath);
-        long tip = currentLedger.tipHeight();
-        // Signed manifest binds the checkpoint to this certified tip (008.1 I1.7)
-        byte[] tipHash = tip > 0
-                ? currentLedger.block(tip)
-                        .map(AppBlockCodec::blockHash)
-                        .orElse(null)
-                : null;
-        String epochsEncoded = currentLedger.metaString(META_MEMBER_EPOCHS);
+        // Signed manifest binds the checkpoint to its certified tip (008.1 I1.7).
+        // Tip, root, membership and anchor are read from the checkpoint itself:
+        // the live ledger may already have committed past it.
+        AppLedgerStore.CheckpointTip tip = currentLedger.createSnapshot(snapshotPath,
+                List.of(META_MEMBER_EPOCHS, "anchor_last_tx", "anchor_last_height"));
         SnapshotManifest.write(java.nio.file.Path.of(snapshotPath),
-                config.chainId(), tip, tipHash, currentLedger.stateRoot(),
-                epochsEncoded != null ? epochsEncoded.getBytes(java.nio.charset.StandardCharsets.UTF_8) : null,
-                currentLedger.metaString("anchor_last_tx"),
-                currentLedger.metaLong("anchor_last_height", 0L),
+                config.chainId(), tip.height(), tip.blockHash(), tip.stateRoot(),
+                tip.metaBytes(META_MEMBER_EPOCHS),
+                tip.metaString("anchor_last_tx"),
+                tip.metaLong("anchor_last_height", 0L),
+                tip.columnFamilies(),
                 stateCommitmentIdentity,
                 signer);
-        return tip;
+        return tip.height();
     }
 
     @Override
@@ -4470,9 +4479,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // snapshot must carry a valid member-signed manifest and intact file
             // hashes BEFORE RocksDB mutates the files. No manifest = legacy
             // snapshot/normal dir; verified marker = already checked.
-            com.fasterxml.jackson.databind.JsonNode restoredManifest =
+            SnapshotManifest.PreOpen restored =
                     SnapshotManifest.verifyPreOpen(java.nio.file.Path.of(ledgerPath),
-                            group.members(), log);
+                            configuredMembers, config.chainId(), log);
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
             this.ledger = ledgerStore;
@@ -4487,21 +4496,21 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // the engine — rotated membership survives restarts and wins over
             // the static config.
             loadMemberOverride(ledgerStore);
-            if (restoredManifest != null) {
+            boolean advancedSinceRestore = restored != null && restored.legacyMarker()
+                    && advancedPastLegacyRestore(restored, ledgerStore.tipHeight());
+            if (restored != null && !advancedSinceRestore) {
                 String epochsEncoded = ledgerStore.metaString(META_MEMBER_EPOCHS);
                 long tipH = ledgerStore.tipHeight();
-                byte[] tipHash = tipH > 0
-                        ? ledgerStore.block(tipH)
-                                .map(AppBlockCodec::blockHash)
-                                .orElse(null)
-                        : null;
-                SnapshotManifest.verifyPostOpen(restoredManifest, tipH, tipHash,
+                Optional<AppBlock> tipBlock = tipH > 0 ? ledgerStore.block(tipH) : Optional.empty();
+                SnapshotManifest.verifyPostOpen(restored.manifest(), tipH,
+                        tipBlock.map(AppBlockCodec::blockHash).orElse(null),
+                        tipBlock.map(AppBlock::chainId).orElse(null),
                         ledgerStore.stateRoot(),
                         epochsEncoded != null
                                 ? epochsEncoded.getBytes(java.nio.charset.StandardCharsets.UTF_8) : null,
+                        ledgerStore.metaString("anchor_last_tx"),
+                        ledgerStore.metaLong("anchor_last_height", 0L),
                         stateCommitmentIdentity);
-                log.info("Restored snapshot bound to manifest: height {}, chain '{}'",
-                        tipH, config.chainId());
             }
             // L1 observer identity is consensus-critical: it is part of every block's consensus context.
             byte[] l1NetworkGenesisId = l1NetworkGenesisId();
@@ -4519,6 +4528,34 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             verifyTipCert(ledgerStore, height -> AppChainEngine.consensusContextDigest(config, group, genesisId,
                     consensusProfile, observerProfileDigest, observationProfileDigest, height));
             verifyCutoverMarker(ledgerStore, marker);
+            boolean sidecarPresent = Files.exists(ResyncSidecar.pathFor(Path.of(ledgerPath)));
+            if (restored != null && !restored.legacyMarker()) {
+                // ADR-068 §8 first start, after verify and bind: discard the donor's records and import this
+                // member's own from its sidecar, in one batch, before the verified marker.
+                importResyncSidecar(ledgerStore, restored);
+            } else if (restored != null && sidecarPresent) {
+                throw new IllegalStateException("App-chain '" + config.chainId() + "': a resync sidecar "
+                        + ResyncSidecar.pathFor(Path.of(ledgerPath)) + " sits beside a store that an earlier build "
+                        + "restored without importing sidecars; this start would ignore it. If this member is "
+                        + "stranded, resync it again: a fresh snapshot, the sidecar exported against that snapshot, "
+                        + "then this start. If the sidecar belongs to an earlier resync, move it to an archive path");
+            } else if (sidecarPresent) {
+                log.warn("App-chain '{}': a resync sidecar {} sits beside a store that is not being restored; it is "
+                        + "ignored", config.chainId(), ResyncSidecar.pathFor(Path.of(ledgerPath)));
+            }
+            if (restored != null) {
+                // Only a ledger that passed its checks is marked; a refused one is checked again on every start
+                SnapshotManifest.markVerified(java.nio.file.Path.of(ledgerPath));
+                if (advancedSinceRestore) {
+                    log.info("App-chain '{}' ledger restored by an earlier build has advanced from snapshot "
+                                    + "height {} to {}; marked verified",
+                            config.chainId(), SnapshotManifest.height(restored.manifest()),
+                            ledgerStore.tipHeight());
+                } else {
+                    log.info("Restored snapshot bound to manifest: height {}, chain '{}'",
+                            ledgerStore.tipHeight(), config.chainId());
+                }
+            }
             // Own seq must stay above the finalized floor across restarts (I1.2)
             senderSeq.updateAndGet(v -> Math.max(v, ledgerStore.senderSeq(signer.publicKey())));
             senderSeq.updateAndGet(v -> Math.max(v, Math.max(
@@ -4696,6 +4733,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                         + "(dedup degraded to best-effort under this load)", config.chainId(), capEvicted);
             }
         }, 30, 30, TimeUnit.SECONDS);
+        scheduleConsensusRecordSweep(exec, generationToken, consensusRecordSweepStartDelayMs);
         AppChainEngine currentEngine = engine;
         if (currentEngine != null) {
             // EVERY member ticks (008.2): the tick self-gates through the
@@ -4808,6 +4846,45 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 + "' must be a positive block height, got '" + value + "'";
         return cause != null ? new IllegalArgumentException(message, cause)
                 : new IllegalArgumentException(message);
+    }
+
+    /**
+     * Remove, in bounded background steps on the main scheduler, the per-height consensus records of committed
+     * heights that a ledger still holds from before commit-time removal (one pass per start; see
+     * {@link AppLedgerStore#sweepConsensusRecords(int, int)}). Each step runs inside a use of this generation, so the
+     * ledger cannot close under it. A step that fires while startup has not yet published RUNNING tries again later;
+     * a scheduler that is shutting down, or a later lifecycle state, ends the pass.
+     */
+    private void scheduleConsensusRecordSweep(ScheduledExecutorService exec, long generationToken, long delayMs) {
+        try {
+            exec.schedule(() -> {
+                int[] outcome = {-1}; // -1 not admitted, 0 done or failed, 1 more to do
+                generationUseOrNoop(generationToken, () -> {
+                    outcome[0] = 0;
+                    AppLedgerStore currentLedger = ledger;
+                    if (currentLedger == null) {
+                        return;
+                    }
+                    try {
+                        outcome[0] = currentLedger.sweepConsensusRecords(CONSENSUS_RECORD_SWEEP_HEIGHTS_PER_STEP,
+                                CONSENSUS_RECORD_SWEEP_KEYS_PER_STEP) ? 1 : 0;
+                    } catch (RuntimeException failure) {
+                        log.warn("App-chain '{}' consensus-record sweep stopped (errorType={})",
+                                config.chainId(), failure.getClass().getName());
+                    }
+                });
+                if (outcome[0] == 1) {
+                    scheduleConsensusRecordSweep(exec, generationToken, CONSENSUS_RECORD_SWEEP_DELAY_MS);
+                } else if (outcome[0] == -1 && (lifecycleState == LifecycleState.STARTING
+                        || lifecycleState == LifecycleState.RUNNING)) {
+                    // Refused while starting, or RUNNING was published just after the refusal: try again. A stopped
+                    // or replaced generation's scheduler is shut down, so this reschedule is rejected and ends the pass.
+                    scheduleConsensusRecordSweep(exec, generationToken, consensusRecordSweepStartDelayMs);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException stopping) {
+            // The runtime is stopping; the next start sweeps again.
+        }
     }
 
     /** Prune message bodies below the L1_FINAL anchor horizon (E4.4). */
@@ -5044,6 +5121,72 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 marker.pruningHeld() ? ", body pruning held at " + marker.pruningFloor : "");
     }
 
+    /** Test hook between the sidecar import and the verified marker, inert in production. */
+    private volatile Runnable afterResyncImport = () -> { };
+
+    void injectAfterResyncImport(Runnable hook) {
+        this.afterResyncImport = hook != null ? hook : () -> { };
+    }
+
+    /**
+     * ADR-068 §8: the restored store holds the donor's promises (its consensus and vote-lock records above the tip,
+     * its observation journal) and its delivery progress. Replace them with this member's own records from the
+     * sidecar beside the store, when there is one. A sidecar for another chain or member, or one exported against
+     * another snapshot (another tip height or hash), refuses the start. A restore of this member's own snapshot keeps
+     * its records: nothing is discarded or imported.
+     */
+    private void importResyncSidecar(AppLedgerStore ledgerStore, SnapshotManifest.PreOpen restored) {
+        Path storeDir = Path.of(ledgerPath);
+        if (restored.manifest().path("signerKey").asText("").equalsIgnoreCase(signer.publicKeyHex())) {
+            // This member's own snapshot: its records are its own promises. Keep them; nothing to discard.
+            if (Files.exists(ResyncSidecar.pathFor(storeDir))) {
+                throw new IllegalStateException("App-chain '" + config.chainId() + "': this is a restore of this "
+                        + "member's own snapshot, which keeps its records; the resync sidecar "
+                        + ResyncSidecar.pathFor(storeDir) + " would be ignored. A sidecar goes with a donor's "
+                        + "snapshot: place the donor's snapshot it was exported against");
+            }
+            log.info("App-chain '{}': restored this member's own snapshot at height {}; its records are kept",
+                    config.chainId(), ledgerStore.tipHeight());
+            return;
+        }
+        ResyncSidecar sidecar;
+        try {
+            sidecar = ResyncSidecar.read(storeDir);
+        } catch (RuntimeException invalid) {
+            throw new IllegalStateException("App-chain '" + config.chainId() + "': the resync sidecar "
+                    + ResyncSidecar.pathFor(storeDir) + " is invalid (" + invalid.getMessage() + ")", invalid);
+        }
+        long tip = ledgerStore.tipHeight();
+        if (sidecar != null) {
+            String refusal = !sidecar.chainId.equals(config.chainId())
+                    ? "it was exported for chain '" + sidecar.chainId + "'"
+                    : !sidecar.member.equalsIgnoreCase(signer.publicKeyHex())
+                    ? "it holds member " + sidecar.member + "'s records, not this node's (" + signer.publicKeyHex() + ")"
+                    : sidecar.aboveHeight != tip || !java.util.Arrays.equals(sidecar.aboveHash,
+                    tip == 0 ? new byte[0] : ledgerStore.tipHash())
+                    ? "it was exported against another snapshot (height " + sidecar.aboveHeight + "), not this one "
+                    + "(height " + tip + "); export it again against this snapshot"
+                    : null;
+            if (refusal != null) {
+                throw new IllegalStateException("App-chain '" + config.chainId() + "': refusing the resync sidecar "
+                        + ResyncSidecar.pathFor(storeDir) + ": " + refusal);
+            }
+        }
+        ResyncSidecar.apply(ledgerStore, tip, sidecar);
+        afterResyncImport.run();
+        if (sidecar == null) {
+            log.warn("App-chain '{}': restored a donor's snapshot at height {} with no resync sidecar at {}: the "
+                    + "donor's records above it were discarded and none of this member's were imported. A member "
+                    + "that was stranded must export its sidecar before its store is replaced", config.chainId(),
+                    tip, ResyncSidecar.pathFor(storeDir));
+        } else {
+            log.info("App-chain '{}': restored store at height {}: the donor's records above it discarded; this "
+                            + "member's own imported ({} consensus records, {} observation journal entries, {} sink "
+                            + "cursors)", config.chainId(), tip, sidecar.meta.size(), sidecar.observations.size(),
+                    sidecar.sinkCursors.size());
+        }
+    }
+
     /** The marker as last read: the startup copy, or a fresh read for limits needed before start. */
     private CutoverMarker currentCutoverMarker() {
         CutoverMarker marker = cutoverMarker;
@@ -5095,6 +5238,22 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * threshold of valid member signatures at that height. Catches snapshots
      * whose stored roots merely agree with each other.
      */
+    /**
+     * An earlier build marked this ledger before binding it. One that has
+     * committed past the snapshot has run since its restore and is accepted
+     * without binding; one at the snapshot height is bound in full; one below
+     * it is a restore that build refused.
+     */
+    private boolean advancedPastLegacyRestore(SnapshotManifest.PreOpen restored, long tipHeight) {
+        long manifestHeight = SnapshotManifest.height(restored.manifest());
+        if (tipHeight < manifestHeight) {
+            throw new IllegalStateException("Restored ledger tip " + tipHeight
+                    + " is below manifest height " + manifestHeight
+                    + " — a restore an earlier build refused; re-copy the snapshot");
+        }
+        return tipHeight > manifestHeight;
+    }
+
     private void verifyTipCert(AppLedgerStore ledgerStore, LongFunction<byte[]> consensusContextAt) {
         long tipH = ledgerStore.tipHeight();
         if (tipH == 0) {

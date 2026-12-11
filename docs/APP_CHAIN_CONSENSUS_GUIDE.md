@@ -384,6 +384,15 @@ The split of responsibilities:
 - **The framework owns everything else**: tip metadata, per-message and
   topic/sender indexes, per-sender replay floors, vote locks, governance
   epochs — all in RocksDB CFs *outside* the state commitment.
+- **Per-height consensus records are bounded.** A member's vote lock, the
+  locked proposal or re-proposal, the prepared certificate and value, and its
+  own commit votes and timeouts (with the per-height timeout high-water mark)
+  are read only at and above the open height (tip + 1): by recovery,
+  re-proposal, the cutover report and plan and the resync sidecar export. The
+  batch that commits height `h` removes those of height `h − 2`, so a member
+  keeps them for the open height and the two newest committed heights. Each
+  start also sweeps, in the background, any older records a ledger still
+  holds.
 - **One atomic batch per block.** `apply()` stages trie writes into a
   RocksDB WriteBatch; `commitBlock` writes block + tip + indexes + trie
   nodes + new root in a single atomic commit. A crash mid-block leaves the
@@ -511,6 +520,108 @@ catch-up only, keeping its own store and its own consensus, vote-lock,
 observation-journal and sink records, and votes from `T + 1`. While any member
 is below `T`, every member holds body pruning at the lowest laggard tip; the
 operator releases the hold once every member is at `T` or above.
+
+### 8.5 Recovering a stranded member (ADR-068 §8)
+
+A member that finalized a block the rest of the group never adopted is
+*stranded*: its state is internally correct, but its tip hash is not the
+group's, and it can no longer apply their blocks. This could happen with the
+release before ADR-068 (a recovered value rebuilt under a new hash); a
+stranded member is repaired by a resync from a healthy member, never
+automatically.
+
+**Detect.** Its tip stops at `h` while the others advance; its log repeats
+`Catch-up block prev-hash mismatch at height h+1` and `Proposal prev-hash
+mismatch`. Equal state roots do **not** rule a fork out: compare block hashes.
+
+**The snapshot.** Taken from a healthy member: with the donor running,
+`POST .../snapshot`; with every member stopped (the cutover's case (c), or a
+(b) member that needs a snapshot resync), `appchain cutover snapshot` takes it
+from the donor's stopped store. Both write the same manifest, built from the
+checkpoint itself (§8.3), signed by the donor's key. `appchain cutover
+verify-snapshot` checks a copy before its first start: signature, file hashes,
+and the copy opened read-only against the manifest (height, tip hash, chain
+id, state root, membership epochs, last anchor).
+
+**The sidecar.** The snapshot carries the donor's own promises, which are not
+this member's; the stranded member's own promises must survive the resync.
+`appchain cutover export-sidecar` reads them from its stopped store, against
+the snapshot, above the snapshot's tip, into a file beside the store
+directory, outside the manifest's file set (`<chain-id>.resync-sidecar.json`).
+The file records the snapshot's tip height and hash, and the fork height, the
+first height where the member's blocks differ from the snapshot's:
+
+- its `consensus_timeout_*` records (a member that timed out a view never
+  commits in it, and resends that timeout's signed bytes rather than signing
+  another), its `vote_lock_*` records (never two prepares in one view), and
+  its prepared certificates and values and commit votes (the certificate it
+  reports in its next timeout);
+- its observation journal, bound to its own reporter key (never two reports
+  for one round);
+- its sink cursors, so its own consumers miss no block. The export refuses
+  when a sink would resume below the snapshot's pruned bodies.
+
+The export refuses a store that is neither forked from the snapshot nor
+behind it: a member at or above the snapshot's tip on the same branch is not
+stranded. On a chain that has already cut over, the remedy is a restart, or a
+donor at or above its tip. During a stop-all cutover, leave the member
+stopped and go on with report, plan and mark (it is on the target or a
+prefix of it); if the donor's snapshot may predate a suspected divergence,
+take one from a donor at or above this store's tip.
+
+The offline snapshot refuses a signing key other than the member its store's
+cutover marker names, since the signature decides own snapshot or donor's.
+The check applies when the marker names a member and the store's tip is at
+or below the marker's target; a genesis marker names no member.
+
+**First start of the restored store**, in this order:
+
+1. **verify** the manifest signature and every file hash before RocksDB opens
+   the store;
+2. **bind** the opened store to the manifest (tip height and hash, chain id,
+   state root, membership, last anchor) and check the tip certificate;
+3. **discard** the donor's records above the tip: its consensus and vote-lock
+   records, its view at the open height, its observation journal, its sink
+   and webhook cursors and its pending anchor round;
+4. **import** this member's own records from the sidecar. A sink cursor
+   resumes no later than the snapshot's tip and before the fork height, so the
+   group's blocks are delivered again from there. A sidecar for another chain
+   or member, or one exported against another snapshot (another tip height or
+   hash), aborts the start; a restore with no sidecar logs a WARN naming the
+   path it expected;
+5. **write the verified marker**, forced to disk with its directory.
+
+A restore of the member's own snapshot (the manifest is signed by its own key)
+keeps every record in it and skips steps 3 and 4. An older own snapshot drops
+the promises the member made after it was taken.
+
+A member restarted without its view install (a resync deletes the donor's)
+starts in view 0 at its open height. A vote lock there in a later view keeps
+it from proposing a fresh value as leader: it times out like a follower until
+the view catches up.
+
+Steps 3 and 4 are one synchronous batch. A start that stops after the store
+was opened but before the verified marker leaves files that no longer match
+the manifest: the next start refuses with "A restore ... was interrupted".
+The operator moves the half-restored directory to an archive path, copies the
+snapshot into place again (the sidecar stays beside it) and starts again. A
+half-imported store never starts.
+
+**Success check.** For one height `k` at or above the old fork height, every
+member's state proof at `k` names the same certified `blockHash`, and at
+`k+1` the block's `prevHash` equals it; `appchain status` shows `members
+agree`.
+
+**With the cutover (§8.4).** A stranded member is case (c): the plan halts.
+Resync it with every member stopped: take an offline snapshot of an (a)
+member's stopped store, export the stranded member's sidecar, replace its
+store, then report, plan and mark again; the restored member is now (a) or
+(b). A (b) member that needs a snapshot resync follows the same steps. With
+intersecting quorums, a stranded member cannot hold a prepared certificate or
+commit vote above its fork. If its sidecar export reports one, two quorums
+have diverged: stop, do not resync, and investigate. With a
+running donor (after the cutover), write the restored store's marker from the
+donor's with `appchain cutover adopt`.
 
 ## 9. State machines — the SPI
 
