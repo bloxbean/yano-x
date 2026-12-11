@@ -78,8 +78,9 @@ connectors still require their release-matched plugin and external service:
   selected through a release-pinned recipe/capability catalog (section 9).
 - **REST endpoints** to submit and read messages, browse blocks, and fetch
   proofs (section 4).
-- **Sequencing with real finality**: fixed mode uses one configured proposer;
-  rotating mode deterministically changes proposer over L1-slot windows. The
+- **Sequencing with real finality**: fixed mode prefers one configured proposer
+  and keeps a backup leading while it is down; rotating mode draws each
+  height's proposer from the consensus context and the parent block. The
   active proposer batches messages into app blocks; every member re-executes the block,
   verifies the state root byte-for-byte and co-signs. A block is final only
   with a threshold **finality certificate** (n-of-members Ed25519 signatures,
@@ -112,7 +113,7 @@ can prove any record against a public Cardano anchor."
 |---|---|
 | **Chain id** | Name of your app chain (`yano.app-chain.chain-id`), encoded as 1–128 valid UTF-8 bytes. One group = one chain id. A node can host several chains (section 8). |
 | **Member** | A participant identified by an Ed25519 public key. Only members' messages are accepted; members co-sign blocks. The v1 profile supports at most 32 members. |
-| **Sequencer / proposer** | The member that orders messages into blocks. It is either a configured fixed proposer or the deterministic member selected for the current L1-slot window in rotating mode. |
+| **Sequencer / proposer** | The member that orders messages into blocks: in fixed mode the configured fixed proposer, or the backup that took over while it is down (the sticky view); in rotating mode the member drawn for the height. The `sequencer.leader` status field names it. |
 | **Threshold** | How many member signatures a finality certificate needs (e.g. 2 of 2). |
 | **App message** | Envelope with an **opaque body** (your bytes — CBOR/JSON/protobuf/anything), signed by the sender. The framework never parses the body. |
 | **Topic** | Optional sub-stream label inside a chain (routing/filtering). Names starting with `~` are reserved. |
@@ -1007,8 +1008,7 @@ Flat (single-chain) keys. The same suffixes apply per chain under
 | `members` | — | Comma-separated member public keys, hex (required; must include own key; at most 32 in v1) |
 | `peers` | — | Comma-separated app-group peers `host:port` (their N2N server ports) |
 | `sequencer.proposer` | empty | Fixed sequencer's public key F (implies `sequencer.mode: fixed`), the preferred leader of the sticky view (consensus guide §6.1). Committed in the consensus profile with `sequencer.mode`: **must match on all members** and is fixed for the chain's life. No proposer AND no mode = diffusion-only (messages replicate, but no blocks/ledger) |
-| `sequencer.mode` | `fixed` | Consensus mode: `fixed` (ADR-005 S1), `rotating` (S2 — proposership rotates over L1-slot windows; needs no fixed proposer), or a plugin `SequencerModeProvider` id. **Must match on all members.** Finality (threshold certs, one-vote-per-height) is identical in every mode |
-| `sequencer.window-slots` | `60` | `rotating` only: L1 slots per proposer window. Rotating mode requires an L1 feed and prefers thresholds like 2-of-3 over all-of-n (see the rotation runbook in ADR 008.2) |
+| `sequencer.mode` | `fixed` | Consensus mode: `fixed` (ADR-005 S1, with the sticky view), `rotating` (S2 — each height's view-0 leader is drawn from the consensus context and the parent block hash; needs no fixed proposer and has no settings), or a plugin `SequencerModeProvider` id. Committed in the consensus profile: **must match on all members**. Finality (threshold certs, one-vote-per-height) is identical in every mode. The `sequencer.leader` status field names the leader in every mode |
 | `threshold` | `1` | Finality certificate signatures required |
 | `membership.mode` | `static` | `governed` = membership changes are finalized chain transactions requiring threshold-many identical member commands (§14.2, ADR 008.3). **Must match on all members** |
 | `membership.approval-window-blocks` | `600` | `governed` only: blocks a half-approved command stays pending before expiring |
