@@ -462,7 +462,8 @@ Consequences:
   re-propose it as a leader in a later view (D9) with no other source.
 - `regossipLockedProposal` (`:3572-3605`) relays the compact envelope and rebuilds its round from
   `consensus_locked_value_<h>` (D5 step 1), checked against that envelope (I1), so a restart needs nothing else.
-- The leader answers need-full from these bytes after a restart (D8).
+- The leader answers need-full from these bytes after a restart (D8), also when it crashed between the lock batch
+  and the envelope write: it answers unless its stored envelope shows the block went out in full (r5).
 - The new key is a per-height consensus record: it is deleted with the others and listed in the resync sidecar's
   prefixes (`engine/ResyncSidecar.java:64-67`).
 
@@ -811,4 +812,6 @@ PR #182 → PR #173, with no ADR-069 code. It follows D2–D6, D8–D11, D13 and
 - **r5** (2026-12-11): compact is the only proposal format. `block.proposal-format` is removed (D2, D13, I12, §17);
   the upgrade from a full-only build is stop-all, and `downgrade-check` decides by the vote-lock envelope's topic
   (§9); a start sweeps committed `consensus_locked_value_<h>` records; the #155 hold at a membership change is
-  recorded as a known limitation (§17).
+  recorded as a known limitation (§17). Amended: a leader answers need-full from its locked full bytes even with no
+  stored envelope (a crash before the envelope write), so that case is no longer a limitation (D10); a mandatory
+  observation prefix that is still being produced is retried, not rejected (D4 step 4).
