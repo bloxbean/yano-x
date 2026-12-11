@@ -507,7 +507,7 @@ ago (the pool already records arrival time, `AppMsgPool.arrivedAt`), so gossip h
 
 | Setting | Values | Default | Scope |
 |---|---|---|---|
-| `block.compact.gossip-wait-fraction` (W) | 0–1 of the round timeout | 0.25 | node-local, member side |
+| `block.compact.gossip-wait-percent` (W) | 0–100 % of the round timeout | 25 | node-local, member side |
 | `block.settle-age-ms` | ms | 0 | node-local, leader side |
 
 The names are illustrative. r1's `block.fetch.*` settings move to M6 with D7. r5 removes the rollout setting
