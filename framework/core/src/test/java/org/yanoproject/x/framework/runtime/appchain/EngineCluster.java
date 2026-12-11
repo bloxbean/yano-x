@@ -542,9 +542,10 @@ final class EngineCluster implements AutoCloseable {
 
     /**
      * The expiry of every message {@link #fill} makes, fixed per cluster: a message's id covers its expiry, so the
-     * same index is always the same message, also when a pool is refilled after a restart.
+     * same index is always the same message, also when a pool is refilled after a restart. Epoch seconds; a run
+     * longer than ten minutes raises it before {@link #start}.
      */
-    private final long fillExpiresAt = System.currentTimeMillis() / 1_000 + 600;
+    long fillExpiresAt = System.currentTimeMillis() / 1_000 + 600;
 
     /** Adds {@code count} messages from A to every member's pool, numbered from {@code first}. */
     void fill(int first, int count) {

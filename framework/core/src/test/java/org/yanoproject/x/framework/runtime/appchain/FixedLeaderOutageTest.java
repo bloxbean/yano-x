@@ -81,6 +81,7 @@ class FixedLeaderOutageTest {
         cluster.roundTimeoutMs = ROUND_TIMEOUT_MS;
         cluster.blockIntervalMs = BLOCK_INTERVAL_MS;
         cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
+        cluster.fillExpiresAt = System.currentTimeMillis() / 1_000 + 7_200; // the load outlives the run
         cluster.start();
         cluster.startLoad(200);
         cluster.startTicking(50);
@@ -138,6 +139,25 @@ class FixedLeaderOutageTest {
                 // a member going down
             }
         }, 100, 100, TimeUnit.MILLISECONDS);
+        monitor.scheduleWithFixedDelay(this::trace, 30, 30, TimeUnit.SECONDS);
+    }
+
+    /** Appends each up member's tip, view and leader to {@code build/adr073/progress.txt}, so a stall shows where. */
+    private void trace() {
+        try {
+            StringBuilder line = new StringBuilder(java.time.Instant.now().toString());
+            for (int member : cluster.upMembers()) {
+                line.append(' ').append(member).append('=').append(cluster.engines[member].tipHeight()).append('/')
+                        .append(cluster.currentView(member)).append('/')
+                        .append(String.valueOf(cluster.status(member, "leader")), 0, 8);
+            }
+            Path out = Path.of("build", "adr073", "progress.txt");
+            Files.createDirectories(out.getParent());
+            Files.writeString(out, line + System.lineSeparator(), StandardCharsets.UTF_8, StandardOpenOption.CREATE,
+                    StandardOpenOption.APPEND);
+        } catch (IOException | RuntimeException ignored) {
+            // tracing only
+        }
     }
 
     /** {@code "<open height>/<view>/<leader>"} as {@code member} reports it. */
