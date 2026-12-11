@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.yanoproject.x.framework.api.appchain.replay.ReplayWindow;
 import org.yanoproject.x.framework.api.appchain.replay.ReplayWindow.Admission;
 import org.yanoproject.x.framework.api.appchain.replay.ReplayWindow.ExpiryDomain;
+import org.yanoproject.x.roles.contracts.RoleWorkflowLimits;
 import org.yanoproject.x.stdlib.contracts.AuthenticatedMapAuthorizationContract.MapActorAuthorizationV1;
 
 import java.nio.charset.StandardCharsets;
@@ -94,6 +95,31 @@ class ReplayWindowStatementIdTest {
                 .isEqualTo(Admission.REPLAYED);
         assertThat(window.check(state, consumed.statementDigest(), consumed.deadlineHeight(), 101))
                 .isEqualTo(Admission.EXPIRED);
+    }
+
+    /**
+     * The direct window's span cap is the longest lifetime a direct authorization may have: a deadline at the cap is
+     * admitted, one block past it is refused and not recorded.
+     */
+    @Test
+    void directWindowCapsTheDeadlineAtTheLongestAuthorizationLifetime() {
+        ReplayWindow window = AuthenticatedMapContract.directAuthorizationWindow();
+        Map<String, byte[]> entries = new HashMap<>();
+        ReplayWindow.Store state = store(entries);
+        long now = 50;
+        long cap = RoleWorkflowLimits.MAX_AUTHORIZATION_LIFETIME_BLOCKS;
+        MapActorAuthorizationV1 atCap = authorization(new byte[32], now + cap);
+        MapActorAuthorizationV1 pastCap = authorization(new byte[32], now + cap + 1);
+
+        ReplayWindow.BlockWork block = window.open(state, now);
+        assertThat(block.insert(pastCap.statementDigest(), pastCap.deadlineHeight())).isEqualTo(Admission.TOO_FAR);
+        assertThat(block.insert(atCap.statementDigest(), atCap.deadlineHeight())).isEqualTo(Admission.ADMITTED);
+        block.close();
+
+        assertThat(window.check(state, pastCap.statementDigest(), pastCap.deadlineHeight(), now))
+                .isEqualTo(Admission.TOO_FAR);
+        assertThat(window.check(state, atCap.statementDigest(), atCap.deadlineHeight(), now))
+                .isEqualTo(Admission.REPLAYED);
     }
 
     private static ReplayWindow.Store store(Map<String, byte[]> entries) {

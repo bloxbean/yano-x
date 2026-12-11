@@ -10,6 +10,7 @@ import org.yanoproject.x.framework.api.appchain.replay.ReplayWindow;
 import org.yanoproject.x.framework.api.appchain.schema.CborSchema;
 import org.yanoproject.x.roles.contracts.GovernedGenesisV1;
 import org.yanoproject.x.roles.contracts.RoleWorkflowIdentifiers;
+import org.yanoproject.x.roles.contracts.RoleWorkflowLimits;
 import org.yanoproject.x.stdlib.contracts.internal.CanonicalValueCbor;
 import org.yanoproject.x.stdlib.contracts.internal.StdlibContractCbor;
 
@@ -262,11 +263,13 @@ public final class AuthenticatedMapContract {
 
     /**
      * ADR-071 D6: the {@code HEIGHT} replay window of direct authorizations, in the map's own state. The id is the
-     * statement digest, which covers {@code deadlineHeight} (T26), and the expiry is {@code deadlineHeight}.
+     * statement digest, which covers {@code deadlineHeight} (T26), and the expiry is {@code deadlineHeight}. The span
+     * cap is the longest lifetime a direct authorization may have, so a statement whose deadline lies further ahead
+     * is refused ({@link ReplayWindow.Admission#TOO_FAR}) and every marker expires within that many blocks.
      */
     public static ReplayWindow directAuthorizationWindow() {
         return ReplayWindow.of(DIRECT_WINDOW_NAMESPACE, DIRECT_AUTHORIZATION_WINDOW_ID,
-                ReplayWindow.ExpiryDomain.HEIGHT);
+                ReplayWindow.ExpiryDomain.HEIGHT, RoleWorkflowLimits.MAX_AUTHORIZATION_LIFETIME_BLOCKS);
     }
 
     /**
