@@ -822,6 +822,36 @@ built into the framework.
    provider + ServiceLoader entry + bundle manifest), and gate your machine with
    `StateMachineConformance` before trusting it with a multi-node chain.
    The full walkthrough is user guide §6 / tutorial Part 2.
+6. **Replay protection for signed statements** (ADR-071 D6): a machine that
+   must accept each signed user statement once uses the
+   `ReplayWindow` library (`org.yanoproject.x.framework.api.appchain.replay`)
+   instead of a permanent marker per statement:
+
+   ```java
+   ReplayWindow window = ReplayWindow.of(ns, "intents", ExpiryDomain.TIME_MS);
+   ReplayWindow.BlockWork work = window.open(ReplayWindow.Store.of(writer),
+           ExpiryDomain.TIME_MS.now(block.timestamp(), block.height()));
+   // per statement, derived commands included:
+   switch (work.insert(statementDigest, notAfterMs)) {
+       case ADMITTED -> apply(statement);
+       case EXPIRED, REPLAYED -> refuse(statement);
+   }
+   work.close();  // once, at the end of the block's work
+   ```
+
+   The id is the 32-byte digest of the complete signed statement (never a
+   caller-chosen identifier), and that digest covers the expiry field.
+   `TIME_MS` compares expiries with the block timestamp, `HEIGHT` with the
+   block height; a statement is admitted while `expiry >= now`. Keys live
+   under the machine's own namespace `ns`: a marker per live id
+   (`rw/<windowId>/m/<id>`), one bucket per block that inserted ids
+   (`rw/<windowId>/b/<seq>`, numbered densely) and a meta key. Closing sweeps
+   buckets from the head while `maxExpiry < now`, at most
+   `max(64, 2 × ids inserted this block)` markers per block, resuming inside a
+   bucket on the next block. Replay safety rests only on the expiry check and
+   that strict sweep condition: once a marker is gone, the statement's own
+   expiry refuses it in every later block. `check(...)` answers the same
+   question read-only, for admission against committed state.
 
 ## 12. Where to go deeper
 
