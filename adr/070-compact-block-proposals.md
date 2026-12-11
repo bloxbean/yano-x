@@ -1,10 +1,13 @@
 # ADR-070 — Compact block proposals: send message IDs, not bodies
 
-- **Status:** Proposed (2026-12-11, r3). r2 answers the r1 review; r3 records the first release as built
-  (`feat/adr-070-compact-proposals`, §17); see the revision history.
+- **Status:** Proposed (2026-12-11, r4). r2 answers the r1 review; r3 records the first release as built; r4 removes
+  every interaction with ADR-069, which was withdrawn, and records the release's new base (§17); see the revision
+  history.
 - **Builds on:** ADR-060 (app-message gossip throughput and the protocol-100 priority lane), ADR-068 (a recovered
-  value keeps its block identity; `~consensus/repropose`; the D11 size bounds), ADR-069 (pipelined execution: the
-  publication record, early announcement and member pre-execution), ADR-036 (certified view change).
+  value keeps its block identity; `~consensus/repropose`; the D11 size bounds), ADR-036 (certified view change).
+- **Base (r4):** the first release is on `feat/adr-070-compact-proposals-v2`, based on PR #182
+  (`perf/engine-slow-task-and-selection-limit`: slow-task WARN, proposer selection cap, early echo drop), which sits
+  on PR #173 (the ADR-068 stack plus #155). It contains no ADR-069 code.
 - **Performance prerequisite (not a correctness one):** the separate **vote lane** (votes, timeouts and NewView ahead
   of proposals; proposals ahead of ordinary gossip), which would need a Yaci change. M3's gate is the vote lane
   merged, or the #135 re-measure shows votes do not wait behind proposal bytes. A vote-lane ADR or design note is
@@ -15,9 +18,8 @@
   - Yaci: `yaci-core` `0.5.0-pre18-gossip-31cf9ff-SNAPSHOT`, the version pinned in `gradle/libs.versions.toml` at
     that commit.
   - Measurements: `yano-x-drill-evidence/m4a/wan-cluster/run7/stall-evidence/` (build `2883fc9e9`, phase `off`).
-  - ADR-069 at `origin/design/adr-069-pipelined-execution` (`22dfda3ad`, r8), and its M3 branch `feat/adr-069-m3`
-    (`NextHeightPrepareBuffer`); ADR-068 at `origin/design/adr-068-block-identity`; `adr/future-ideas.md` at
-    `docs/future-ideas` (`6c58ce476`, PR #174).
+  - ADR-068 at `origin/design/adr-068-block-identity`; `adr/future-ideas.md` at `docs/future-ideas` (`6c58ce476`,
+    PR #174).
   - `origin/main` is at `00274933b`.
 - **Numbering note:** Yano X uses 057–061 and 065–069 (069 is PR #171). 070 is unused in `adr/` on every remote
   branch, in every pull request (open or closed) and in every remote branch name (checked 2026-12-11).
@@ -81,9 +83,8 @@ these figures are **unverified** here. V1 reproduces them.
 
 ### 1.4 What the compact form commits to
 
-A message ID identifies a message's signed content; the signature travels beside it. Votes, vote locks, the
-ADR-069 pre-execution key and stored blocks are defined over exact block bytes, so the compact form also commits to
-the ordered signatures (D3).
+A message ID identifies a message's signed content; the signature travels beside it. Votes, vote locks and stored
+blocks are defined over exact block bytes, so the compact form also commits to the ordered signatures (D3).
 
 ### 1.5 What other systems do
 
@@ -288,8 +289,8 @@ the full proposal it receives.
 
 **Alternatives.**
 
-- **IDs only.** Rejected: votes, vote locks, the ADR-069 pre-execution key and stored blocks are defined over exact
-  block bytes, and those include each message's signature.
+- **IDs only.** Rejected: votes, vote locks and stored blocks are defined over exact block bytes, and those include
+  each message's signature.
 - **The signature inline per message (96 bytes per entry instead of 37).** No digest and no need-full on a
   signature difference. It makes the compact proposal about 2.6 times larger (estimate: 99 against 37 bytes per
   entry). Rejected for now because the pool copy normally carries the proposal's exact bytes; Q2 keeps the trade
@@ -328,16 +329,16 @@ has a round; `acceptCertifiedVote` (`:4414-4430`) and `handlePrepared` (`:4255-4
 open round. While a rebuild is in progress the member keeps a bounded buffer of the prepares, commits and prepared
 QC whose `(height, view, blockHash)` match the proposal being rebuilt: at most `n` votes per phase and one prepared
 QC. When the round opens, each goes through the unchanged `acceptCertifiedVote`, `handlePrepared` or commit
-handling, signature checks included; the buffer is cleared when the rebuild ends without a round. If ADR-069 M3's
-`NextHeightPrepareBuffer` (`feat/adr-069-m3`) lands first, this extends it rather than adding a second buffer.
+handling, signature checks included; the buffer is cleared when the rebuild ends without a round. The buffer is
+part of the rebuild itself (r4): no other buffer exists on the release's base.
 
 **Alternative.** A separate compact handler that duplicates the vote checks. Rejected: two copies of the vote rule
 drift apart. Running the existing path on rebuilt bytes keeps one rule (I3).
 
 ### D5. Where a member finds bodies, in order
 
-1. **Its own durable copies** of this exact block: the full bytes kept with its vote lock (D10) or with its ADR-069
-   publication record. Used after a restart and for re-gossip of a locked compact proposal.
+1. **Its own durable copy** of this exact block: the full bytes kept with its vote lock (D10). Used after a restart
+   and for re-gossip of a locked compact proposal.
 2. **The pool**, by ID (a read; nothing is removed).
 3. **Prefilled envelopes** in the proposal.
 4. **A full `~consensus/propose`** for the same `(height, view, blockHash)`, whether it arrives on its own or answers
@@ -396,9 +397,10 @@ member floods one small signed envelope:
 It is relayed on first sighting like every consensus topic, so it reaches the proposer in a partial topology. A
 member sends at most one need-full per `(height, view, blockHash)`.
 
-**The proposer answers once.** On the first valid need-full for a block it proposed and still holds in full (its
-open round, its vote lock with D10's full bytes, or its ADR-069 publication record), the proposer sends **today's
-full `~consensus/propose` envelope** over the same block bytes, once per `(height, view, blockHash)`:
+**The proposer answers once.** On the first valid need-full for a block it sent compact and still holds in full (its
+open round, or its vote lock with D10's full bytes), the proposer sends **today's full `~consensus/propose`
+envelope** over the same block bytes, once per `(height, view, blockHash)`. A block that went out in full is never
+broadcast again:
 
 - it is handled by today's handler and relayed on first sighting as today;
 - members that already rebuilt hold a round for that block and drop it at the echo guard (`:3141-3145`);
@@ -407,7 +409,7 @@ full `~consensus/propose` envelope** over the same block bytes, once per `(heigh
 
 Later need-full requests for the same block are ignored. A proposer that is gone, or withholds, answers nothing; the
 view then times out (I6). The answer is a new envelope over the same block bytes, so it is the same value and the
-same block hash, and ADR-069 D6a rule 3 ("never re-signs over different bytes") holds.
+same block hash.
 
 **Pacemaker.** `followerTimeoutTick` (`:1459-1486`) counts work as `lockedAtHeight || peerTimeoutAboveCurrentView()
 || systemWorkPending()` (`:1461`) or a non-empty pool, and an idle member starts no view timer. With empty pools and
@@ -472,11 +474,11 @@ A `~consensus/propose-compact` envelope is relayed on first sighting, like every
 (`engine/AppLedgerRuntime.java:1659-1677`). r1's relay-after-rebuild existed so that a relayer could serve fetches;
 without fetch (D7) it only adds delay.
 
-**Held next-height proposals.** The #155 hold (`holdNextHeightProposal`, `:4177-4187`) is unchanged and holds compact
-proposals for `tip + 2` as it holds full ones. The fallback for a held block also goes through the hold: a member
-may send need-full for it once `W` expires, and the full answer is held by #155 until the parent commits. A member
-sends need-full for a held block only when ADR-069's pre-execution conditions hold (its sender is `leaderFor(N+1, 0)`
-seeded with the open round's block hash, and `prevHash` is that hash); otherwise it waits for the release.
+**Held next-height proposals.** The #155 hold (`holdNextHeightProposal`) holds compact proposals for `tip + 2` as it
+holds full ones, and with the r4 base it holds either only from the member that leads that height and view, seeded
+with the block's own parent hash, on the open round's block (§14). A held compact proposal is not rebuilt and sends
+no need-full while it is held; once its parent commits, it is handled again at the open height, where the normal
+wait `W` and need-full apply. A full answer that reaches a member still one height behind is held by #155 too.
 
 ### D12. What the leader prefills, and an optional settle age
 
@@ -526,8 +528,7 @@ V1–V3 report these against run 7. The M6 gate reads the missing-body and need-
 
 ## 6. Leader egress
 
-With `n` members, the leader sends per `(height, view, blockHash)` (ignoring re-gossip and the ADR-069 re-send at
-publication, which are as today):
+With `n` members, the leader sends per `(height, view, blockHash)` (ignoring re-gossip, which is as today):
 
 ```text
 full    :  (n − 1) · B
@@ -568,24 +569,10 @@ need-full answer is today's full proposal, so it is never worse than today.
 Together, with the lane: votes never wait behind proposals, and proposals normally carry no bodies (this ADR), so the
 proposal lane drains in about `C` per link instead of `B`.
 
-## 8. Interaction with ADR-069
+## 8. Interaction with ADR-069 (removed in r4)
 
-- **Speculation (D2, M2).** Leader side only; the leader holds every body. Unchanged.
-- **Early announcement (M3, D6).** An announced block may go compact. Members hold it (#155) and rebuild from their
-  pools during the hold, so the gossip wait overlaps the commit of N. A need-full for a held block is answered with
-  a full proposal that #155 holds too (D11). Pre-execution starts only after the rebuild is complete and D3's checks
-  pass.
-- **Member pre-execution and D6c.** The pre-execution cache key includes the digest of the certificate-free block
-  bytes and compares the bytes themselves. Those are the rebuilt bytes, identical to the leader's for that envelope
-  (I1), so D6c needs no change. A pre-executed result is used only through D4 step 4, the unchanged vote path (I3).
-- **The publication record (D6a).** Its **block bytes stay full**: rule 4 replays them, they are a body source
-  (D5 step 1), and they feed the leader's need-full answer (D8). Its **stored envelope may be compact**: rule 3
-  re-sends the stored envelope as is, and `sameBlock` compares by deriving the compact form of the recorded bytes.
-  If `block.proposal-format` changed across a restart, the leader may sign a new envelope of either format over the
-  same block bytes; rule 3's "never re-signs over different bytes" is about block bytes, and both formats describe
-  the same bytes. The M3 re-send at publication, which ADR-069 r8 notes "costs a second upload of the block", then
-  costs a second compact upload.
-- **Rule 8 (downgrade).** Extended: the downgrade check also refuses while a compact vote lock is outstanding (§9).
+ADR-069 (pipelined execution) was withdrawn: its measurements showed no gain. This ADR has no interaction with it,
+and the release's base contains none of its code. The section number is kept so references stay stable.
 
 ## 9. Compatibility and versioning
 
@@ -614,8 +601,8 @@ avoid both.
 
 **Downgrade.** An older binary cannot decode a compact vote-lock envelope as a block: `preparedBytes` would find no
 prepared value and the node would time out like a follower (ADR-068 D3), a liveness cost only. The downgrade runbook
-requires `full` on every node and no outstanding compact vote lock; `appchain cutover downgrade-check` (ADR-069 rule 8)
-gains that check.
+requires `full` on every node and no outstanding compact vote lock; on the stopped store,
+`appchain cutover downgrade-check --store <dir>` (new in this release) exits 2 while one is outstanding.
 
 **M6 only.** Targeted fetch (D7) adds a Yaci mini-protocol and handshake version, a release and a re-pin, and needs
 the Yano host to pass a third app-layer protocol registration through (`AppLedgerManager` registers 100 and 103,
@@ -627,7 +614,7 @@ the Yano host to pass a third app-layer protocol registration through (`AppLedge
 |---|---|---|---|
 | I1 | **Byte-exact rebuild, per signed envelope.** A member treats a signed compact envelope as block `X` only if `X` satisfies D3 checks 1–4 against that envelope's `ids`, `sizes` and `auth-digest`; `serialize(X)` is then the unique canonical full block that envelope describes. Durable, pooled or earlier bodies are candidates only. Any failure means no vote on that envelope. | D3, D4, D5 | T2, T3, T21 |
 | I2 | **Integrity of every body used.** No body is used for a compact proposal unless its recomputed ID equals `ids[i]`, its size equals `sizes[i]`, and the block's signature list hashes to the current envelope's `auth-digest`. (r2: there is no fetched data in the first release.) | D3, D5 | T3 |
-| I3 | **Vote rule unchanged.** A member signs a prepare only after it holds every body, has run every check of `handleProposal` on the rebuilt or full bytes, and has executed them to the header's state root. Speculative and pre-executed results (ADR-069 D6c) and buffered early votes are used only inside that path. | D4, D11, §8 | T4, T12, T18 |
+| I3 | **Vote rule unchanged.** A member signs a prepare only after it holds every body, has run every check of `handleProposal` on the rebuilt or full bytes, and has executed them to the header's state root. Buffered early votes are used only inside that path. | D4, D11 | T4, T18 |
 | I4 | **A prepared block is available.** Every member that signed a prepare for a block holds its full bytes durably (D10). | D9, D10 | T5, T8 |
 | I5 | **Stored data unchanged, per signed envelope.** The block a member commits after voting on a compact envelope is byte-identical to the full block that envelope describes, and to what a full `propose` over the same bytes would have stored. | D3, D10 | T2, T11 |
 | I6 | **Liveness as today.** An eligible, not-yet-rebuilt compact proposal counts as pacemaker work until its view ends. A member that cannot rebuild by then does not vote; the view times out and changes exactly as for a silent leader. Nothing in the rebuild blocks a timeout, NewView or re-proposal. | D8 | T8, T9, T17 |
@@ -635,7 +622,7 @@ the Yano host to pass a third app-layer protocol registration through (`AppLedge
 | I8 | **Bounded leader egress.** Per `(height, view, blockHash)` the leader sends at most `(n − 1) · (B + C)`: today's `(n − 1) · B` plus one compact proposal per member. (r2: replaces r1's `(n − 1) · B` bound, which relied on targeted fetch.) | D8, §6 | T20 |
 | I9 | **Size bounds hold.** The ADR-068 D11 fresh-value limit `P − R(n)` and `proposalMaxBytes` apply to the rebuilt full block, so every compact value fits its full re-proposal within `P + 64`. | D4, D9 | T14 |
 | I10 | **Bounded member resources.** At most one rebuild per `(height, view)`; at most one need-full per `(height, view, blockHash)` per member; the early-vote buffer holds at most `n` votes per phase and one prepared QC, matching the block being rebuilt. | D4, D8 | T18, T20 |
-| I11 | **Bounded proposer work.** The proposer answers need-full at most once per `(height, view, blockHash)`, only for a block it proposed and holds in full. (r2: replaces r1's responder bounds, which move to M6.) | D8 | T20 |
+| I11 | **Bounded proposer work.** The proposer answers need-full at most once per `(height, view, blockHash)`, only for a block it sent compact and holds in full. (r2: replaces r1's responder bounds, which move to M6.) | D8 | T20 |
 | I12 | **Format is not consensus.** Every new-build node accepts both formats at all times; the format setting changes only what a leader sends. | D2, D13, §9 | T11 |
 
 ## 11. Verification
@@ -647,7 +634,7 @@ the Yano host to pass a third app-layer protocol registration through (`AppLedge
 | T1 | Compact codec: canonical round trip; bounded decode; size limit `proposalMaxBytes`; a compact form above the full block makes the leader send full. |
 | T2 | **Differential rebuild:** for generated blocks (payments, ordered log, governance, observation results) and random pool subsets, `serialize(rebuild(compact(B), pool)) == serialize(B)`. Expected bytes and the auth digest come from an independent script (Python `hashlib.blake2b(digest_size=32)` over CBOR from a separate encoder), not from the code under test. |
 | T3 | **Commitment checks:** a body with another ID; a matching ID with another size; a prefilled entry whose ID is not `ids[index]`; a wrong auth digest; a pool copy whose signature bytes differ from the proposal's (leads to need-full and the proposal's exact bytes); `ids` whose root differs from the header; duplicate IDs. Each ends with no vote or with the proposal's exact bytes. |
-| T4 | **Vote ordering:** a test seam records the order of rebuild completion, validation, execution and prepare signing; no prepare precedes the last body. Includes the ADR-069 pre-execution path. |
+| T4 | **Vote ordering:** a test seam records the order of rebuild completion, validation, execution and prepare signing; no prepare precedes the last body. |
 | T5 | **Vote lock:** lock, compact envelope and `consensus_locked_value_<h>` are one synced batch before the prepare leaves; the leader's lock and full bytes are synced before its broadcast; restart re-gossip rebuilds from them, checked against the envelope; `preparedBytes` re-proposes from them; the resync sidecar carries the key; cleanup deletes it. |
 | T6 | (M6) **Fetch client:** chunking, round-robin, one request per session, at most two per block, timeouts, `NOT_HELD`/`BUSY`/`BUDGET` rotation, X and Y fallbacks. |
 | T7 | (M6) **Fetch responder:** members-only hello, `NOT_HELD`, the `B − C` budget, one request per session. |
@@ -655,7 +642,7 @@ the Yano host to pass a third app-layer protocol registration through (`AppLedge
 | T9 | **Partial topology:** a member with no session to the leader receives the compact proposal by relay; its need-full reaches the leader by relay; the full answer returns by relay and completes its rebuild; if the answer never arrives, it does not vote and the view still changes. |
 | T10 | **Pool eviction:** referenced messages removed by TTL sweep, `pool_full`, the floor purge after a commit, and seen-cache eviction lead to need-full after `W`, and the block finalizes. |
 | T11 | **Mixed versions:** old and new builds with `full`; then compact with an older member (still finalizes with the threshold, or times out without it); an older relay dropping a large compact proposal; rollback to `full`; stored blocks equal across formats (I5). |
-| T12 | **ADR-069 M3:** a compact early announcement is held, rebuilt while N commits, pre-executed after rebuild, used through D6c; a need-full for the held block is answered and its full answer is held by #155; the publication record keeps full bytes, feeds the answer and re-sends a compact envelope; rule 4 replay unchanged. |
+| T12 | Withdrawn in r4 (ADR-069 withdrawn). |
 | T13 | **Settle age:** with `s > 0` younger messages are not selected; with backlog the oldest-first order is unchanged. |
 | T14 | **Size bounds:** a compact proposal whose rebuilt block exceeds `P − R(n)` is rejected, **including one whose compact body is under the limit** (r2); a compact value re-proposed in full fits `P + 64`. |
 | T15 | **Observability:** every D14 metric is emitted per block. |
@@ -671,7 +658,7 @@ the Yano host to pass a third app-layer protocol registration through (`AppLedge
 On the local devnet (3 and 5 nodes, `qa/release-qa.sh` harness where it fits): restart of a member mid-rebuild;
 kill of the leader before it answers need-full; a member with an empty pool (restarted with a cleared pool) at
 1,000 msg/s; all pools empty with a withholding leader; a partial mesh; a rolling upgrade and switch to compact
-under load; ADR-069 `full` speculation with compact. Each run checks one height, block hash and state root on every
+under load. Each run checks one height, block hash and state root on every
 node, finality certificates, proof retrieval and catch-up, per AGENTS.md.
 
 ### 11.3 VM/WAN measurement against run 7
@@ -683,7 +670,7 @@ sustained), each phase bracketed by a `full` control.
 |---|---|---|
 | V1 | `full` (with the vote lane if merged), `compact`, `full` again | Highest step passed and sustained rate; leader egress bytes per block; proposal-to-prepare time per member; commit lag of the proposer behind members (the reported 3.5 s); recovery after the 1,400/s step; missing bodies per member and block; need-full rate; all D14 metrics |
 | V2 | `compact` with members on separate hosts, if available | The same; the run-7 quorum shares one VM |
-| V3 | `compact` with ADR-069 M3 `full` | Gossip wait overlapping the parent's commit; D14 metrics |
+| V3 | Withdrawn in r4 (ADR-069 withdrawn) | — |
 
 **Pass rule (proposed):** on V1 the leader's egress per block in `compact` is at most 15% of `full` for blocks of
 at least 1,000 messages below the knee (estimate of what D3's sizes allow), no safety check fails (one hash and
@@ -698,8 +685,8 @@ reported, not gated: run 7 suggests execution and gossip also limit it.
 | M1 | Compact codec, rebuild from pool and durable copies, auth digest, the compact handler running today's path on rebuilt bytes, D10 batch; local only | M0 | T1–T5, T14, T21 green; I1, I2, I3, I5, I9 shown |
 | M2 | (r2: was the fetch mini-protocol) Need-full and the proposer's single answer, gossip wait, one rebuild per `(height, view)`, the pacemaker work rule, the early-vote buffer | M1 | T8–T10, T17–T20 green; I6, I8, I10, I11 shown |
 | M3 | Leader sends compact, prefilled inputs, settings, metrics, old-node behaviour; `full` stays the default | M2; vote-lane ADR or design note written; the vote lane merged, or the #135 re-measure shows votes do not wait behind proposal bytes | T11, T13, T15, T16 green; §11.2 cluster tests pass; I12 shown |
-| M4 | ADR-069 integration: compact early announcement, need-full under the #155 hold, publication record, downgrade check | M3; ADR-069 M3 merged | T12 green; ADR-069 T13 still green |
-| M5 | Measurement and defaults: V1–V3, tune `W` and settle age; decide whether `compact` becomes the default and whether M6 is needed | M3 (M4 for V3) | V1 pass rule met; defaults and the M6 decision recorded in an ADR revision |
+| M4 | Withdrawn in r4 (ADR-069 withdrawn). The downgrade check is part of the first release | — | — |
+| M5 | Measurement and defaults: V1 and V2, tune `W` and settle age; decide whether `compact` becomes the default and whether M6 is needed | M3 | V1 pass rule met; defaults and the M6 decision recorded in an ADR revision |
 | M6 | (new in r2) Targeted fetch (D7): Yaci mini-protocol and handshake version, client and responder, budgets | V1 shows frequent partial misses (proposed: need-full sent for more than 5% of blocks below the knee, an estimate to confirm at M5); Q1, Q8 settled; Yaci change reviewed | T6, T7 green; I8 tightened back to `(n − 1)·B` per block; vote delay behind a reply chunk measured |
 
 ## 13. Risks
@@ -723,8 +710,9 @@ reported, not gated: run 7 suggests execution and gossip also limit it.
   can receive a gossiped message from each peer that relays it, and a member's relay of a proposal also travels back
   to its proposer. A node-wide "already have" check before requesting a body would cut gossip bytes for every
   message; it would be a Yaci change.
-- **#155 hold** does not check that the sender leads the held height (`future-ideas.md` §3). D11 sends need-full
-  only for held proposals that meet ADR-069's pre-execution conditions, but does not fix the hold.
+- **#155 hold** did not check that the sender leads the held height (`future-ideas.md` §3). Fixed on the r4 branch
+  as a separate commit: the hold keeps a next-height proposal only from the member that leads that height and view,
+  judged with the block's own parent hash as the seed and, while a round is open, only on that round's block.
 - **Run-7 links.** VM→laptop measured 0.054–0.211 MB/s; the laptop member mostly followed by catch-up. As the
   view-1 leader at height 1715 it produced no block in 20 s; at 1790 `c` rejected a proposal in view 1 ("view or
   justification mismatch") and view 1 ended without a block. Leader rotation onto a lagging member costs a view
@@ -765,23 +753,28 @@ reported, not gated: run 7 suggests execution and gossip also limit it.
 - **Yaci** `0.5.0-pre18-gossip-31cf9ff-SNAPSHOT` (`AppMessage`, the protocol-100 agents), and Yaci ADR 0019 as
   summarized in ADR-060.
 
-## 17. As built: the first release (r3)
+## 17. As built: the first release (r3, r4)
 
-The first release (M1, M2, M3 and the M4 parts listed here) is on `feat/adr-070-compact-proposals`. It follows D2–D6,
-D8–D11, D13 and D14, with these deviations:
+The first release (M1, M2, M3 and the downgrade check) is on `feat/adr-070-compact-proposals-v2` (r4), based on
+PR #182 → PR #173, with no ADR-069 code. It follows D2–D6, D8–D11, D13 and D14, with these deviations:
 
 - **W is an integer percent.** The setting is `block.compact.gossip-wait-percent` (0–100, default 25), because the
   property registry has no fractional type. The D13 names were illustrative.
 - **No need-full for a #155-held block until its release.** A member holding a compact proposal for `tip + 2` does
   not send need-full while it is held (D11). After the parent commits, the released proposal is rebuilt and the
-  normal wait W and need-full apply. The proposer side already answers need-full for `tip + 2` from its publication
-  record.
-- **The W overlap for held blocks is deferred to V3.** A held compact block is rebuilt from the pool, and
-  pre-executed, only when the pool already holds every body; the gossip wait does not yet run during the hold (§8).
-  V3 measures whether it is needed.
+  normal wait W and need-full apply.
 - **need-full is not answered after commit.** The proposer answers only while the height is open or held
   (`tip + 1`, `tip + 2`). A member that asks after the quorum has committed recovers through catch-up (protocol 103),
   as a lagging member does today.
+- **The early-vote buffer lives in the rebuild (r4).** The prepares and commits (the first of each member) and the
+  first prepared certificate for exactly the block being rebuilt are kept with the rebuild, and replayed through the
+  unchanged handlers when its round opens (D4).
+- **The early echo drop covers compact proposals (r4).** #182 drops, at intake, a proposal the engine would discard
+  anyway. It also judges `~consensus/propose-compact`, by the same rules: a finalized height, or the pending round
+  matched by height, view and the header, proposer and justification bytes (which fix the block hash).
+- **`block.proposal-format` stays for now (r4).** Compact becomes the default, and the only format, once the
+  compact-against-full measurement of run 7 is good. Until then the setting remains; it is read into one engine
+  field, so removing it is a small change.
 
 ## Revision history
 
@@ -805,3 +798,8 @@ D8–D11, D13 and D14, with these deviations:
 - **r3** (2026-12-11): §17 records the first release as built: W as an integer percent, no need-full for a
   #155-held block until its release, the W overlap for held blocks deferred to V3, and need-full not answered after
   commit (catch-up covers it).
+- **r4** (2026-12-11): ADR-069 withdrawn; interactions removed. §8 is now a stub; the ADR-069 sources of D5 and D8
+  (the publication record), pre-execution (§1.4, D3, I3, T4), T12, V3 and M4 are removed; D11 states the held-proposal
+  rule on the new base, with the #155 hold fixed to the leader of the held height and view (§14); the downgrade check
+  is new in this release (§9); §17 restates the base as PR #182 → PR #173 and records the early-vote buffer inside the
+  rebuild, the echo drop for compact proposals and the kept format setting.
