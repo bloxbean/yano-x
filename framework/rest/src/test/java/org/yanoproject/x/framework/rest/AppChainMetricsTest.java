@@ -283,6 +283,28 @@ class AppChainMetricsTest {
         metrics.onStop(null);
     }
 
+    /** Run-7 diagnosis: engine tasks over one second are counted, with the slowest one's duration. */
+    @Test
+    void slowEngineTasksComeFromTheSequencerStatus() {
+        AppChainGateway gateway = gateway("chain-slow", Map::of, () -> Map.of(
+                "sequencer", Map.of("slowTasks", 3L, "slowestTaskMs", 7_400L)));
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        try {
+            AppChainMetrics metrics = metrics(registry, gateway);
+            metrics.onStart(null);
+            try {
+                assertEquals(3d, registry.get("yano.appchain.engine.slow.tasks")
+                        .tag("chain", "chain-slow").functionCounter().count());
+                assertEquals(7_400d, registry.get("yano.appchain.engine.slowest.task.ms")
+                        .tag("chain", "chain-slow").gauge().value(), 0.0001d);
+            } finally {
+                metrics.onStop(null);
+            }
+        } finally {
+            registry.close();
+        }
+    }
+
     @Test
     void registersBoundedCompositeGovernanceGaugesFromStatusSnapshot() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();

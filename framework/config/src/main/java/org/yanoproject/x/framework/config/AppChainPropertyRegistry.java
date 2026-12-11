@@ -271,6 +271,11 @@ public final class AppChainPropertyRegistry {
                 null, 0L, 600_000L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
                 "Earliest a block proposed on commit follows its parent's timestamp (unset: block.interval-ms; "
                         + "0: at once); the fixed tick ignores it"));
+        definitions.add(bounded(AppChainPropertyKeys.BLOCK_PROPOSER_MAX_MESSAGES, PropertyType.INTEGER,
+                null, 1L, (long) AppChainConfig.MAX_BLOCK_MESSAGES, PropertyScope.NODE_LOCAL,
+                ChangePolicy.RESTART_REQUIRED,
+                "Messages this node selects as proposer for one block (unset: block.max-messages, no cap); "
+                        + "refused above block.max-messages, which stays the validity bound"));
         definitions.add(bounded(AppChainPropertyKeys.BLOCK_MAX_MESSAGES,
                 PropertyType.INTEGER, Integer.toString(AppChainConfig.DEFAULT_MAX_BLOCK_MESSAGES),
                 null, (long) AppChainConfig.MAX_BLOCK_MESSAGES,

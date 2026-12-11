@@ -1614,6 +1614,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 } else {
                     duplicateCount.incrementAndGet();
                 }
+                // Run-7: an echoed proposal the engine would discard (a finalized height, or the exact round it
+                // tracks) is recognised from its header and not delivered, so the engine never validates its
+                // messages. Relay above is unchanged.
+                if (echoedProposal(message)) {
+                    continue;
+                }
                 route(message, ReceivedAppMessage.Source.PEER);
                 continue;
             }
@@ -1664,6 +1670,24 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
             // Every other topic was pooled above (pooledOnArrival).
         }
+    }
+
+    /**
+     * Whether {@code message} is a {@code ~consensus/propose} or {@code ~consensus/repropose} the engine would discard
+     * anyway, judged from its header against the engine's published snapshot (ProposalEcho); counted by kind.
+     */
+    boolean echoedProposal(AppMessage message) {
+        AppChainEngine currentEngine = engine;
+        if (currentEngine == null) {
+            return false;
+        }
+        ProposalEcho.Verdict verdict = ProposalEcho.judge(message.getTopic(), message.getBody(),
+                currentEngine.echoSnapshot());
+        if (verdict == ProposalEcho.Verdict.PASS) {
+            return false;
+        }
+        countDrop(verdict == ProposalEcho.Verdict.FINALIZED ? "proposal_echo_finalized" : "proposal_echo_pending");
+        return true;
     }
 
     /** Topics an inbound copy may be pooled for sequencing: all but consensus and diffusion-only traffic. */
