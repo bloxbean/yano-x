@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  assertAuthMapEnvelope, assertPendingEnvelope, authorizationLabel, decodeCbor,
+  assertAuthMapEnvelope, assertOutcomeEnvelope, assertPendingEnvelope, authorizationLabel, decodeCbor,
   decodeEntryRecordValue, directSubmitAllowed, encodeBasicEnvelopeHex, encodeCommandHex,
   governedCliHint,
   hexToBytes, isAuthenticatedMapChain, OP_COMPARE_AND_SET, OP_PUT, OP_REVOKE,
@@ -114,6 +114,24 @@ describe('authenticated-map envelope identity gates', () => {
     const role = { ...envelope, apiVersion: undefined, verificationLevel: undefined };
     expect(() => assertAuthMapEnvelope(role, 'map-chain', false)).not.toThrow();
     expect(() => assertAuthMapEnvelope(envelope, 'map-chain', false)).toThrow();
+  });
+
+  it('requires the outcome label, source, lookup key and proof on outcome routes', () => {
+    const outcome: AuthMapEnvelope<unknown> = {
+      apiVersion: 'authenticated-map-domain-v1', chainId: 'map-chain',
+      stateMachineId: 'authenticated-map', committedHeight: 7, stateRoot: 'aa'.repeat(32),
+      source: 'authenticated-map', lookupKey: '44'.repeat(32), recordValue: '02',
+      verificationLevel: 'outcome-record', record: {},
+      outcomeProof: { height: 5, ordinal: 0, recordCborHex: '01', count: 1, merklePath: [],
+        blockEntryCborHex: '02', stateHeight: 7, stateRootHex: 'aa'.repeat(32), stateProofWireHex: '03' }
+    };
+    expect(() => assertOutcomeEnvelope(outcome, 'map-chain')).not.toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, chainId: 'other' }, 'map-chain')).toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, source: 'domain-actors' }, 'map-chain')).toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, outcomeProof: undefined }, 'map-chain')).toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, verificationLevel: 'authenticated-record' },
+      'map-chain')).toThrow();
+    expect(() => assertOutcomeEnvelope(envelope, 'map-chain')).toThrow();
   });
 
   it('requires the derived label and source index key on pending pages', () => {
