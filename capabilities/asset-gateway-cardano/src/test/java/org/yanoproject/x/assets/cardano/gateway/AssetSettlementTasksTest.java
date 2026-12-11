@@ -126,7 +126,10 @@ class AssetSettlementTasksTest {
     static final String ANCHOR_POLICY = "c1".repeat(28);
     static final byte[] EXIT_HASH = filled(28, 0x31);
     static final String EXIT_POLICY = "d1".repeat(28);
-    static final String SHARD_POLICY = "a2".repeat(28);
+    /** The shard's seed; the shard script is its own thread policy (carrier-token provenance). */
+    static final byte[] SHARD_SEED = filled(32, 0xa2);
+    static final String SHARD_POLICY = HexFormat.of().formatHex(ShardBackend.JULC.derive(SHARD_SEED, 0, 0)
+            .scriptHash());
     static final String FINGERPRINT = "fa".repeat(32);
     static final Hash32 DOMAIN = GatewayIds.domainId(0, 42, CHAIN, Hash32.ofHex(GENESIS), "asset-payments",
             "anchored-claim-vault-v1", 1);
@@ -181,9 +184,9 @@ class AssetSettlementTasksTest {
                 PlutusData.integer(6 * HOUR), PlutusData.integer(30 * DAY), PlutusData.integer(7 * DAY));
     }
 
+    /** The shard, from its seed; it is the same script for every vault (its tokens name the vault). */
     static Program shardProgram(byte[] vaultHash) {
-        return template("AssetShardValidator").applyParams(
-                PlutusData.bytes(HexFormat.of().parseHex(SHARD_POLICY)), PlutusData.bytes(vaultHash));
+        return template("AssetShardValidator").applyParams(PlutusData.bytes(SHARD_SEED), PlutusData.integer(0));
     }
 
     /** Where this world's ledger keeps its records, and the vault and shard applied for it (standalone by default). */
@@ -396,11 +399,12 @@ class AssetSettlementTasksTest {
                 HexFormat.of().parseHex("d87a8180"), null));
         for (int shard = 0; shard < 16; shard++) {
             put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
-                    asset(SHARD_POLICY, String.format("%02x", shard), 1),
+                    asset(SHARD_POLICY, String.format("%02x", shard) + HexFormat.of().formatHex(vaultHash), 1),
                     serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
                             BytesPlutusData.of(new byte[32]))), null));
         }
-        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(EXIT_POLICY, "", 1),
+        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(EXIT_POLICY,
+                HexFormat.of().formatHex(EXIT_HASH), 1),
                 HexFormat.of().parseHex(exitModeDatum), null));
         put(utxo("65".repeat(32), 0, keyAddress(FEE_SEED), 30_000_000, List.of(), null,
                 HexFormat.of().formatHex(vaultHash)));
@@ -791,6 +795,7 @@ class AssetSettlementTasksTest {
         config.put("vaults.0.shard-policy-id", SHARD_POLICY);
         config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(shardHash));
         config.put("vaults.0.shard-address", enterprise(shardHash));
+        config.put("vaults.0.shard-seed", SettlementFixtures.seed(0xa2));
         config.put("vaults.0.script-ref", "65".repeat(32) + "#0");
         config.put("vaults.0.shard-script-ref", "65".repeat(32) + "#1");
         config.put("anchor.thread-policy-id", ANCHOR_POLICY);
@@ -1136,7 +1141,8 @@ class AssetSettlementTasksTest {
         synchronized (l1) {
             l1.keySet().removeIf(key -> key.startsWith("64".repeat(32)) || key.startsWith("63".repeat(32)));
         }
-        put(utxo("64".repeat(32), 1, enterprise(EXIT_HASH), 2_000_000, asset(EXIT_POLICY, "", 1), serialize(datum),
+        put(utxo("64".repeat(32), 1, enterprise(EXIT_HASH), 2_000_000, asset(EXIT_POLICY,
+                HexFormat.of().formatHex(EXIT_HASH), 1), serialize(datum),
                 null));
     }
 
@@ -1287,7 +1293,8 @@ class AssetSettlementTasksTest {
         byte[] e = escape.bytes().clone();
         e[31] = (byte) ((e[31] & 0xf0) | 3);
         Hash32 onShard3 = Hash32.of(e);
-        put(utxo("62".repeat(32), 3, enterprise(shardHash), 2_000_000, asset(SHARD_POLICY, "03", 1),
+        put(utxo("62".repeat(32), 3, enterprise(shardHash), 2_000_000, asset(SHARD_POLICY,
+                "03" + HexFormat.of().formatHex(vaultHash), 1),
                 serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(3),
                         BytesPlutusData.of(ShardMirror.of(3, List.of(onShard3)).root()))), null));
         Node relayerNode = new Node(MEMBER_SEED);
@@ -1641,10 +1648,9 @@ class AssetSettlementTasksTest {
 
     /** A second vault, configured first, whose vault and shard addresses the L1 view cannot read. */
     // ADR-066 D8 (Codex N3): a correctly pinned ADA vault, so the node starts; its L1 addresses are what fail.
-    static final byte[] BROKEN_VAULT_HASH = DedicatedVaults.hash(AssetId.ADA, "b3".repeat(28),
+    static final byte[] BROKEN_VAULT_HASH = DedicatedVaults.hash(AssetId.ADA, SettlementFixtures.shardPolicy(0xb3),
             ProofKeyLayout.standalone(), 16, 8, 2_000_000, 7 * DAY);
-    static final byte[] BROKEN_SHARD_HASH = ShardBackend.JULC.derive(filled(28, 0xb3), BROKEN_VAULT_HASH, 0)
-            .scriptHash();
+    static final byte[] BROKEN_SHARD_HASH = HexFormat.of().parseHex(SettlementFixtures.shardPolicy(0xb3));
 
     /** The settings with the broken ADA vault as vault 0 and this test's vault as vault 1. */
     Map<String, String> withBrokenVaultFirst(Map<String, String> config) {
@@ -1654,7 +1660,8 @@ class AssetSettlementTasksTest {
         out.put("vaults.0.asset", "lovelace");
         out.put("vaults.0.script-hash", HexFormat.of().formatHex(BROKEN_VAULT_HASH));
         out.put("vaults.0.address", enterprise(BROKEN_VAULT_HASH));
-        out.put("vaults.0.shard-policy-id", "b3".repeat(28));
+        out.put("vaults.0.shard-policy-id", SettlementFixtures.shardPolicy(0xb3));
+        out.put("vaults.0.shard-seed", SettlementFixtures.seed(0xb3));
         out.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(BROKEN_SHARD_HASH));
         out.put("vaults.0.shard-address", enterprise(BROKEN_SHARD_HASH));
         out.put("vaults.0.script-ref", "65".repeat(32) + "#0");

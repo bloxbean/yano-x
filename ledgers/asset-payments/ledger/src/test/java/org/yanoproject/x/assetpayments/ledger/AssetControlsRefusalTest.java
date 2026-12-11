@@ -20,6 +20,7 @@ import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.ForcedOutcome;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.ForcedReason;
 import org.yanoproject.x.assets.cardano.gateway.AssetVaultPayoutObserverProvider;
+import org.yanoproject.x.assets.cardano.support.settlement.ShardBackend;
 import org.yanoproject.x.assets.contracts.ClaimLeafV1;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
@@ -401,7 +402,7 @@ class AssetControlsRefusalTest {
     /** A thread-authenticated Settle of an EURC claim, as the payout observer reports it. */
     static Message[] eurcSettle(L1Observer observer, ClaimLeafV1 leaf, byte[] recipient, int txByte) {
         int shard = leaf.claimId().bytes()[31] & 0x0f;
-        String shardPolicy = "a3".repeat(28);
+        String shardPolicy = AssetPaymentsPayoutTest.shardPolicy(0xa3);
         String shardAddress = enterprise(AssetPaymentsPayoutTest.shardHash(shardPolicy, EURC_HASH));
         List<TransactionOutput> outputs = List.of(
                 AssetPaymentsPayoutTest.output(AssetPaymentsPayoutTest.bech32(recipient), null,
@@ -414,7 +415,8 @@ class AssetControlsRefusalTest {
                 AssetPaymentsPayoutTest.output(shardAddress, AssetPaymentsPayoutTest.constr(0, new byte[] {1},
                         new byte[] {(byte) shard}, AssetPaymentsPayoutTest.bstr(filled(32, 7))),
                         AssetPaymentsPayoutTest.lovelace(1_200_000),
-                        AssetPaymentsPayoutTest.token(shardPolicy, new byte[] {(byte) shard}, 1)));
+                        AssetPaymentsPayoutTest.token(shardPolicy,
+                                ShardBackend.shardTokenName(shard, EURC_HASH), 1)));
         TransactionBody tx = TransactionBody.builder().txHash(HexFormat.of().formatHex(filled(32, txByte)))
                 .outputs(outputs).mint(List.of()).build();
         byte[] settle = AssetPaymentsPayoutTest.constr(0, AssetPaymentsPayoutTest.list(AssetPaymentsPayoutTest.constr(
