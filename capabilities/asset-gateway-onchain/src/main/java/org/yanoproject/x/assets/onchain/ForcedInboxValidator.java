@@ -38,9 +38,10 @@ import java.util.Optional;
  * transaction spends no script input other than this inbox's own, so another inbox (another domain's policy) cannot
  * count the same refund output. Redeemer {@code Constr 0 [proof]}: the
  * referenced v2 anchor's root includes {@code forcedKeyPrefix ‖ requestId} (the request was processed). Redeemer
- * {@code Constr 1 []}: the exit-mode thread, authenticated by its policy and the empty token name, is {@code EXIT}.
- * The inbox cannot pin the exit-mode address (that validator takes this policy id); the token is one-shot and the
- * domain's bootstrap check pins its address.
+ * {@code Constr 1 []}: the exit-mode thread is {@code EXIT}: a reference input holding exactly one token of the
+ * thread policy, at the enterprise script address its name names. The inbox cannot pin the exit-mode hash (that
+ * validator takes this policy id); the thread policy mints its one token only at the address its name names, and
+ * the exit-mode validator keeps it there.
  */
 @MultiValidator
 public final class ForcedInboxValidator {
@@ -212,14 +213,24 @@ public final class ForcedInboxValidator {
                 ? rest.add(GatewayTx.lovelaceOf(out.value())) : rest;
     }
 
-    /** A reference input holds the exit-mode thread token (empty name) and an {@code EXIT} datum. */
+    /**
+     * A reference input holds exactly one token of the exit-mode thread policy, sits at the enterprise script address
+     * whose hash is that token's name (carrier-token provenance), and carries an {@code EXIT} datum.
+     */
     private static boolean exitMode(JulcList<TxInInfo> references) {
         if (references.isEmpty()) {
             return false;
         }
         TxOut out = references.head().resolved();
-        return (ValuesLib.assetOf(out.value(), exitModeThreadPolicyId, Builtins.emptyByteString())
-                .equals(BigInteger.ONE)
+        PlutusData tokens = policyTokens(Builtins.unMapData(out.value()), exitModeThreadPolicyId);
+        if (Builtins.nullList(tokens)) {
+            return exitMode(references.tail());
+        }
+        PlutusData token = Builtins.headList(tokens);
+        return (Builtins.nullList(Builtins.tailList(tokens))
+                && Builtins.unIData(Builtins.sndPair(token)).equals(BigInteger.ONE)
+                && GatewayCodec.isEnterpriseScript(out.address().toPlutusData(),
+                Builtins.unBData(Builtins.fstPair(token)))
                 && Builtins.constrTag(GatewayTx.exitModeShape(GatewayTx.inlineDatum(out.datum()))) == 1)
                 || exitMode(references.tail());
     }

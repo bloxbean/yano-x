@@ -9,7 +9,7 @@ with `-Dyano.regenerate.plutus=true`). The on-chain ABI (datums and redeemers) i
 
 | Script | Purpose | Parameters (D4 order) |
 |---|---|---|
-| `ExitModeThreadPolicy` | one-shot thread token (empty name) | seed outpoint |
+| `ExitModeThreadPolicy` | one-shot thread token, named with the hash of the script it is minted into (the thread validator) | seed outpoint |
 | `ForcedInboxValidator` | request token policy and inbox address, one script (mint + spend) | domain id, anchor identity, exit-mode policy id, forced key prefix, mint window |
 | `ExitModeThreadValidator` | `NORMAL` → `EXIT(frozenRoot, height, atMs)`, terminal | exit-mode policy id, anchor identity, inbox policy id, heartbeat / forced-deadline / max-pause timeouts, forced key prefix, status key |
 | `AssetShardThreadPolicy` | 16 shard thread tokens per vault, one-shot | seed outpoint |

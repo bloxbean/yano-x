@@ -364,7 +364,7 @@ class VaultSettleConformanceTest extends GatewayTestBase {
         Scenario fake = settle(TOKEN, 1).build();
         fake.tx().references.removeIf(r -> r.outRef().equals(ref(0x64, 0)));
         fake.tx().reference(new TxInInfo(ref(0x64, 0), new TxOut(GatewayFixtures.scriptAddress(OTHER_SCRIPT),
-                lovelace(2_000_000).merge(token(EXIT_POLICY, new byte[0], 1)),
+                lovelace(2_000_000).merge(token(EXIT_POLICY, EXIT_HASH, 1)),
                 new OutputDatum.OutputDatumInline(normalMode()), Optional.empty())));
         rejected(vault(TOKEN), fake.vault());
 

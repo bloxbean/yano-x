@@ -114,9 +114,10 @@ shard_redeemer = #6.121([inserts: [+ insert]])         ; ids in payment order; v
 ; continuation keeps at least the spent lovelace and carries no reference script.
 
 ; ---------------------------------------------------------------------------
-; Exit-mode thread (ExitModeThreadValidator; token: ExitModeThreadPolicy(seed), name h'',
-; minted into a NORMAL datum; the EXIT continuation holds only lovelace and the token, no
-; reference script)
+; Exit-mode thread (ExitModeThreadValidator; token: ExitModeThreadPolicy(seed), named with
+; the 28-byte hash of the script it is minted into, at that script's enterprise address, into
+; a NORMAL datum, alone with lovelace, no reference script; the EXIT continuation keeps the
+; name and holds only lovelace and the token, no reference script)
 ; ---------------------------------------------------------------------------
 exit_mode_v1 = #6.121([])                                                  ; NORMAL
              / #6.122([frozen_root: hash32, frozen_height: uint, frozen_at_ms: uint])  ; EXIT (terminal)

@@ -531,7 +531,7 @@ abstract class GatewayTestBase extends ContractTest {
 
     static TxInInfo exitModeInput(PlutusData datum) {
         return new TxInInfo(ref(0x64, 0), new TxOut(GatewayFixtures.scriptAddress(EXIT_HASH),
-                lovelace(2_000_000).merge(token(EXIT_POLICY, new byte[0], 1)),
+                lovelace(2_000_000).merge(token(EXIT_POLICY, EXIT_HASH, 1)),
                 new OutputDatum.OutputDatumInline(datum), Optional.empty()));
     }
 

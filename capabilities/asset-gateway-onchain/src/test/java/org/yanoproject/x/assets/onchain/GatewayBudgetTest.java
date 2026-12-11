@@ -322,11 +322,11 @@ class GatewayBudgetTest extends OpenVaultTestBase {
                 PlutusData.bytes(filled(0xa3, 28)), PlutusData.integer(NOW - FORCED_DEADLINE - HOUR));
         Tx tx = new Tx();
         tx.spend(new TxInInfo(ref(0x64, 0), new TxOut(GatewayFixtures.scriptAddress(EXIT_HASH),
-                lovelace(2_000_000).merge(token(EXIT_POLICY, new byte[0], 1)),
+                lovelace(2_000_000).merge(token(EXIT_POLICY, EXIT_HASH, 1)),
                 new OutputDatum.OutputDatumInline(normalMode()), Optional.empty())), redeemer);
         tx.spend(keyInput(FEE_REF, 5_000_000L), null);
         tx.output(out(GatewayFixtures.scriptAddress(EXIT_HASH),
-                lovelace(2_000_000).merge(token(EXIT_POLICY, new byte[0], 1)),
+                lovelace(2_000_000).merge(token(EXIT_POLICY, EXIT_HASH, 1)),
                 PlutusData.constr(1, PlutusData.bytes(state.root()), PlutusData.integer(120),
                         PlutusData.integer(NOW - HOUR))));
         tx.reference(anchorInput(anchorDatum(2, state.root(), 120, MEMBERS, THRESHOLD, NOW - HOUR)));
