@@ -109,7 +109,6 @@ public final class AppChainEngine implements AutoCloseable {
      * {@code block.max-messages}, which stays the consensus validity bound for every block a member accepts.
      */
     static final String PROPOSER_MAX_MESSAGES_SETTING = "block.proposer-max-messages";
-    static final int DEFAULT_PROPOSER_MAX_MESSAGES = 2_000;
     static final long MAX_MIN_INTERVAL_MS = 600_000;
     /** Proposals for the height after the round in flight that one member holds at most. */
     private static final int MAX_NEXT_HEIGHT_PROPOSALS = 8;
@@ -2930,13 +2929,13 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     /**
-     * {@link #PROPOSER_MAX_MESSAGES_SETTING}: unset, {@link #DEFAULT_PROPOSER_MAX_MESSAGES} or {@code block.max-messages}
-     * if that is less; set, 1..{@code block.max-messages}, refused above it.
+     * {@link #PROPOSER_MAX_MESSAGES_SETTING}: unset, {@code block.max-messages} (no node-local cap: on a WAN, larger
+     * blocks spread each consensus round trip over more messages); set, 1..{@code block.max-messages}, refused above it.
      */
     static int proposerMaxMessages(Map<String, String> settings, int blockMaxMessages) {
         String configured = settings.get(PROPOSER_MAX_MESSAGES_SETTING);
         if (configured == null || configured.isBlank()) {
-            return Math.min(DEFAULT_PROPOSER_MAX_MESSAGES, blockMaxMessages);
+            return blockMaxMessages;
         }
         long value;
         try {

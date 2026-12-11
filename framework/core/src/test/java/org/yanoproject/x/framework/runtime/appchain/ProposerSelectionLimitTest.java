@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
 /**
- * Run-7 diagnosis: {@code block.proposer-max-messages} caps what a proposer selects for one block (default 2,000);
+ * Run-7 diagnosis: {@code block.proposer-max-messages} caps what a proposer selects for one block (unset: no cap);
  * {@code block.max-messages} stays the validity bound, and the setting is refused above it.
  */
 @Timeout(120)
@@ -43,9 +43,10 @@ class ProposerSelectionLimitTest {
     Path directory;
 
     @Test
-    void aPoolOfFiveThousandGivesABlockOfAtMostTwoThousand() throws Exception {
+    void aPoolOfFiveThousandGivesABlockOfAtMostTwoThousandWhenCapped() throws Exception {
         AppMessageSigner self = new AppMessageSigner(HexUtil.encodeHexString(seed(7)));
         AppChainConfig config = AppChainConfig.builder(CHAIN)
+                .pluginSettings(Map.of(AppChainEngine.PROPOSER_MAX_MESSAGES_SETTING, "2000"))
                 .signingKeyHex(HexUtil.encodeHexString(seed(7)))
                 .memberKeysHex(Set.of(self.publicKeyHex()))
                 .proposerKeyHex(self.publicKeyHex())
@@ -72,7 +73,7 @@ class ProposerSelectionLimitTest {
                         return signed(self, topic, body, sequence.incrementAndGet());
                     }, mock(Logger.class));
             try {
-                assertThat(engine.proposerMaxMessages()).isEqualTo(AppChainEngine.DEFAULT_PROPOSER_MAX_MESSAGES);
+                assertThat(engine.proposerMaxMessages()).isEqualTo(2_000);
                 engine.proposeTick();
                 long deadline = System.currentTimeMillis() + 30_000;
                 while (proposals.isEmpty() && System.currentTimeMillis() < deadline) {
@@ -133,9 +134,9 @@ class ProposerSelectionLimitTest {
 
     @Test
     void theSettingIsRefusedAboveBlockMaxMessages() {
-        assertThat(AppChainEngine.proposerMaxMessages(Map.of(), 5_000)).isEqualTo(2_000);
-        assertThat(AppChainEngine.proposerMaxMessages(Map.of(), 1_500)).as("never above block.max-messages")
-                .isEqualTo(1_500);
+        assertThat(AppChainEngine.proposerMaxMessages(Map.of(), 5_000)).as("unset: no node-local cap")
+                .isEqualTo(5_000);
+        assertThat(AppChainEngine.proposerMaxMessages(Map.of(), 1_500)).isEqualTo(1_500);
         assertThat(AppChainEngine.proposerMaxMessages(
                 Map.of(AppChainEngine.PROPOSER_MAX_MESSAGES_SETTING, "5000"), 5_000)).isEqualTo(5_000);
         assertThat(AppChainEngine.proposerMaxMessages(
