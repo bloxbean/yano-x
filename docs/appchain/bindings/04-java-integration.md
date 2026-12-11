@@ -192,15 +192,21 @@ Pass your node's API base URL (ending in `/api/v1`), chain ID, and operation as
 arguments. For `receipt`, add the source message ID printed by `put`.
 
 ```java
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.regex.Pattern;
 
 import org.yanoproject.x.client.AppChainClient;
 import org.yanoproject.x.composite.contracts.BindingReceiptV1;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 import org.yanoproject.x.stdlib.contracts.KvRegistryContract;
 
 public final class WorkflowClient {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         if (args.length < 3) {
             throw new IllegalArgumentException(
                     "Usage: WorkflowClient <api-base-url> <chain-id> <put|receipt> [message-id]");
@@ -222,30 +228,46 @@ public final class WorkflowClient {
                 if (args.length != 4) {
                     throw new IllegalArgumentException("receipt requires a source message ID");
                 }
-                readReceipt(client, args[3]);
+                readReceipt(args[0], args[1], apiKey, args[3]);
             }
             default -> throw new IllegalArgumentException("Unknown operation: " + args[2]);
         }
     }
 
-    private static void readReceipt(AppChainClient client, String sourceId) {
+    private static final Pattern RECORD = Pattern.compile("\"recordCborHex\"\\s*:\\s*\"([0-9a-f]+)\"");
+
+    private static void readReceipt(String apiBase, String chainId, String apiKey, String sourceId)
+            throws Exception {
         byte[] id = HexFormat.of().parseHex(sourceId);
         if (id.length != 32) {
             throw new IllegalArgumentException("Source message ID must contain 32 bytes");
         }
         String canonicalId = HexFormat.of().formatHex(id);
-        var result = client.query(
-                "composite/binding-receipt-v1/" + canonicalId, new byte[0]);
-        if (result.payload().length == 0) {
-            System.out.println("No receipt at committed height " + result.committedHeight());
+        // A binding receipt is the outcome record of source composite.event-bindings, keyed by the source id.
+        var request = HttpRequest.newBuilder(URI.create(apiBase + "/app-chain/chains/" + chainId
+                + "/outcomes/" + BindingReceiptV1.OUTCOME_SOURCE + "/" + canonicalId + "/proof"));
+        if (apiKey != null && !apiKey.isBlank()) {
+            request.header("X-API-Key", apiKey);
+        }
+        var response = HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() == 404) {
+            System.out.println("No receipt indexed on this node yet");
             return;
         }
-        BindingReceiptV1 receipt = BindingReceiptV1.decode(result.payload());
+        if (response.statusCode() != 200) {
+            throw new IllegalStateException("Outcome route answered " + response.statusCode());
+        }
+        var matcher = RECORD.matcher(response.body());
+        if (!matcher.find()) {
+            throw new IllegalStateException("Outcome response without a record");
+        }
+        OutcomeRecordV1 record = OutcomeRecordV1.decode(HexFormat.of().parseHex(matcher.group(1)));
+        BindingReceiptV1 receipt = BindingReceiptV1.decode(record.body());
         if (!Arrays.equals(id, receipt.sourceMessageId())) {
             throw new IllegalStateException("Receipt source ID mismatch");
         }
-        System.out.printf("Source block %d; read at committed height %d; accepted=%s%n",
-                receipt.height(), result.committedHeight(), receipt.accepted());
+        System.out.printf("Source block %d; outcome ordinal %d; accepted=%s%n",
+                receipt.height(), record.ordinal(), receipt.accepted());
         if (!receipt.accepted()) {
             System.out.printf("Rejected step %s: %s%n", receipt.failedStepOrdinal(), receipt.code());
         }
@@ -286,19 +308,19 @@ Set `YANO_API_KEY` through your application's secret-management mechanism when
 the node requires it; do not commit it into this source or binding YAML. Use the
 node's configured HTTPS endpoint outside a local development environment.
 
-An empty payload means no receipt was found in that committed snapshot. It
-does not prove rejection or justify blindly resubmitting. In an application UI,
+A 404 (`NOT_INDEXED`) means this node has no receipt indexed for that id yet.
+It is not an authenticated absence: it does not prove rejection or justify
+blindly resubmitting. In an application UI,
 keep a pending state and query with a bounded retry/backoff policy; report
 transport errors separately from a decoded rejected receipt. This sample lets
 SDK errors propagate rather than disguising them as “still pending.”
 
-The real methods used are `submit(String, byte[])`, returning
-`AppChainClient.SubmitResult`, and `query(String, byte[])`, returning
-`AppChainClient.QueryResult`. Query requires an explicit chain ID. The SDK
-decodes the HTTP `payloadHex` into `payload()` bytes and retains snapshot
-`committedHeight()` and `stateRoot()` metadata. Do not hex-decode `payload()` a
-second time. The receipt query takes empty parameters and returns canonical
-receipt CBOR or empty bytes, not a JSON business object.
+The SDK method used is `submit(String, byte[])`, returning
+`AppChainClient.SubmitResult`. The receipt is read from the node's outcome
+route `GET <api>/app-chain/chains/<chain>/outcomes/composite.event-bindings/<source-message-id-hex>/proof`.
+Its `recordCborHex` is the canonical outcome record; the record's body is the
+canonical receipt CBOR, not a JSON business object. The same response carries
+the record's Merkle path, the block entry and its state proof.
 
 ## Encode the component command, not arbitrary JSON
 
@@ -352,37 +374,28 @@ the receipt is accepted. A `PLANNED` step inside a rejected receipt did not
 commit. In the approval workflow, an accepted proposal receipt means the
 proposal succeeded, not that approval has already happened.
 
-An authenticated proof is a further step. Query bytes and snapshot metadata
-alone do not prove finality to a caller that does not trust the serving node.
-The supported receipt-key query returns raw physical key bytes. With `client`
-and a canonical source `messageId`, the public SDK can retrieve a state proof:
-
-```java
-var keyResult = client.query(
-        "composite/binding-receipt-key-v1/" + messageId, new byte[0]);
-byte[] receiptKey = keyResult.payload();
-var proof = client.proof(receiptKey);
-```
-
-Key discovery works even if the receipt does not exist; it proves no presence
-claim. `proof` returns an `Optional<AppChainClient.Proof>`, and a returned proof
-must still be checked for presence and verified against independently trusted
-chain identity and finality/root information. `client.proof(receiptKey, height)`
-requests a positive retained height when comparing evidence from an exact
-snapshot. Sequential current-state calls can observe different heights.
+An authenticated proof is a further step. The record bytes alone do not prove
+finality to a caller that does not trust the serving node. The outcome response
+is that proof: `OutcomeProofVerifier.verifyFor(proof, Expected.of(
+"composite.event-bindings", sourceMessageId), trustedRoot, stateProfile)` (in
+`org.yanoproject.x.framework.proof`, a dependency of the client) checks the
+record's Merkle path to the block entry's outcome root and the entry's state
+proof under a state root you already trust. `trustedRoot` must come from
+independently verified chain identity and finality or anchor information, not
+from the same response. Ask for `rootHeight=<height>` to prove under an exact
+root, or `anchored=true` for the latest L1-anchored one.
 
 Use the [registry and proofs tutorial](../tutorials/02-registry-and-proofs.md)
 and [anchor verification tutorial](../tutorials/07-anchors-and-verification.md)
-for that trust boundary. There is no need to import an internal engine namespace
-encoder just to discover a receipt key. Derived commands are not independently
-signed finalized messages, so a source-message inclusion proof and a binding
-receipt state proof answer different questions.
+for that trust boundary. Derived commands are not independently signed
+finalized messages, so a source-message inclusion proof and a binding receipt
+outcome proof answer different questions.
 
 If the host rejects admission with `COMMAND_PAYLOAD_TOO_LARGE` or
 `COMMAND_WORK_EXCEEDED`, fix the command/profile problem before retrying. If a
 finalized receipt rejects dynamically, retain it, correct the cause, and submit
-a fresh message only when appropriate. Same-ID replay retains the original
-terminal receipt. A fresh ID does not bypass authorization, business idempotency,
+a fresh message only when appropriate. A message id finalizes once, so its
+receipt is terminal. A fresh ID does not bypass authorization, business idempotency,
 or one-use approval consumption. See the
 [submission/retry reference](../DECLARATIVE_BINDINGS.md#submission-validity-and-retry).
 
@@ -391,8 +404,8 @@ or one-use approval consumption. See the
 The dependency coordinates are defined in `config/artifacts-v1.json`; transitive
 contract dependencies are declared in `sdk/client/build.gradle`. The methods
 above come from `AppChainClient`, `KvRegistryContract`, `ApprovalsContract`,
-`DocTrailContract`, and `BindingReceiptV1`. Receipt and receipt-key query behavior
-is implemented by `CompositeStateMachine.query`.
+`DocTrailContract`, and `BindingReceiptV1`. The receipt is emitted as an outcome
+record by `EventBindingWorkflow`; the outcome route is served by the node.
 
 Existing verification sources include `AppChainClientSubmitTest`,
 `AppChainClientQueryTest`, and `DeclarativeBindingsRuntimeTest`, which exercises
