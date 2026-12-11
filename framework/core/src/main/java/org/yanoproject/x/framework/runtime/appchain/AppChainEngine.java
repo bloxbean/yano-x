@@ -1053,10 +1053,15 @@ public final class AppChainEngine implements AutoCloseable {
 
                     @Override
                     public void machine(AppMessage m, AppStateMachine.AdmissionResult result) {
-                        // Admission reasons are plugin-controlled free text. Do not
-                        // copy a possibly secret-bearing reason into the default node
-                        // log; the message id is sufficient to correlate rejection.
-                        AppMessageLog.LOG.info("Message {} rejected by state machine", m.getMessageIdHex());
+                        // INFO names the message and the symbolic rejection code only. The reason is plugin text
+                        // that may carry application data (a credential id, say): it goes to DEBUG, escaped and
+                        // bounded to one line (run-7 review).
+                        AppMessageLog.LOG.info("Message {} rejected by state machine (code={})",
+                                m.getMessageIdHex(), rejectionCode(result.reason()));
+                        if (AppMessageLog.LOG.isDebugEnabled()) {
+                            AppMessageLog.LOG.debug("Message {} rejection reason: {}", m.getMessageIdHex(),
+                                    escapedReason(result.reason()));
+                        }
                         pool.remove(List.of(m));
                     }
                 });
@@ -2467,6 +2472,21 @@ public final class AppChainEngine implements AutoCloseable {
         return group.containsAt(senderHex, height)
                 && message.getAuthProof() != null
                 && signatureVerified;
+    }
+
+    /** The symbolic code a client would receive for a machine's admission refusal (AppSubmissionRejectedException). */
+    static String rejectionCode(String reason) {
+        try {
+            return new org.yanoproject.x.framework.api.appchain.AppSubmissionRejectedException(
+                    reason == null ? "" : reason).code();
+        } catch (RuntimeException unparseable) {
+            return "APPLICATION_REJECTED";
+        }
+    }
+
+    /** A refusal reason for the DEBUG log: escaped (controls, non-ASCII, quotes) and bounded to 256 characters. */
+    static String escapedReason(String reason) {
+        return AdmissionDiagnostics.escaped(reason, 256);
     }
 
     private boolean validBlockProfile(AppBlock block, String source, boolean proposal) {
