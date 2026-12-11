@@ -1,6 +1,6 @@
 # ADR-071 — Bounded live state: current state in the MPF, history proven from blocks
 
-- **Status:** Proposed (2026-12-11, r4). Design only; no implementation. r2 answers the combined Fable and Codex
+- **Status:** Accepted (2026-12-12, by the maintainer). Proposed (2026-12-11, r4). Design only; no implementation. r2 answers the combined Fable and Codex
   review of r1 (`b0d38be5f`); r3 answers the re-review of r2 (`bfa78b02d`); r4 applies the two text fixes from the
   verification of r3 (`0d673c98e`); see the revision history.
 - **Builds on:** ADR app-layer/037 (the per-block message-root entry, `finalized-block-messages-v1`, and the
