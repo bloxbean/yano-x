@@ -1,7 +1,8 @@
 # ADR-072 — Deploying the asset gateway with the app-ledger ceremony
 
-- **Status:** Proposed (2026-12-12, r3). Design only; no implementation. r2 answers the review of r1
-  (`d5049bb0f`) and r3 the re-review of r2 (`5d9379861`), both by Fable and Codex as triaged by Fable
+- **Status:** Proposed (2026-12-12, r4). Design only; no implementation. r2 answers the review of r1
+  (`d5049bb0f`), r3 the re-review of r2 (`5d9379861`) and r4 the check of r3 (`181a54fc3`), by Fable
+  and Codex as triaged by Fable
   (revision history).
 - **Extends:** ADR-059 (the Cardano asset gateway and the `asset-payments` ledger), ADR-065 (the open
   vault) and ADR-056 (simple app-chain setup: `new`, `request`, `seal`, `join`, `start`, `anchor`).
@@ -375,8 +376,8 @@ A new verb group, `yano.sh appchain gateway`, plus small changes to `new`, `seal
 | 6 | each operator | `start` | unchanged; nodes follow L1 from now on (the launch rule's precondition) |
 | 7 | lead | `anchor paydemo --chain pay` | the existing step, with the pinned identity: the bootstrap consumes seed output 0 only. It bootstraps only on a fresh, conclusive forced-inbox scan that finds no unrecorded request (*r2*, *r3*): an unknown or stale scan waits, and a found request refuses (059-R5's remedy). It refuses on any other node until the thread exists |
 | 8 | lead | `gateway deploy paydemo --chain pay` | mints the exit-mode thread and each shard set, publishes the reference scripts at the unspendable address, pays each vault's floor top-up; each step first checks L1 and persists its signed transaction before broadcast (D9); writes the public deploy record `paydemo.pay.gateway.json` (the seed, bootstrap and reference-script outpoints) |
-| 9 | each operator | `gateway verify paydemo.pay.gateway.json` | with its own node, checks the **bootstrap transactions**, which are immutable, as the observers do (*r2*): each seed spent by its role's transaction; each shard mint producing 16 tokens `[i] ‖ vaultHash` at the derived shard address with the empty root; the thread mint producing the token named with the exit-mode validator hash at that validator's address with `NORMAL`; the anchor bootstrap with the genesis roster and threshold; each reference output holding exactly the derived script bytes at the unspendable address; the floor top-ups. It does not read current datums, which change after first use. Then it waits for the ledger's readiness (D6) and writes the reference-script outpoints into this node's local configuration |
-| 10 | operators | `gateway role owner` (one operator), `gateway role relayer` (one or more) | writes the executor role into `config/local.yaml` (and the reference-script outpoints, when `verify` has not), creates the fee wallet in `secrets/`, funds it (DevKit) or waits; every member co-signs by default |
+| 9 | each operator | `gateway verify paydemo.pay.gateway.json` | with its own node, checks the **bootstrap transactions**, which are immutable, as the observers do (*r2*): each seed spent by its role's transaction; each shard mint producing 16 tokens `[i] ‖ vaultHash` at the derived shard address with the empty root; the thread mint producing the token named with the exit-mode validator hash at that validator's address with `NORMAL`; the anchor bootstrap with the genesis roster and threshold; each reference output holding exactly the derived script bytes at the unspendable address; the floor top-ups. It does not read current datums, which change after first use. Then it waits for the ledger's readiness (D6) and writes the reference-script outpoints into this node's local configuration, then restarts the node, or tells the operator to, because the settlement executor builds its services once at startup (*r4*) |
+| 10 | operators | `gateway role owner` (one operator), `gateway role relayer` (one or more) | writes the executor role into `config/local.yaml` (and the reference-script outpoints, when `verify` has not), creates the fee wallet in `secrets/`, funds it (DevKit) or waits; restarts the node, or tells the operator to, for the executor to take the role (*r4*); every member co-signs by default |
 | 11 | anyone | `status` | adds `gateway: ready` (from committed facts), the manifest digest to compare, and the roles |
 | 12 | anyone | `gateway manifest paydemo --chain pay` | writes the `yano-x-exit-manifest/v1` for the exit app (the node serves the same, D8) |
 
@@ -492,9 +493,10 @@ withdrawn). Proof availability for exits stays as ADR-059 defines it.
   made. A one-shot mint cannot repeat: its seed is gone.
 - **Signed bytes before broadcast** (*r2*). Each step persists its signed transaction before
   broadcasting it, and a retry rebroadcasts the same bytes until the transaction is on L1 or its
-  inputs are spent by another. Once the L1 tip is past the transaction's TTL by the stability depth
-  and it has not landed, it can never land: the step then builds, persists and broadcasts a
-  replacement (*r3*). A one-shot mint's replacement spends the same seed, so at most one of them
+  inputs are spent by another. A transaction is **expired** (*r4*) when the block at the stability
+  depth below the tip has a slot at or past its TTL and the transaction is not in the chain up to that
+  block; it can then never land, and the step builds, persists and broadcasts a replacement (*r3*).
+  The rule counts blocks and compares slots, so sparse blocks do not shorten it. A one-shot mint's replacement spends the same seed, so at most one of them
   lands. The journal is just that: one entry per step with its current signed transaction
   (`gateway/<app>/<chain>.journal.json` in the lead's node directory).
 - **Seeds are reserved.** No CLI wallet operation selects a seed output as an input, and the deployer
@@ -538,7 +540,7 @@ Exits keep needing proofs at the latest L1-stable anchor height (059-D8b), which
 | I72 | *(withdrawn in r2)* Clients trust their own organization's node; I71 carries readiness. | — |
 | I73 | *(reworded in r3)* A node offers deposits to a vault (`depositsEnabled`, `deposits/build`) only when the vault is ready and the node's manifest has verified reference-script outpoints; from then on every credited deposit has a way out that needs no operator: pinned anchor, verified shards, placed exit-mode thread, the forced inbox, the reference scripts and a published manifest. The reference scripts are not part of the D6 gate, because anyone can publish them; this node-local rule is what protects deposits. | D5, D8 |
 | I74 | A seed output is spent only by its role's bootstrap transaction; no tooling selects it for anything else. | D2, D9 |
-| I75 | Re-running any gateway step after an interruption broadcasts only the bytes persisted for that step, or, once that transaction can no longer land (its TTL past by the stability depth), a persisted replacement; it never mints twice and never pays twice for a confirmed step. | D9 |
+| I75 | Re-running any gateway step after an interruption broadcasts only the bytes persisted for that step, or, once that transaction is expired (the block at stability depth has a slot at or past its TTL and the transaction is absent from that chain, D9), a persisted replacement; it never mints twice and never pays twice for a confirmed step. | D9 |
 | I76 | No step submits a preprod or mainnet transaction without the operator's explicit confirmation of the network and the cost; on mainnet `--yes` does not imply it. | D5 |
 | I77 | A new seed set gives a new `G_cfg`: two deployments never share a genesis id. | D1, D2 |
 
@@ -606,16 +608,21 @@ Values in vectors come from an independent path, never from the code under test.
   placement.
   - *Validator boundary (M2, script evaluation):* every placement the scripts make impossible is
     refused there: a thread or shard mint to any other address, with any other datum, with a
-    reference script or extra assets in the carrier, or with a token name other than the derived one.
-  - *Valid wrong-name mints on DevKit (M3):* a valid shard mint for another vault
-    (`[i] ‖ otherVaultHash`) and a valid thread mint for another thread validator, each a real L1
-    transaction: the gate stays closed and `gateway verify` names each case.
+    reference script or extra assets in the carrier, or with a token name inconsistent with its
+    actual carrier (*r4*): a thread token not named with the hash of the script it sits at, a shard
+    token whose name does not match the shard index and vault it is checked against.
+  - *Self-consistent mint for another vault, on DevKit (M3):* a shard mint whose tokens
+    `[i] ‖ otherVaultHash` are consistent with their own carrier lands on L1, because the shard script
+    cannot pin the vault hash (the vault is derived from the shard's hash, D3). It is refused against
+    the sealed deployment: the D6 gate stays closed for the sealed vault and `gateway verify` names the
+    case (*r4*). Likewise a thread mint for another thread validator.
 - **T7 Idempotency (I75).** Kill `prepare` and `deploy` after persisting, after broadcasting and after
   confirmation of each step; re-run; the L1 state equals an uninterrupted run, each retry broadcasts
   the persisted bytes, and there is no second mint and no duplicate reference output. *(r3)* A
-  persisted transaction held back until the tip is past its TTL by the stability depth is replaced by
-  a rebuilt, persisted one that lands; for a one-shot mint, the expired and the replacement spend the
-  same seed.
+  persisted transaction held back until it is expired (D9) is replaced by a rebuilt, persisted one
+  that lands; for a one-shot mint, the expired and the replacement spend the same seed. *(r4)* With
+  sparse blocks (few blocks, wide slot gaps), no replacement is built while the block at stability
+  depth has a slot before the TTL, even when the tip's slot is past it.
 - **T8 Recovery.** Each case of D9's "new ceremony" list, on DevKit: the tool names the remedy and
   deletes nothing.
 - **T9 Launch rule.** A forced request minted between `seal` and `start` makes the settling and
@@ -628,8 +635,10 @@ Values in vectors come from an independent path, never from the code under test.
   1. `new` with `--network devkit` and `--gateway` for ADA and one token vault; `request` ×3.
   2. `gateway prepare` (alice, the lead); `seal`; `join` ×3 with `--expect-fingerprint`; `start` ×3.
   3. `anchor` (alice); `gateway deploy` (alice); `gateway verify` (alice, bob, carol);
-     `gateway role owner` (carol), `gateway role relayer` (bob); `status --wait` shows `gateway: ready`
-     on every member, with the same manifest digest, height, root, genesis id and capability digest.
+     `gateway role owner` (carol), `gateway role relayer` (bob), each restarting its node;
+     `status --wait` shows `gateway: ready` on every member, with the same manifest digest, height,
+     root, genesis id and capability digest, and shows carol's owner and bob's relayer roles active
+     (after their restarts) before any deposit (*r4*).
   4. Payments client (`PAYMENTS_NODE_URL` = a member) with DevKit's browser wallet: register; deposit
      ADA and the token; both credited; `Accept` moves them into custody.
   5. Transfer to a second registered account; balances and proofs verify.
@@ -771,3 +780,13 @@ All resolved in r2 by the maintainer's triage.
   - D10, D3, T11, D4: the harness keeps `derive` and `boot-*` on `GatewayDerivation` for the
     time-advanced exit-mode drills (`devkit-exit-mode-demo.sh`); the node-start check applies only when
     a gateway plan is sealed; §1.4 and T11 cite the drill script.
+- **r4** (2026-12-12; responds to the check of `181a54fc3`: Codex found every earlier finding
+  resolved, and Fable confirmed three text edits):
+  - D5 steps 9–10, T10: `gateway verify` and `gateway role` restart the node, or tell the operator to,
+    because the settlement executor builds its services once at startup; T10 step 3 checks the active
+    roles in `status` before depositing.
+  - D9, I75, T7: "expired" is defined by the block at stability depth (its slot at or past the TTL,
+    the transaction absent from that chain); T7 adds a sparse-block case.
+  - T6: M2 rejects a token name inconsistent with its actual carrier; on DevKit a self-consistent mint
+    for another vault lands on L1 and is refused against the sealed deployment by the D6 gate and
+    `gateway verify` (M3); the shard script cannot pin the vault hash, which derives from it.
