@@ -33,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * ADR-071 §7: stores written before the ADR-071 formats are refused at open. A new store is stamped with the ledger
  * format id when it is created; a store whose id is missing or different is refused with a message that says to wipe
  * it; a stamped store reopens, with blocks or without, and its checkpoint (the snapshot a restore installs) carries
- * the id.
+ * the id. The offline cutover tools refuse such a source store the same way.
  */
 class AppLedgerFormatTest {
     static final StateCommitmentIdentity IDENTITY =
@@ -98,6 +98,33 @@ class AppLedgerFormatTest {
         try (AppLedgerStore restored = open(snapshot)) {
             assertThat(restored.tipHeight()).isEqualTo(1);
         }
+    }
+
+    /**
+     * The offline cutover tools read a stopped store directly: a source store with blocks and no format id is refused
+     * before a snapshot copies anything, and the reader releases the store; a stamped store reads.
+     */
+    @Test
+    void theCutoverToolsRefuseASourceStoreWithoutTheFormatId(@TempDir Path directory) {
+        Path store = directory.resolve("ledger");
+        Path out = directory.resolve("snapshot");
+        try (AppLedgerStore ledger = open(store.toString())) {
+            commitOneBlock(ledger);
+        }
+        try (AppChainCutover.StoreReader reader = new AppChainCutover.StoreReader(store)) {
+            assertThat(reader.tipHeight()).isEqualTo(1);
+        }
+        rawMeta(store.toString(), (db, meta) -> delete(db, meta, AppLedgerStore.KEY_LEDGER_FORMAT));
+        assertThatThrownBy(() -> new AppChainCutover.StoreReader(store)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("stores written before the ADR-071 formats are refused at open")
+                .hasMessageContaining("Wipe the store");
+        AppMessageSigner signer = new AppMessageSigner("11".repeat(32));
+        assertThatThrownBy(() -> AppChainCutover.snapshot(store, out, "format-chain", signer))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("an unmarked format");
+        assertThat(out).doesNotExist();
+        assertThat(directory.resolve("snapshot.partial")).doesNotExist();
+        // Released: the store opens again (here directly, to read the unchanged meta).
+        assertThat(meta(store.toString(), AppLedgerStore.KEY_LEDGER_FORMAT)).isNull();
     }
 
     private static AppLedgerStore open(String path) {

@@ -740,6 +740,14 @@ public final class AppLedgerStore implements AutoCloseable {
             }
             return;
         }
+        requireLedgerFormat(retained, path);
+    }
+
+    /**
+     * Refuses a store whose ledger format id ({@code retained}, null when it has none) is not {@link #LEDGER_FORMAT}:
+     * the node's open and the offline cutover tools ({@code AppChainCutover}) give the same answer.
+     */
+    static void requireLedgerFormat(byte[] retained, String path) {
         if (!Arrays.equals(retained, LEDGER_FORMAT)) {
             throw new IllegalStateException("The app ledger at " + path + " was written in "
                     + (retained == null ? "an unmarked format" : "format '"
