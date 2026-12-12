@@ -455,17 +455,23 @@ identity, like `state.proof-pruning.*`, `core/StateProofPruningSettings.java:23-
 | Tier | Trie versions | Block bodies | Message ids per block | Outcome records and lookup index |
 |---|---|---|---|---|
 | `archive` (default) | all | all | all | all |
-| `full` | window (`state.proof-pruning.retain-heights`, default 10,000) plus every anchored version from the latest L1-stable anchor onward | window (`retention.keep-blocks`) | all | **all** |
-| `pruned` | window plus every anchored version from the latest L1-stable anchor onward | window | window | window |
+| `prune-proofs` | window (`state.proof-pruning.retain-heights`, default 10,000) plus every anchored version from the latest L1-stable anchor onward | all | all | all |
+| `prune-history` | window plus every anchored version from the latest L1-stable anchor onward | window (`retention.keep-blocks`) | window | window |
 
 - **Archive is the default; the pruning tiers are opt-in (r4.6).** A node keeps all history until its operator sets
-  `full` or `pruned`. Nothing is pruned without that choice.
-- `full` prunes only trie versions and block bodies (r2). It keeps message ids, outcome records and the outcome
-  lookup index forever, so it answers Q-B and Q-C for any height (Q5, resolved). Ids are about 32 bytes plus framing
-  (estimate: about 100 GB a year at 3 B messages); receipts are a few hundred bytes each.
+  `prune-proofs` or `prune-history`. Nothing is pruned without that choice.
+- **`prune-proofs` prunes only trie versions (r4.6).** It keeps every block body, message id, outcome record and the
+  outcome lookup index, so it answers Q-B and Q-C for any height (Q5) and still serves catch-up from genesis: a
+  catching-up peer re-executes blocks and needs no old trie version, and catch-up serving is gated only by the body
+  and history cursors. The r2 `full` tier, which also stripped bodies, is removed.
+- **`prune-history`** (r2's `pruned`, renamed in r4.6) also drops block bodies, message ids, the id and query
+  indexes and outcome records below the anchor horizon less `retention.keep-blocks`. It serves catch-up only above
+  that horizon.
 - An archive is what makes "nothing is lost" hold for bodies and old trie versions (I10). Running one is operator
-  policy; a node in a pruning tier reports a status warning when it cannot find an archive peer configured for the
-  chain (Q8, resolved).
+  policy; a `prune-history` node, which no longer serves catch-up from genesis, reports a status warning when it
+  cannot find an archive peer configured for the chain (Q8, resolved).
+- A tier is never raised in place: at startup `archive` refuses a store with any pruning (trie watermark, body or
+  history cursor), `prune-proofs` one with a body or history cursor above 0, and `prune-history` accepts any store.
 - A pruned node rebuilds older state by replaying from a snapshot (`AppLedgerStore.createSnapshot`) with bodies
   from an archive. Replay is deterministic, so it reproduces the same roots and outcome records.
 - Body pruning (`AppLedgerStore.pruneBodiesBelow`, `:955`) already keeps ids, header fields and certificates; it is
@@ -525,7 +531,8 @@ If H = A, step 2 is skipped: the anchor holds `stateRoot(A)`. Without D3, step 2
 to A (off-chain only) or a certificate for H checked against the membership at H.
 
 **Who can answer.** Step 3 needs trie version H: an `archive` node always; any node when H is an anchored height at
-or after the latest L1-stable anchor (I14); a `full` or `pruned` node inside its `retain-heights` window; outside it,
+or after the latest L1-stable anchor (I14); a `prune-proofs` or `prune-history` node inside its `retain-heights`
+window; outside it,
 any node after replaying from a snapshot at or below H. Step 2 (r4) is generated from the trie version of the trusted
 root actually used (the anchor's version at A), not from the tip: a path generated from the tip verifies only
 against the tip root. Because entries are permanent, every node that holds version A can serve it, which by I14 is
@@ -542,8 +549,9 @@ budget.
 `messagesRoot` (duplicate-last rule, `AppBlockCodec.java:90-111`); MPF proof of `entry(H)` under a trusted root;
 `messageCount` from the entry bounds i and the path length. `entry(H).timestampMs` gives the time.
 
-**Who can answer.** Any node that holds block H's message ids: `full` and `archive` always, `pruned` inside its
-window. A proof already issued stays valid forever against the anchor it names, because the entry is permanent.
+**Who can answer.** Any node that holds block H's message ids: `archive` and `prune-proofs` always,
+`prune-history` inside its window. A proof already issued stays valid forever against the anchor it names, because
+the entry is permanent.
 
 **On Cardano.** `BlockMessageRootAnchorValidator`, with the key derived from the height (D1, D11).
 
@@ -557,21 +565,22 @@ window. A proof already issued stays valid forever against the anchor it names, 
 (`AssetPaymentsKernel.java:316-320`) and the client verifies it against `~ox/root/<H>` today. D2 moves the root into
 the entry; the record, path and lookup are unchanged.
 
-**Who can answer.** `archive` and `full` for any height (r2); `pruned` inside its window. An archive or a replaying
-node can regenerate any record by re-executing block H on state H−1.
+**Who can answer.** `archive` and `prune-proofs` for any height (r2, r4.6); `prune-history` inside its window. An
+archive or a replaying node can regenerate any record by re-executing block H on state H−1.
 
 **On Cardano.** `BlockOutcomeOnChainVerifier` (D11). No validator needs it in the first release; it exists so a
 contract can act on an application fact.
 
 ### Node tiers and queries
 
-| Query | `archive` | `full` | `pruned` |
+| Query | `archive` | `prune-proofs` | `prune-history` |
 |---|---|---|---|
 | Current state (any key) | yes | yes | yes |
-| Q-A state at H | any H | H in window or an anchored height at/after the latest L1-stable anchor, else replay | same as `full` |
+| Q-A state at H | any H | H in window or an anchored height at/after the latest L1-stable anchor, else replay | same as `prune-proofs` |
 | Q-B message X | any | any | H in window |
 | Q-C outcome of X | any | any | H in window |
 | Re-verify a saved proof | yes (no node needed) | yes | yes |
+| Serve catch-up | from genesis | from genesis | above its history window |
 
 ## 6. Per-machine changes
 
@@ -711,8 +720,9 @@ Independent evidence only: no expected value is derived from the code under test
   certificates; message, outcome and historical-state proofs from every node.
 - **T12** Restart, catch-up, rollback and replay from a snapshot: root parity, identical outcome records, identical
   window contents and dedupe set (I13).
-- **T13** Tiers: a `pruned` node refuses an out-of-window Q-A/Q-C with a typed `STATE_PRUNED`/`PRUNED` answer;
-  `full` answers Q-B and Q-C for any height; `archive` answers everything; a replaying node regenerates the same
+- **T13** Tiers: a `prune-history` node refuses an out-of-window Q-A/Q-C with a typed `STATE_PRUNED`/`PRUNED`
+  answer; `prune-proofs` answers Q-B and Q-C for any height and serves catch-up from height 1 after its trie versions
+  are pruned; `archive` answers everything; a replaying node regenerates the same
   record.
 - **T14** On-chain budgets for D11's three verifiers under the protocol-parameter limits current at test time, each
   with a v1 and a v2 anchor datum read through `acceptedAnchorState` (r3).
@@ -819,13 +829,13 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   count binding covers it.
 - **Q4. Historical absence of a message.** **Resolved in r2: accepted as lost.** A machine that needs absence keeps
   an entity or a D6 marker for it.
-- **Q5. Default tier.** **Resolved in r4.6: `archive`; pruning tiers are opt-in** (D9). r2 had chosen `full`.
-  `full` remains the tier that keeps ids, outcome records and the lookup index forever.
+- **Q5. Default tier.** **Resolved in r4.6: `archive`; pruning tiers are opt-in** (D9). r2 had chosen `full`,
+  which r4.6 removes. `prune-proofs` is the tier that keeps ids, outcome records and the lookup index forever.
 - **Q6. Lifecycle pruning of withdrawal and deposit records** (payments `claim/`, `deposit/`, `payout/`, `escape/`,
   `intent-claim/`). **Resolved in r2: a later ADR.**
 - **Q7. Evidence registry versions.** **Resolved in r2: they stay as entities.**
 - **Q8. Archive requirement.** **Resolved in r2: operator policy plus a status warning** (D9). Since r4.6 every
-  node is an archive unless its operator opts into pruning, and only a pruning node reports the warning.
+  node is an archive unless its operator opts into pruning, and only a `prune-history` node reports the warning.
 - **Q9. D6 HEIGHT windows and governed authorization lifetimes.** **Resolved in r2:** the genesis cap on
   `maximumAuthorizationLifetimeBlocks` is a size limit only, and governance moves the lifetime freely below it. It is
   not a safety input (D6).
@@ -923,6 +933,10 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   format fingerprint is unchanged and that stores written before the ADR-071 formats are refused through the
   node-local `ledger_format` meta id (`yano-x-app-ledger/adr-071`), checked at open before
   `verifyRetainedStateIdentity`; a store with no block is treated as new.
-- **r4.6** (2026-12-12; maintainer decision during the M6 review, after acceptance): `archive` is the default storage
-  tier, and `full` and `pruned` are opt-in (D9, Q5, Q8). A node keeps all history unless its operator chooses to
-  prune; the archive-peer warning applies to pruning nodes.
+- **r4.6** (2026-12-12; maintainer decisions during the M6 review, after acceptance):
+  - `archive` is the default storage tier, and pruning is opt-in (D9, Q5, Q8). A node keeps all history unless its
+    operator chooses to prune.
+  - The tiers are `archive`, `prune-proofs` and `prune-history`; `full` is removed, with no alias. `prune-proofs` is
+    new: it prunes trie versions only, keeps every block and serves catch-up from genesis. `prune-history` is r2's
+    `pruned`. The archive-peer warning applies to `prune-history` only. The startup refusal of a raised tier follows
+    the new set (D9). Q-A to Q-C, the node table and T13 use the new names.
