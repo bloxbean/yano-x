@@ -63,8 +63,7 @@ public final class ExitManifestV1 {
     public static String inputs(Map<String, String> settings) {
         Map<String, Object> inputs = new TreeMap<>();
         settings.forEach((key, value) -> {
-            if (value != null && !key.contains("key-file")
-                    && (INPUT_KEYS.contains(key) || INPUT_PREFIXES.stream().anyMatch(key::startsWith))) {
+            if (value != null && (INPUT_KEYS.contains(key) || INPUT_PREFIXES.stream().anyMatch(key::startsWith))) {
                 inputs.put(key, value);
             }
         });
