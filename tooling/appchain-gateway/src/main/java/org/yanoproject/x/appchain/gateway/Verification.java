@@ -104,11 +104,8 @@ public final class Verification {
     }
 
     private void anchor(String hash) {
-        Optional<GatewayL1.Transaction> tx = l1.transaction(hash);
-        if (tx.isEmpty()) {
-            findings.add(new Finding(false, "anchor bootstrap " + hash + " is not on L1"));
-            return;
-        }
+        Optional<GatewayL1.Transaction> tx = applied("anchor bootstrap " + hash, hash);
+        if (tx.isEmpty()) return;
         check(tx.get().inputs().contains(d.anchorSeed()), "anchor bootstrap " + hash + " spends seed output 0 ("
                 + d.anchorSeed() + ")");
         String unit = HEX.formatHex(d.anchor().threadPolicyId()) + HEX.formatHex(d.anchor().threadAssetName());
@@ -167,11 +164,8 @@ public final class Verification {
             findings.add(new Finding(false, "the record names no exit-mode thread mint"));
             return;
         }
-        Optional<GatewayL1.Transaction> tx = l1.transaction(hash);
-        if (tx.isEmpty()) {
-            findings.add(new Finding(false, "exit-mode thread mint " + hash + " is not on L1"));
-            return;
-        }
+        Optional<GatewayL1.Transaction> tx = applied("exit-mode thread mint " + hash, hash);
+        if (tx.isEmpty()) return;
         check(tx.get().inputs().contains(d.exitSeed()), "exit-mode thread mint " + hash + " spends seed output 1 ("
                 + d.exitSeed() + ")");
         String policy = HEX.formatHex(d.exitPolicyId());
@@ -201,11 +195,8 @@ public final class Verification {
             findings.add(new Finding(false, "the record names no shard mint for vault " + v));
             return;
         }
-        Optional<GatewayL1.Transaction> tx = l1.transaction(hash);
-        if (tx.isEmpty()) {
-            findings.add(new Finding(false, "vault " + v + " shard mint " + hash + " is not on L1"));
-            return;
-        }
+        Optional<GatewayL1.Transaction> tx = applied("vault " + v + " shard mint " + hash, hash);
+        if (tx.isEmpty()) return;
         check(tx.get().inputs().contains(vault.shardSeed()), "vault " + v + " shard mint " + hash
                 + " spends its seed output " + vault.shardSeed());
         String policy = HEX.formatHex(vault.shardScriptHash());
@@ -259,7 +250,7 @@ public final class Verification {
             return;
         }
         String[] parts = outpoint.split("#");
-        Optional<GatewayL1.Output> output = l1.transaction(parts[0]).flatMap(tx -> tx.outputs().stream()
+        Optional<GatewayL1.Output> output = applied(what + " " + outpoint, parts[0]).flatMap(tx -> tx.outputs().stream()
                 .filter(candidate -> candidate.index() == Integer.parseInt(parts[1])).findFirst());
         boolean ok = output.isPresent() && output.get().address().equals(unspendable)
                 && HEX.formatHex(hash).equals(output.get().referenceScriptHash());
@@ -271,6 +262,24 @@ public final class Verification {
     private String enterprise(byte[] scriptHash) {
         return com.bloxbean.cardano.client.address.AddressProvider.getEntAddress(
                 com.bloxbean.cardano.client.address.Credential.fromScript(scriptHash), network).getAddress();
+    }
+
+    /**
+     * The transaction when L1 applied it; otherwise a failed finding: absent, or included with failed scripts (phase
+     * 2), which spent only its collateral and made none of its outputs.
+     */
+    private Optional<GatewayL1.Transaction> applied(String what, String hash) {
+        Optional<GatewayL1.Transaction> tx = l1.transaction(hash);
+        if (tx.isEmpty()) {
+            findings.add(new Finding(false, what + " is not on L1"));
+            return Optional.empty();
+        }
+        if (!tx.get().valid()) {
+            findings.add(new Finding(false, what + " failed its scripts on L1 (phase 2): only its collateral was"
+                    + " taken, and none of its outputs exist"));
+            return Optional.empty();
+        }
+        return tx;
     }
 
     private void check(boolean ok, String text) {

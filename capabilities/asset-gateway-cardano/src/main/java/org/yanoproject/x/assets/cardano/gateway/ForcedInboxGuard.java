@@ -7,6 +7,7 @@ import org.yanoproject.api.utxo.UtxoState;
 import org.yanoproject.api.utxo.model.AssetAmount;
 import org.yanoproject.api.utxo.model.Utxo;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -127,6 +128,35 @@ final class ForcedInboxGuard {
                     + " outputs, past what one scan reads");
         }
         return new Scan(orphans, Optional.empty());
+    }
+
+    /**
+     * ADR-072 T9: the check the anchor leader runs just before its bootstrap. The scan is fresh: read now, as before
+     * launch (any unrecorded request is an orphan), and only from an L1 view whose applied tip is at most
+     * {@code maxLagMs} behind {@code nowMs}. A stale or unknown scan waits (retryable); an orphan refuses.
+     */
+    Optional<AnchorBootstrapCheck.Refusal> bootstrapCheck(long nowMs, long maxLagMs) {
+        OptionalLong tip = l1.appliedTipSlot();
+        Scan scan;
+        if (tip.isPresent() && nowMs - slots.timeOf(tip.getAsLong()) > maxLagMs) {
+            scan = Scan.unknown("the node's L1 view is stale: its applied tip is "
+                    + (nowMs - slots.timeOf(tip.getAsLong())) / 1000 + " s old");
+        } else {
+            scan = scan(true);
+        }
+        if (scan.unknown().isPresent()) {
+            return Optional.of(new AnchorBootstrapCheck.Refusal("forced-inbox-undecided", "forced inbox "
+                    + inboxAddress + " could not be checked (" + scan.unknown().get() + "); the anchor bootstrap"
+                    + " waits for a fresh, conclusive scan and submits nothing", true));
+        }
+        if (!scan.orphans().isEmpty()) {
+            return Optional.of(new AnchorBootstrapCheck.Refusal("forced-inbox-orphan", describe(scan.orphans())
+                    + ". The anchor bootstrap is refused. A request younger than the stability window may still be"
+                    + " recorded by the ledger, so run anchor again before starting a new ceremony; a request that"
+                    + " stays unrecorded means: redo the launch ceremony with fresh seed outpoints (a new inbox"
+                    + " policy)", false));
+        }
+        return Optional.empty();
     }
 
     private static Optional<Hash32> requestId(AssetAmount asset, String policy) {

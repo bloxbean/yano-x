@@ -36,6 +36,8 @@ class StepRunnerTest {
         boolean accept = true;
         /** Each read of the tip mines a block, as a live chain moves while the runner waits. */
         boolean autoMine;
+        /** Transactions that L1 includes with failed scripts (phase 2): only collateral is applied. */
+        final Set<String> failing = new LinkedHashSet<>();
 
         void mine(long slot) {
             slots.add(slot);
@@ -45,6 +47,10 @@ class StepRunnerTest {
                 List<String> inputs = spends.get(hash);
                 mempool.remove(hash);
                 if (inputs.stream().anyMatch(spent::contains)) continue; // a conflicting twin landed first
+                if (failing.contains(hash)) {
+                    included.put(hash, new Transaction(hash, height, slot, inputs, List.of(), false));
+                    continue;
+                }
                 spent.addAll(inputs);
                 included.put(hash, new Transaction(hash, height, slot, inputs, List.of()));
             }
@@ -91,7 +97,7 @@ class StepRunnerTest {
     /** A one-shot mint spending {@code seed}: each build makes a new transaction (a new TTL) spending it. */
     static StepRunner.Step mint(FakeL1 l1, String seed, AtomicInteger builds, long ttlSlots) {
         return new StepRunner.Step("mint", () -> l1.included.values().stream()
-                .filter(tx -> tx.inputs().contains(seed)).map(GatewayL1.Transaction::hash).findFirst(),
+                .filter(tx -> tx.valid() && tx.inputs().contains(seed)).map(GatewayL1.Transaction::hash).findFirst(),
                 Optional::empty, () -> {
             int n = builds.incrementAndGet();
             String hash = "mint-" + n;
@@ -266,6 +272,59 @@ class StepRunnerTest {
         assertThat(runner(l1, journal, mining(l1)).run(moved)).isEqualTo(mint);
         assertThat(journal.get("mint").orElseThrow().txHash()).isEqualTo(mint);
         assertThat(runner(l1, journal, mining(l1)).finished(moved)).isTrue();
+    }
+
+    @Test
+    void aMintIncludedWithFailedScriptsIsBuiltAgainFromTheSameSeed() {
+        // Codex 13: phase 2 applied only the collateral, so the seed is unspent and the step is not done.
+        FakeL1 l1 = new FakeL1();
+        l1.failing.add("mint-1");
+        Journal journal = Journal.open(directory.resolve("journal.json"));
+        AtomicInteger builds = new AtomicInteger();
+        List<String> events = new ArrayList<>();
+        l1.autoMine = true;
+        StepRunner.Step step = mint(l1, "seed#1", builds, 100);
+        // The run that finds the failure refuses with the replacement instruction and builds nothing more.
+        assertThatThrownBy(() -> runner(l1, journal, (s, event, h) -> events.add(event + " " + h)).run(step))
+                .isInstanceOf(StepRunner.StepRefused.class).hasMessageContaining("failed its scripts on L1 (phase 2)")
+                .hasMessageContaining("Run the command again to build a replacement");
+        assertThat(builds).hasValue(1);
+        assertThat(events).contains(StepRunner.FAILED + " mint-1");
+        assertThat(journal.get("mint").orElseThrow().cbor()).isNull();
+        // The next run builds the replacement from the same seed.
+        String hash = runner(l1, journal, (s, event, h) -> events.add(event + " " + h)).run(step);
+        assertThat(hash).isEqualTo("mint-2");
+        assertThat(builds).hasValue(2);
+        Journal.Entry entry = journal.get("mint").orElseThrow();
+        assertThat(entry.state()).isEqualTo(StepRunner.CONFIRMED);
+        assertThat(entry.replaced()).containsExactly("mint-1");
+        // A confirmed entry whose transaction failed its scripts does not count as finished.
+        Journal stale = Journal.open(directory.resolve("stale.json"));
+        stale.put(new Journal.Entry("mint", "mint-1", null, -1, List.of("seed#1"), StepRunner.CONFIRMED, List.of()));
+        StepRunner.Step none = new StepRunner.Step("mint", Optional::empty, Optional::empty, () -> {
+            throw new IllegalStateException("not built");
+        });
+        assertThat(runner(l1, stale, mining(l1)).finished(none)).isFalse();
+    }
+
+    @Test
+    void aRecoveredEntryTakesItsInputsFromL1NotFromTheTransactionItReplaces() {
+        // Codex 11: the journal's persisted transaction lost to a twin; the entry names the twin with the twin's own
+        // inputs, no bytes or TTL, and keeps the persisted hash as replaced.
+        FakeL1 l1 = new FakeL1();
+        Journal journal = Journal.open(directory.resolve("journal.json"));
+        journal.put(new Journal.Entry("mint", "mint-1", "mint-1".getBytes(), 50, List.of("seed#1", "fee#0"),
+                StepRunner.PERSISTED, List.of()));
+        l1.spends.put("twin", List.of("seed#1", "fee#7"));
+        l1.mempool.put("twin", "twin".getBytes());
+        l1.mine(1);
+        String hash = runner(l1, journal, mining(l1)).run(mint(l1, "seed#1", new AtomicInteger(), 100));
+        assertThat(hash).isEqualTo("twin");
+        Journal.Entry entry = journal.get("mint").orElseThrow();
+        assertThat(entry.inputs()).containsExactly("seed#1", "fee#7");
+        assertThat(entry.ttl()).isEqualTo(-1);
+        assertThat(entry.cbor()).isNull();
+        assertThat(entry.replaced()).containsExactly("mint-1");
     }
 
     @Test

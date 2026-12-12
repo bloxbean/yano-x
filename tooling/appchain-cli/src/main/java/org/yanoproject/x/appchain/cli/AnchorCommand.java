@@ -176,8 +176,7 @@ final class AnchorCommand {
             // thread exists and refuses when its read of the anchor address cannot decide, so a rerun submits nothing
             // twice (the seed makes the mint one-shot).
             Anchoring.Lead lead = Anchoring.lead(node, genesis.name(), chain);
-            confirmBootstrap(terminal, genesis.network());
-            JsonNode result = bootstrapResult(local, path, deadline);
+            JsonNode result = bootstrapResult(local, path, deadline, confirmBootstrap(terminal, genesis.network()));
             String submitted = result.path("txHash").asText("");
             if (!submitted.isEmpty()) {
                 Anchoring.put(node, new Anchoring.Lead(genesis.name(), chain, submitted));
@@ -191,7 +190,7 @@ final class AnchorCommand {
                 terminal.say("A bootstrap was already submitted (" + lead.submittedBootstrap() + "); waiting for "
                         + "Cardano to confirm it instead of submitting another.");
             } else {
-                String submitted = bootstrap(local, path, deadline);
+                String submitted = bootstrap(local, path, deadline, confirmBootstrap(terminal, genesis.network()));
                 Anchoring.put(node, new Anchoring.Lead(genesis.name(), chain, submitted));
             }
         }
@@ -222,16 +221,21 @@ final class AnchorCommand {
         start.waitReady(node, 300, false);
     }
 
-    private static String bootstrap(NodeClient local, String path, long deadline) {
-        JsonNode result = bootstrapResult(local, path, deadline);
+    private static String bootstrap(NodeClient local, String path, long deadline, BootstrapConfirmed confirmed) {
+        JsonNode result = bootstrapResult(local, path, deadline, confirmed);
         return result.path("txHash").asText(result.path("tx").asText("submitted"));
     }
 
-    private static JsonNode bootstrapResult(NodeClient local, String path, long deadline) {
+    static JsonNode bootstrapResult(NodeClient local, String path, long deadline,
+                                            BootstrapConfirmed confirmed) {
+        java.util.Objects.requireNonNull(confirmed, "the bootstrap's confirmation");
         while (true) {
             try {
                 return local.post(path + "/admin/anchor/bootstrap", Map.of());
             } catch (CliException notYet) {
+                // ADR-072 T9: a forced request the ledger never recorded refuses the bootstrap for good; an
+                // undecided or stale scan waits here and nothing is submitted meanwhile.
+                if (String.valueOf(notYet.getMessage()).contains("reason=" + FORCED_INBOX_ORPHAN)) throw notYet;
                 if (System.currentTimeMillis() > deadline) throw notYet;
                 Devnet.sleep(5000);
             }
@@ -254,10 +258,20 @@ final class AnchorCommand {
     }
 
     /** Whether a member observed or wrote an anchor of this chain: its thread exists on L1. */
+    /** The node's bootstrap refusal for an unrecorded forced request (ADR-072 T9); it needs a new ceremony. */
+    static final String FORCED_INBOX_ORPHAN = "forced-inbox-orphan";
+
+    /** Proof that I76's confirmation ran: only {@link #confirmBootstrap} makes one, and the bootstrap request needs it. */
+    static final class BootstrapConfirmed {
+        private BootstrapConfirmed() {
+        }
+    }
+
     /** I76: the pinned bootstrap pays from the anchor wallet; on mainnet only the typed network name confirms it. */
-    static void confirmBootstrap(Terminal terminal, String network) {
+    static BootstrapConfirmed confirmBootstrap(Terminal terminal, String network) {
         GatewayCommand.requireTypedMainnet(terminal, network, "The anchor bootstrap pays its fee and the thread"
                 + " output's ADA from this node's anchor wallet");
+        return new BootstrapConfirmed();
     }
 
     static boolean anchored(JsonNode anchor) {

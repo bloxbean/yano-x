@@ -29,7 +29,16 @@ class VerificationTest {
     private static final String ANCHOR_BOOTSTRAP = "b0".repeat(32);
 
     static class Chain implements GatewayL1 {
-        final Map<String, Transaction> txs = new HashMap<>();
+        final Map<String, Transaction> txs = new LinkedHashMap<>();
+        /** Address history, as Blockfrost-compatible providers serve it; null keeps none. */
+        Map<String, List<String>> history;
+        final Map<String, List<Output>> unspent = new HashMap<>();
+
+        @Override
+        public List<String> history(String address) {
+            if (history == null) return GatewayL1.super.history(address);
+            return history.getOrDefault(address, List.of());
+        }
 
         @Override
         public Tip tip() {
@@ -48,7 +57,7 @@ class VerificationTest {
 
         @Override
         public List<Output> unspent(String address) {
-            return List.of();
+            return unspent.getOrDefault(address, List.of());
         }
 
         @Override
@@ -58,6 +67,12 @@ class VerificationTest {
 
         void add(String hash, List<String> inputs, List<Output> outputs) {
             txs.put(hash, new Transaction(hash, 1, 1, inputs, outputs));
+        }
+
+        /** Records {@code hash} in the history of {@code address}, oldest first. */
+        void touch(String address, String hash) {
+            if (history == null) history = new HashMap<>();
+            history.computeIfAbsent(address, key -> new ArrayList<>()).add(hash);
         }
     }
 
@@ -362,5 +377,111 @@ class VerificationTest {
             }
         }, Set.of("aa".repeat(32) + "#1"));
         assertThat(view.getPage("addr", 100, 1, OrderEnum.asc)).containsExactly(free);
+    }
+
+    // ------------------------------------------------------------ M3b: recovery after first use, phase 2
+
+    private static final String DEPLOYER = "addr_test_deployer";
+    private static final String ANCHOR_WALLET = "addr_test_anchor";
+
+    /** The derived bootstrap, then a settlement that moved the exit-mode thread on (its output is now the holder). */
+    private static Chain usedChain(GatewayDerivation.Derived d) {
+        Chain l1 = chain(d, null, null);
+        String unit = HEX.formatHex(d.exitPolicyId()) + HEX.formatHex(d.exitThreadTokenName());
+        String settlement = "d1".repeat(32);
+        GatewayL1.Output moved = new GatewayL1.Output(settlement, 0, d.exitAddress(), value(unit), null, null);
+        l1.add(settlement, List.of("c1".repeat(32) + "#0"), List.of(moved));
+        l1.unspent.put(d.exitAddress(), List.of(moved));
+        String seed = HEX.formatHex(d.plan().seedTxId());
+        l1.touch(DEPLOYER, seed);
+        l1.touch(DEPLOYER, "c1".repeat(32));
+        l1.touch(DEPLOYER, "c2".repeat(32));
+        l1.touch(ANCHOR_WALLET, seed);
+        l1.touch(ANCHOR_WALLET, ANCHOR_BOOTSTRAP);
+        return l1;
+    }
+
+    @Test
+    void aLostJournalRecoversTheMintThatSpentTheSeedNotTheLaterHolder() {
+        // Codex 6: after first use the exit-mode thread is held by a settlement; the step's own transaction is the
+        // immutable spend of seed output 1.
+        GatewayDerivation.Derived d = DeploymentProgramsTest.derived(DeploymentProgramsTest.settings());
+        Chain l1 = usedChain(d);
+        String unit = HEX.formatHex(d.exitPolicyId()) + HEX.formatHex(d.exitThreadTokenName());
+        assertThat(Deployment.minted(l1, DEPLOYER, d.exitSeed(), d.exitAddress(), unit)).contains("c1".repeat(32));
+        // Without address history the later holder is not taken for the mint: it does not spend the seed.
+        l1.history = null;
+        assertThat(Deployment.minted(l1, DEPLOYER, d.exitSeed(), d.exitAddress(), unit)).isEmpty();
+        // A mint whose seed spend put nothing at the role's address is not the role's mint.
+        Chain other = usedChain(d);
+        assertThat(Deployment.minted(other, DEPLOYER, d.exitSeed(), "addr_elsewhere", unit)).isEmpty();
+    }
+
+    @Test
+    void aSeedSpendThatFailedItsScriptsIsNotTheMint() {
+        GatewayDerivation.Derived d = DeploymentProgramsTest.derived(DeploymentProgramsTest.settings());
+        Chain l1 = usedChain(d);
+        GatewayL1.Transaction thread = l1.txs.get("c1".repeat(32));
+        l1.txs.put(thread.hash(), new GatewayL1.Transaction(thread.hash(), 1, 1, thread.inputs(), thread.outputs(),
+                false));
+        String unit = HEX.formatHex(d.exitPolicyId()) + HEX.formatHex(d.exitThreadTokenName());
+        assertThat(Deployment.minted(l1, DEPLOYER, d.exitSeed(), d.exitAddress(), unit)).isEmpty();
+        List<Verification.Finding> findings = new Verification(l1, d, Networks.testnet(), SEALED).verify(record(d));
+        assertThat(Verification.passed(findings)).isFalse();
+        assertThat(findings).anySatisfy(finding -> assertThat(finding.text()).contains("exit-mode thread mint")
+                .contains("failed its scripts on L1 (phase 2)"));
+    }
+
+    @Test
+    void theBootstrapTheAnchorCommandRecordedIsUsedOnceL1ShowsItWithoutAddressHistory() {
+        // Codex 7: once the thread has moved on, an L1 API without history finds no bootstrap; the recorded hash does.
+        GatewayDerivation.Derived d = DeploymentProgramsTest.derived(DeploymentProgramsTest.settings());
+        Chain l1 = usedChain(d);
+        l1.history = null;
+        assertThat(Deployment.anchorBootstrap(l1, ANCHOR_WALLET, Networks.testnet(), d)).isEmpty();
+        assertThat(Deployment.anchorBootstrap(l1, Optional.of(ANCHOR_BOOTSTRAP), Optional.of(ANCHOR_WALLET),
+                Networks.testnet(), d)).contains(ANCHOR_BOOTSTRAP);
+        // A recorded hash L1 does not show as the bootstrap is not recorded.
+        assertThat(Deployment.anchorBootstrap(l1, Optional.of("c1".repeat(32)), Optional.empty(), Networks.testnet(),
+                d)).isEmpty();
+    }
+
+    @Test
+    void aReferenceOutputOfATransactionThatFailedItsScriptsIsNotVerified() {
+        // Phase 2 made none of the transaction's outputs, whatever its body lists: the outpoint is not handed to a node.
+        GatewayDerivation.Derived d = DeploymentProgramsTest.derived(DeploymentProgramsTest.settings());
+        Chain l1 = usedChain(d);
+        GatewayL1.Transaction refs = l1.txs.get("c3".repeat(32));
+        l1.txs.put(refs.hash(), new GatewayL1.Transaction(refs.hash(), 1, 1, refs.inputs(), refs.outputs(), false));
+        Verification verification = new Verification(l1, d, Networks.testnet(), SEALED);
+        List<Verification.Finding> findings = verification.verify(record(d));
+        assertThat(Verification.passed(findings)).isFalse();
+        assertThat(verification.checkedReferences()).isEmpty();
+        assertThat(findings).anySatisfy(finding -> assertThat(finding.text()).contains("vault 0 reference script")
+                .contains("failed its scripts on L1 (phase 2)"));
+    }
+
+    @Test
+    void theAnchorBootstrapIsRecoveredFromTheSpendOfSeedOutputZero() {
+        // Codex 10: a lost bootstrap answer still leaves the bootstrap on L1 as the spend of seed output 0.
+        GatewayDerivation.Derived d = DeploymentProgramsTest.derived(DeploymentProgramsTest.settings());
+        Chain l1 = usedChain(d);
+        assertThat(Deployment.anchorBootstrap(l1, ANCHOR_WALLET, Networks.testnet(), d)).contains(ANCHOR_BOOTSTRAP);
+        assertThat(Deployment.notAnchorBootstrap(l1, ANCHOR_BOOTSTRAP, Networks.testnet(), d)).isEmpty();
+        assertThat(Deployment.notAnchorBootstrap(l1, "c1".repeat(32), Networks.testnet(), d)).get().asString()
+                .contains("does not spend seed output 0");
+        assertThat(Deployment.notAnchorBootstrap(l1, "ee".repeat(32), Networks.testnet(), d)).get().asString()
+                .contains("is not on L1");
+        // A spend of seed output 0 that does not place the pinned thread at the anchor address is not recorded.
+        GatewayL1.Transaction boot = l1.txs.get(ANCHOR_BOOTSTRAP);
+        l1.add(ANCHOR_BOOTSTRAP, boot.inputs(), List.of(new GatewayL1.Output(ANCHOR_BOOTSTRAP, 0, "addr_elsewhere",
+                boot.outputs().getFirst().amounts(), null, null)));
+        assertThat(Deployment.anchorBootstrap(l1, ANCHOR_WALLET, Networks.testnet(), d)).isEmpty();
+        assertThat(Deployment.notAnchorBootstrap(l1, ANCHOR_BOOTSTRAP, Networks.testnet(), d)).get().asString()
+                .contains("does not place the pinned anchor thread");
+        l1.txs.put(ANCHOR_BOOTSTRAP, new GatewayL1.Transaction(ANCHOR_BOOTSTRAP, 1, 1, boot.inputs(),
+                boot.outputs(), false));
+        assertThat(Deployment.notAnchorBootstrap(l1, ANCHOR_BOOTSTRAP, Networks.testnet(), d)).get().asString()
+                .contains("phase 2");
     }
 }

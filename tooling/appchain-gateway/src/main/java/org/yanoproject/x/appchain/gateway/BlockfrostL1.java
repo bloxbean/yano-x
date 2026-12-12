@@ -54,14 +54,8 @@ public final class BlockfrostL1 implements GatewayL1 {
 
     @Override
     public Optional<Transaction> transaction(String hash) {
-        Result<TransactionContent> content = call(() -> backend.getTransactionService().getTransaction(hash));
-        if (!content.isSuccessful() || content.getValue() == null || content.getValue().getBlockHeight() == null) {
-            if (content.code() != 404 && content.code() != 200 && content.code() != 0) {
-                throw new IllegalStateException("L1 transaction " + hash + " could not be read from " + origin()
-                        + ": " + sanitize(content.getResponse()));
-            }
-            return Optional.empty();
-        }
+        JsonNode content = getJsonOrNull("txs/" + hash);
+        if (content == null || !content.hasNonNull("block_height")) return Optional.empty();
         // The Blockfrost model drops the inputs' outpoints, so this reads the endpoint's JSON itself.
         JsonNode utxos = getJson("txs/" + hash + "/utxos");
         List<String> inputs = new ArrayList<>();
@@ -80,9 +74,10 @@ public final class BlockfrostL1 implements GatewayL1 {
             outputs.add(new Output(hash, output.path("output_index").asInt(), output.path("address").asText(),
                     amounts, text(output, "inline_datum"), text(output, "reference_script_hash")));
         }
-        TransactionContent tx = content.getValue();
-        return Optional.of(new Transaction(hash, tx.getBlockHeight(), tx.getSlot() == null ? -1 : tx.getSlot(),
-                List.copyOf(inputs), List.copyOf(outputs)));
+        // Phase-2 failure: Blockfrost reports valid_contract false, Yaci Store invalid true.
+        boolean valid = content.path("valid_contract").asBoolean(true) && !content.path("invalid").asBoolean(false);
+        return Optional.of(new Transaction(hash, content.path("block_height").asLong(),
+                content.path("slot").asLong(-1), List.copyOf(inputs), List.copyOf(outputs), valid));
     }
 
     @Override
@@ -122,6 +117,45 @@ public final class BlockfrostL1 implements GatewayL1 {
     public static final class SubmitRefused extends RuntimeException {
         public SubmitRefused(String message) {
             super(message);
+        }
+    }
+
+    /** The most history pages {@link #history} reads; a longer history is refused, never cut short. */
+    static final int HISTORY_PAGES = 100;
+
+    @Override
+    public List<String> history(String address) {
+        List<String> hashes = new ArrayList<>();
+        for (int page = 1; ; page++) {
+            if (page > HISTORY_PAGES) {
+                throw new IllegalStateException("the history of " + address + " is longer than "
+                        + HISTORY_PAGES * 100 + " transactions");
+            }
+            JsonNode rows = getJsonOrNull("addresses/" + address + "/transactions?count=100&page=" + page
+                    + "&order=asc");
+            if (rows == null) break;
+            for (JsonNode row : rows) hashes.add(row.path("tx_hash").asText());
+            if (rows.size() < 100) break;
+        }
+        return List.copyOf(hashes);
+    }
+
+    /** The endpoint's JSON, or null when it answers 404. */
+    private JsonNode getJsonOrNull(String path) {
+        try {
+            HttpResponse<String> response = http.send(HttpRequest.newBuilder(URI.create(baseUrl + path))
+                    .timeout(Duration.ofSeconds(30)).GET().build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 404) return null;
+            if (response.statusCode() != 200) {
+                throw new IllegalStateException(origin() + " /" + path.replaceAll("\\?.*", "") + " could not be read:"
+                        + " HTTP " + response.statusCode());
+            }
+            return JSON.readTree(response.body());
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("L1 " + origin() + " could not be reached: " + sanitize(e.getMessage()));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted", e);
         }
     }
 

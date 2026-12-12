@@ -48,6 +48,10 @@ public final class AssetGatewayGenesisDerivationProvider implements GenesisDeriv
                     + " templates; remove it from the draft");
         }
         requireLedger(settings);
+        if (!"true".equals(settings.get("effects.enabled"))) {
+            throw new IllegalArgumentException("a gateway chain runs the settlement executor on every member, which"
+                    + " needs effects.enabled true; this chain's effects.enabled is " + settings.get("effects.enabled"));
+        }
         if (!"script".equals(settings.get("anchor.mode"))) {
             throw new IllegalArgumentException("a gateway chain anchors with anchor.mode script, whose pinned identity"
                     + " the gateway derives; this chain's anchor mode is " + settings.get("anchor.mode"));

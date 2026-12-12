@@ -7,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,6 +48,20 @@ class DevKitTest {
         assertThat(GatewayNode.slotClock(node, "preview")).containsEntry("slot.zero-slot", "0")
                 .containsEntry("slot.zero-time-ms", "1666656000000");
         assertThatThrownBy(() -> GatewayNode.slotClock(node, "devnet")).hasMessageContaining("not devnet");
+    }
+
+    @Test
+    void everyMemberOfAPlannedChainRunsTheSettlementExecutor() {
+        // ADR-072 D5: co-signing, the forced-inbox guard and reconciliation run on every member from the start.
+        NodeDir node = new NodeDir(temporary);
+        var planned = new org.yanoproject.x.appchain.formats.SealedApp.ChainGenesis("pay", "custom-plugin",
+                Map.of(GatewayNode.SEED_TX, "a1".repeat(32), "effects.enabled", "true"), Map.of(), List.of());
+        assertThat(GatewayNode.chainSettings(node, "preview", "paydemo", planned))
+                .containsEntry("effects.executor.enabled", "true")
+                .containsEntry(GatewayNode.EXECUTOR + "slot.zero-slot", "0");
+        var plain = new org.yanoproject.x.appchain.formats.SealedApp.ChainGenesis("log", "audit-log", Map.of(),
+                Map.of(), List.of());
+        assertThat(GatewayNode.chainSettings(node, "preview", "paydemo", plain)).isEmpty();
     }
 
     @Test

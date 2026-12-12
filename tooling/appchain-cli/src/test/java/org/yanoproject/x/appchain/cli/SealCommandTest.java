@@ -154,6 +154,18 @@ class SealCommandTest {
         assertThat(fixture.sealed("fast").genesis().chain("orders").settings())
                 .containsEntry("anchor.validity-slots", "299");
 
+        // DevKit's short epochs: its seal caps the validity from DevKit's Shelley genesis (k=100, f=1: 299).
+        assertThat(SealCommand.sealedAnchorValidity("devkit", fixture.distribution, () ->
+                "{\"securityParam\": 100, \"activeSlotsCoeff\": 1.0, \"epochLength\": 600}".getBytes()))
+                .isEqualTo("299");
+        assertThat(SealCommand.sealedAnchorValidity("devkit", fixture.distribution, () ->
+                "{\"securityParam\": 10, \"activeSlotsCoeff\": 0.5}".getBytes())).isEqualTo("59");
+        assertThat(SealCommand.sealedAnchorValidity("devkit", fixture.distribution, () ->
+                "{\"systemStart\": \"2026-12-08T12:15:15Z\"}".getBytes())).isEqualTo("299");
+        assertThat(SealCommand.sealedAnchorValidity("preprod", fixture.distribution, () -> {
+            throw new AssertionError("a public network reads no DevKit genesis");
+        })).isNull();
+
         CeremonyFixture preprod = new CeremonyFixture(temporary.resolve("preprod"));
         preprod.draftAndCards("slow", "preprod", List.of("alice", "bob"), "orders=audit-log");
         preprod.ok("seal", preprod.draft("slow").toString());

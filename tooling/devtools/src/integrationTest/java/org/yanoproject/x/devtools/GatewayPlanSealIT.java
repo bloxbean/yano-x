@@ -65,6 +65,7 @@ class GatewayPlanSealIT {
         Map<String, String> draft = new TreeMap<>();
         draft.put("l1.stability-depth", "36");
         draft.put("anchor.mode", "script");
+        draft.put("effects.enabled", "true");
         draft.put("gateway.seed-tx", seed.repeat(32));
         draft.put("gateway.shard-backend", "julc");
         draft.put("gateway.vaults.0.asset", "lovelace");
@@ -196,6 +197,9 @@ class GatewayPlanSealIT {
         Map<String, String> metadata = draft("a1");
         metadata.put("anchor.mode", "metadata");
         assertThatThrownBy(() -> seal(metadata)).hasMessageContaining("anchors with anchor.mode script");
+        Map<String, String> noEffects = draft("a1");
+        noEffects.remove("effects.enabled");
+        assertThatThrownBy(() -> seal(noEffects)).hasMessageContaining("needs effects.enabled true");
         Map<String, String> snapshots = draft("a1");
         snapshots.put("capabilities.authenticated-snapshots.enabled", "true");
         assertThatThrownBy(() -> seal(snapshots)).hasMessageContaining("authenticated snapshots");

@@ -39,10 +39,16 @@ import java.util.Set;
  */
 final class GatewayCommand {
     static final String USAGE = "yano.sh appchain gateway prepare <app>.draft.yaml [--chain <id>] [--l1 <url>] [--yes]"
-            + " | deploy [<app>] [--chain <id>] [--l1 <url>] [--output <dir>] [--yes]"
-            + " | verify <app>.<chain>.gateway.json [--l1 <url>] [--timeout <seconds>]  [--node-dir <dir>]";
+            + " | deploy [<app>] [--chain <id>] [--l1 <url>] [--output <dir>] [--anchor-bootstrap <tx>] [--yes]"
+            + " | verify <app>.<chain>.gateway.json [--l1 <url>] [--timeout <seconds>]"
+            + " | role owner|relayer [<app>] [--chain <id>] [--l1 <url>]"
+            + " | manifest [<app>] [--chain <id>] [--output <dir>]  [--node-dir <dir>]";
     static final String DEPLOYER_KEY = "gateway.key";
     static final String ANCHOR_KEY = "anchor.key";
+    /** The settlement fee wallet {@code gateway role} creates (ADR-072 D5 step 10). */
+    static final String FEE_KEY = "settlement-fee.key";
+    /** What {@code gateway role} funds the fee wallet with on DevKit, and asks for elsewhere, in ADA. */
+    static final long FEE_WALLET_ADA = 50;
     /** Faucet headroom for fees on DevKit, in ADA. */
     static final long FEE_HEADROOM_ADA = 20;
 
@@ -69,12 +75,14 @@ final class GatewayCommand {
     int run(String[] arguments) throws IOException {
         if (arguments.length == 0) throw CliException.usage(USAGE);
         String[] rest = java.util.Arrays.copyOfRange(arguments, 1, arguments.length);
-        Args args = new Args(rest, Set.of("chain", "node-dir", "l1", "output", "timeout"), Set.of("yes"));
+        Args args = new Args(rest, Set.of("chain", "node-dir", "l1", "output", "timeout", "anchor-bootstrap"), Set.of("yes"));
         NodeDir node = new NodeDir(args.path("node-dir", NodeDir.defaultDir()));
         return switch (arguments[0]) {
             case "prepare" -> prepare(node, args);
             case "deploy" -> deploy(node, args);
             case "verify" -> verify(node, args);
+            case "role" -> role(node, args);
+            case "manifest" -> manifest(node, args);
             default -> throw CliException.usage(USAGE);
         };
     }
@@ -227,21 +235,54 @@ final class GatewayCommand {
             throw CliException.failure("The gateway is not deployed: " + refused.getMessage());
         }
         Map<String, String> references = Deployment.referenceOutpoints(l1, network, derived);
-        Anchoring.Lead lead = Anchoring.lead(node, genesis.name(), chain.id());
-        String bootstrap = lead == null ? null : lead.submittedBootstrap();
+        java.util.Optional<String> bootstrap = anchorBootstrap(node, args, l1, network, derived, genesis.name(),
+                chain.id());
         DeploymentRecord record = new DeploymentRecord(genesis.name(), chain.id(), genesis.network(),
-                java.util.HexFormat.of().formatHex(derived.plan().seedTxId()),
-                java.util.Optional.ofNullable(bootstrap).filter(value -> !value.isBlank()), transactions, references);
+                java.util.HexFormat.of().formatHex(derived.plan().seedTxId()), bootstrap, transactions, references);
         Path output = args.path("output", Path.of(".")).resolve(genesis.name() + "." + chain.id() + ".gateway.json");
         NodeDir.write(output, record.toJson());
         terminal.ok("Deployed; wrote the deploy record " + output);
         if (record.anchorBootstrap().isEmpty()) {
             terminal.warn("The record names no anchor bootstrap: run  yano.sh appchain anchor " + genesis.name()
-                    + " --chain " + chain.id() + "  first, then deploy again to record it");
+                    + " --chain " + chain.id() + "  first, then deploy again to record it (or name it with"
+                    + " --anchor-bootstrap <tx>)");
         }
         terminal.next("send " + output.getFileName() + " to every operator; each runs  yano.sh appchain gateway"
                 + " verify " + output.getFileName());
         return 0;
+    }
+
+    /**
+     * The anchor bootstrap the record names. {@code --anchor-bootstrap <tx>} is recorded only once L1 shows it spends
+     * seed output 0 and places the pinned thread; without it, the bootstrap is found as the applied spend of seed
+     * output 0: the hash this node's {@code anchor} recorded, once L1 shows it is the bootstrap, or else the spend
+     * found from this node's anchor wallet (Codex 10: a lost bootstrap answer leaves nothing to record otherwise).
+     * Empty while the thread is not minted.
+     */
+    private static java.util.Optional<String> anchorBootstrap(NodeDir node, Args args, BlockfrostL1 l1,
+                                                              Network network, GatewayDerivation.Derived derived,
+                                                              String app, String chainId)
+            throws IOException {
+        String given = args.value("anchor-bootstrap");
+        if (given != null) {
+            String hash = given.strip().toLowerCase(java.util.Locale.ROOT);
+            if (!hash.matches("[0-9a-f]{64}")) {
+                throw CliException.usage("--anchor-bootstrap takes a transaction hash (64 hex digits)");
+            }
+            java.util.Optional<String> differs = Deployment.notAnchorBootstrap(l1, hash, network, derived);
+            if (differs.isPresent()) {
+                throw CliException.failure("--anchor-bootstrap names no anchor bootstrap of this gateway: "
+                        + differs.get());
+            }
+            return java.util.Optional.of(hash);
+        }
+        Anchoring.Lead lead = Anchoring.lead(node, app, chainId);
+        java.util.Optional<String> recorded = java.util.Optional.ofNullable(lead).map(Anchoring.Lead::submittedBootstrap);
+        Path anchorKey = node.path("secrets", ANCHOR_KEY);
+        java.util.Optional<String> anchorWallet = Files.isRegularFile(anchorKey)
+                ? java.util.Optional.of(Wallets.wallet(NodeDir.read(anchorKey).strip(), network).address())
+                : java.util.Optional.empty();
+        return Deployment.anchorBootstrap(l1, recorded, anchorWallet, network, derived);
     }
 
     // ------------------------------------------------------------------ verify
@@ -298,6 +339,104 @@ final class GatewayCommand {
         terminal.ok("Wrote the reference-script outpoints into this node's configuration");
         terminal.next("restart this node for its settlement executor to use them:  yano.sh appchain stop  then"
                 + "  yano.sh appchain start");
+        return 0;
+    }
+
+    // ------------------------------------------------------------------ role
+
+    /**
+     * D5 step 10: makes this node the gateway's owner or an exit relayer. It needs the reference-script outpoints
+     * {@code gateway verify} wrote; it creates the fee wallet in {@code secrets/} (never printed), funds it on DevKit
+     * or waits for the operator to, and records the role in this node's executor settings. The executor takes the
+     * role at its next start.
+     */
+    private int role(NodeDir node, Args args) throws IOException {
+        args.maxPositionals(2, USAGE);
+        GatewayNode.Role role = GatewayNode.Role.of(args.positional(0));
+        SealedApp app = args.positional(1) == null ? node.onlyApp() : node.app(args.positional(1));
+        SealedApp.Genesis genesis = app.genesis();
+        SealedApp.ChainGenesis chain = plannedChain(genesis, args.value("chain"));
+        List<String> missing = org.yanoproject.x.assets.contracts.ExitManifestV1.missing(
+                GatewayNode.executorSettings(node, genesis.network(), genesis.name(), chain));
+        if (!missing.isEmpty()) {
+            throw CliException.failure("This node has not verified the gateway's reference scripts (" + String.join(
+                    ", ", missing) + "); run  yano.sh appchain gateway verify " + genesis.name() + "." + chain.id()
+                    + ".gateway.json  first");
+        }
+        long magic = magic(genesis.network());
+        Network network = network(genesis.network(), magic);
+        Wallets.Wallet fee = wallet(node, FEE_KEY, network, "settlement fee");
+        BlockfrostL1 l1;
+        if (args.value("l1") != null || DevKit.is(genesis.network())) {
+            l1 = l1(genesis.network(), args.value("l1"));
+        } else {
+            l1 = new BlockfrostL1(NodeClient.local(node).base() + "/api/v1/");
+            requireNetwork(l1, genesis.network());
+        }
+        BigInteger wanted = BigInteger.valueOf(FEE_WALLET_ADA * 1_000_000);
+        BigInteger have = l1.unspent(fee.address()).stream().map(GatewayL1.Output::lovelace)
+                .reduce(BigInteger.ZERO, BigInteger::add);
+        if (have.compareTo(wanted) < 0) {
+            if (DevKit.is(genesis.network())) {
+                DevKit.fund(fee.address(), FEE_WALLET_ADA);
+                terminal.ok("Funded the settlement fee wallet with " + FEE_WALLET_ADA + " test ADA from DevKit's"
+                        + " faucet");
+            } else {
+                terminal.say("Send " + ada(wanted.subtract(have)) + " ADA to the settlement fee wallet "
+                        + fee.address() + " (it pays " + (role == GatewayNode.Role.OWNER ? "Settle and Accept"
+                        : "relayed exit") + " fees and collateral); this command continues once it arrives.");
+            }
+            awaitBalance(l1, fee, wanted, Set.of(), timeout(args));
+        }
+        GatewayNode.role(node, genesis.name(), chain.id(), role, node.path("secrets", FEE_KEY).toAbsolutePath()
+                .toString(), node.path("data", "settlement-pending-ttl").toAbsolutePath().toString());
+        NodeConfig.write(node, node.joined());
+        terminal.ok("This node is " + (role == GatewayNode.Role.OWNER ? "the gateway's owner: it builds and submits"
+                + " Settle and Accept" : "an exit relayer: it relays eligible exits") + ", paying from "
+                + fee.address() + "; every member still co-signs");
+        terminal.next("restart this node for its settlement executor to take the role:  yano.sh appchain stop  then"
+                + "  yano.sh appchain start", "then  yano.sh appchain status  shows the role as active");
+        return 0;
+    }
+
+    // ------------------------------------------------------------------ manifest
+
+    /**
+     * D5 step 12, D8: writes this node's {@code yano-x-exit-manifest/v1} for the exit app and prints its digest. It is
+     * built with the function the node's payments/deployment route uses; a running node serving a different one
+     * refuses.
+     */
+    private int manifest(NodeDir node, Args args) throws IOException {
+        args.maxPositionals(1, USAGE);
+        SealedApp app = args.positional(0) == null ? node.onlyApp() : node.app(args.positional(0));
+        SealedApp.Genesis genesis = app.genesis();
+        SealedApp.ChainGenesis chain = plannedChain(genesis, args.value("chain"));
+        String manifest;
+        try {
+            manifest = org.yanoproject.x.assets.contracts.ExitManifestV1.json(GatewayNode.executorSettings(node,
+                    genesis.network(), genesis.name(), chain), GatewayNode.dataAvailability(chain));
+        } catch (IllegalArgumentException incomplete) {
+            throw CliException.failure("No manifest yet: " + incomplete.getMessage());
+        }
+        String digest = org.yanoproject.x.assets.contracts.ExitManifestV1.digest(manifest);
+        NodeClient client = NodeClient.local(node);
+        if (client.ready()) {
+            JsonNode served = client.get("/api/v1/plugins/org.yanoproject.x.asset-payments/chains/" + chain.id()
+                    + "/payments/info").map(info -> info.path("gateway").path("manifest")).orElse(null);
+            String servedDigest = served == null || served.isNull() ? null : served.path("digest").asText(null);
+            if (servedDigest == null) {
+                terminal.warn("This node does not serve a manifest yet; restart it after gateway verify so its"
+                        + " payments/deployment serves this one");
+            } else if (!servedDigest.equals(digest)) {
+                throw CliException.failure("This node serves a different manifest (digest " + servedDigest + ") than"
+                        + " its configuration gives (" + digest + "); restart it so it runs its current configuration");
+            }
+        }
+        Path output = args.path("output", Path.of(".")).resolve(genesis.name() + "." + chain.id()
+                + ".exit-manifest.json");
+        NodeDir.write(output, manifest);
+        terminal.ok("Wrote " + output + "  digest " + digest);
+        terminal.next("compare the digest with every operator's  yano.sh appchain status ; the exit app pins it");
         return 0;
     }
 
@@ -520,7 +659,7 @@ final class GatewayCommand {
                     .map(GatewayL1.Output::lovelace).reduce(BigInteger.ZERO, BigInteger::add);
             if (have.compareTo(needed) >= 0) return;
             if (System.currentTimeMillis() > deadline) {
-                throw CliException.notReady("The deployer wallet " + deployer.address() + " holds " + ada(have)
+                throw CliException.notReady("The wallet " + deployer.address() + " holds " + ada(have)
                         + " ADA, not the " + ada(needed) + " ADA needed; run the command again once it arrives");
             }
             Devnet.sleep(3000);
