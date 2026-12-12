@@ -1604,7 +1604,8 @@ class AssetSettlementTasksTest {
         assertThat(check.check()).hasValueSatisfying(refusal -> {
             assertThat(refusal.reason()).isEqualTo("forced-inbox-orphan");
             assertThat(refusal.retryable()).isFalse();
-            assertThat(refusal.message()).contains(minted.hex()).contains("redo the launch ceremony");
+            assertThat(refusal.message()).contains(minted.hex()).contains("redo the launch ceremony")
+                    .contains("run anchor again before starting a new ceremony");
         });
         node.ledger.forcedRecords.add(minted);
         assertThat(check.check()).isEmpty();

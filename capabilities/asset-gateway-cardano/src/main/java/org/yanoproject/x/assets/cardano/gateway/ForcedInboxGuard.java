@@ -151,8 +151,10 @@ final class ForcedInboxGuard {
         }
         if (!scan.orphans().isEmpty()) {
             return Optional.of(new AnchorBootstrapCheck.Refusal("forced-inbox-orphan", describe(scan.orphans())
-                    + ". The anchor bootstrap is refused: redo the launch ceremony with fresh seed outpoints (a new"
-                    + " inbox policy)", false));
+                    + ". The anchor bootstrap is refused. A request younger than the stability window may still be"
+                    + " recorded by the ledger, so run anchor again before starting a new ceremony; a request that"
+                    + " stays unrecorded means: redo the launch ceremony with fresh seed outpoints (a new inbox"
+                    + " policy)", false));
         }
         return Optional.empty();
     }
