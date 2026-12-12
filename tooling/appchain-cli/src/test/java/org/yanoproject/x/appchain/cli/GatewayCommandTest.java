@@ -188,6 +188,13 @@ class GatewayCommandTest {
         // The failed-script transaction lists the seed among its inputs too; only the applied one spent it.
         assertThat(adapter.spender("f0".repeat(32) + "#0", "addr_in")).get()
                 .extracting(org.yanoproject.x.appchain.gateway.GatewayL1.Transaction::hash).isEqualTo(applied);
+
+        // Codex 8: a history longer than the adapter reads is refused, never cut short (recovery then falls back).
+        List<String> long_ = new ArrayList<>();
+        for (int i = 0; i < 10_001; i++) long_.add(String.format("%064x", i + 1));
+        l1.history.put("addr_busy", long_);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> adapter.history("addr_busy"))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("longer than 10000 transactions");
     }
 
     @Test

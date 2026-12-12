@@ -250,7 +250,7 @@ public final class Verification {
             return;
         }
         String[] parts = outpoint.split("#");
-        Optional<GatewayL1.Output> output = l1.transaction(parts[0]).flatMap(tx -> tx.outputs().stream()
+        Optional<GatewayL1.Output> output = applied(what + " " + outpoint, parts[0]).flatMap(tx -> tx.outputs().stream()
                 .filter(candidate -> candidate.index() == Integer.parseInt(parts[1])).findFirst());
         boolean ok = output.isPresent() && output.get().address().equals(unspendable)
                 && HEX.formatHex(hash).equals(output.get().referenceScriptHash());

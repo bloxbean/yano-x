@@ -433,6 +433,35 @@ class VerificationTest {
     }
 
     @Test
+    void theBootstrapTheAnchorCommandRecordedIsUsedOnceL1ShowsItWithoutAddressHistory() {
+        // Codex 7: once the thread has moved on, an L1 API without history finds no bootstrap; the recorded hash does.
+        GatewayDerivation.Derived d = DeploymentProgramsTest.derived(DeploymentProgramsTest.settings());
+        Chain l1 = usedChain(d);
+        l1.history = null;
+        assertThat(Deployment.anchorBootstrap(l1, ANCHOR_WALLET, Networks.testnet(), d)).isEmpty();
+        assertThat(Deployment.anchorBootstrap(l1, Optional.of(ANCHOR_BOOTSTRAP), Optional.of(ANCHOR_WALLET),
+                Networks.testnet(), d)).contains(ANCHOR_BOOTSTRAP);
+        // A recorded hash L1 does not show as the bootstrap is not recorded.
+        assertThat(Deployment.anchorBootstrap(l1, Optional.of("c1".repeat(32)), Optional.empty(), Networks.testnet(),
+                d)).isEmpty();
+    }
+
+    @Test
+    void aReferenceOutputOfATransactionThatFailedItsScriptsIsNotVerified() {
+        // Phase 2 made none of the transaction's outputs, whatever its body lists: the outpoint is not handed to a node.
+        GatewayDerivation.Derived d = DeploymentProgramsTest.derived(DeploymentProgramsTest.settings());
+        Chain l1 = usedChain(d);
+        GatewayL1.Transaction refs = l1.txs.get("c3".repeat(32));
+        l1.txs.put(refs.hash(), new GatewayL1.Transaction(refs.hash(), 1, 1, refs.inputs(), refs.outputs(), false));
+        Verification verification = new Verification(l1, d, Networks.testnet(), SEALED);
+        List<Verification.Finding> findings = verification.verify(record(d));
+        assertThat(Verification.passed(findings)).isFalse();
+        assertThat(verification.checkedReferences()).isEmpty();
+        assertThat(findings).anySatisfy(finding -> assertThat(finding.text()).contains("vault 0 reference script")
+                .contains("failed its scripts on L1 (phase 2)"));
+    }
+
+    @Test
     void theAnchorBootstrapIsRecoveredFromTheSpendOfSeedOutputZero() {
         // Codex 10: a lost bootstrap answer still leaves the bootstrap on L1 as the spend of seed output 0.
         GatewayDerivation.Derived d = DeploymentProgramsTest.derived(DeploymentProgramsTest.settings());

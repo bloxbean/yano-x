@@ -334,6 +334,18 @@ public final class Deployment {
     }
 
     /**
+     * The anchor bootstrap: {@code recorded}, the hash this node's {@code anchor} saved, once L1 shows it is the
+     * bootstrap (it needs no address history); otherwise as {@link #anchorBootstrap(GatewayL1, String, Network,
+     * GatewayDerivation.Derived)} finds it from {@code anchorWallet}, when there is one.
+     */
+    public static Optional<String> anchorBootstrap(GatewayL1 l1, Optional<String> recorded,
+                                                   Optional<String> anchorWallet, Network network,
+                                                   GatewayDerivation.Derived d) {
+        if (recorded.isPresent() && notAnchorBootstrap(l1, recorded.get(), network, d).isEmpty()) return recorded;
+        return anchorWallet.flatMap(wallet -> anchorBootstrap(l1, wallet, network, d));
+    }
+
+    /**
      * Whether {@code hash} is the anchor bootstrap: applied, spending seed output 0 and placing the pinned thread at
      * the derived anchor address. Empty when it is; otherwise what differs.
      */

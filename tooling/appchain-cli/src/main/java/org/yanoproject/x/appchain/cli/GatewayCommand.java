@@ -235,7 +235,8 @@ final class GatewayCommand {
             throw CliException.failure("The gateway is not deployed: " + refused.getMessage());
         }
         Map<String, String> references = Deployment.referenceOutpoints(l1, network, derived);
-        java.util.Optional<String> bootstrap = anchorBootstrap(node, args, l1, network, derived);
+        java.util.Optional<String> bootstrap = anchorBootstrap(node, args, l1, network, derived, genesis.name(),
+                chain.id());
         DeploymentRecord record = new DeploymentRecord(genesis.name(), chain.id(), genesis.network(),
                 java.util.HexFormat.of().formatHex(derived.plan().seedTxId()), bootstrap, transactions, references);
         Path output = args.path("output", Path.of(".")).resolve(genesis.name() + "." + chain.id() + ".gateway.json");
@@ -254,11 +255,13 @@ final class GatewayCommand {
     /**
      * The anchor bootstrap the record names. {@code --anchor-bootstrap <tx>} is recorded only once L1 shows it spends
      * seed output 0 and places the pinned thread; without it, the bootstrap is found as the applied spend of seed
-     * output 0 from this node's anchor wallet (Codex 10: a lost bootstrap answer leaves nothing to record otherwise).
+     * output 0: the hash this node's {@code anchor} recorded, once L1 shows it is the bootstrap, or else the spend
+     * found from this node's anchor wallet (Codex 10: a lost bootstrap answer leaves nothing to record otherwise).
      * Empty while the thread is not minted.
      */
     private static java.util.Optional<String> anchorBootstrap(NodeDir node, Args args, BlockfrostL1 l1,
-                                                              Network network, GatewayDerivation.Derived derived)
+                                                              Network network, GatewayDerivation.Derived derived,
+                                                              String app, String chainId)
             throws IOException {
         String given = args.value("anchor-bootstrap");
         if (given != null) {
@@ -273,10 +276,13 @@ final class GatewayCommand {
             }
             return java.util.Optional.of(hash);
         }
+        Anchoring.Lead lead = Anchoring.lead(node, app, chainId);
+        java.util.Optional<String> recorded = java.util.Optional.ofNullable(lead).map(Anchoring.Lead::submittedBootstrap);
         Path anchorKey = node.path("secrets", ANCHOR_KEY);
-        if (!Files.isRegularFile(anchorKey)) return java.util.Optional.empty();
-        String anchorWallet = Wallets.wallet(NodeDir.read(anchorKey).strip(), network).address();
-        return Deployment.anchorBootstrap(l1, anchorWallet, network, derived);
+        java.util.Optional<String> anchorWallet = Files.isRegularFile(anchorKey)
+                ? java.util.Optional.of(Wallets.wallet(NodeDir.read(anchorKey).strip(), network).address())
+                : java.util.Optional.empty();
+        return Deployment.anchorBootstrap(l1, recorded, anchorWallet, network, derived);
     }
 
     // ------------------------------------------------------------------ verify

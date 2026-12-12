@@ -120,10 +120,17 @@ public final class BlockfrostL1 implements GatewayL1 {
         }
     }
 
+    /** The most history pages {@link #history} reads; a longer history is refused, never cut short. */
+    static final int HISTORY_PAGES = 100;
+
     @Override
     public List<String> history(String address) {
         List<String> hashes = new ArrayList<>();
-        for (int page = 1; page <= 100; page++) {
+        for (int page = 1; ; page++) {
+            if (page > HISTORY_PAGES) {
+                throw new IllegalStateException("the history of " + address + " is longer than "
+                        + HISTORY_PAGES * 100 + " transactions");
+            }
             JsonNode rows = getJsonOrNull("addresses/" + address + "/transactions?count=100&page=" + page
                     + "&order=asc");
             if (rows == null) break;
