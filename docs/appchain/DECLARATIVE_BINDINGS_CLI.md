@@ -34,7 +34,7 @@ failures retain field/index paths rather than only an underlying constructor mes
 ## Receipt lookup
 
 ```bash
-./yano.sh appchain bindings receipt-key "$SOURCE_MESSAGE_ID"
+./yano.sh appchain bindings outcome-route "$SOURCE_MESSAGE_ID"
 ```
 
 This data-only command accepts exactly one 32-byte source message ID and prints

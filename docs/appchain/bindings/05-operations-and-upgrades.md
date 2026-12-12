@@ -49,7 +49,7 @@ curl "$API/app-chain/chains/$CHAIN/outcomes/composite.event-bindings/$SOURCE_MES
 `recordCborHex` is the canonical outcome record; its body is the canonical
 receipt, with the overall result, visited steps, emitted events and condition
 results. A planned step inside a **rejected** receipt is not a committed
-operation. `./yano.sh appchain bindings receipt-key "$SOURCE_MESSAGE_ID"`
+operation. `./yano.sh appchain bindings outcome-route "$SOURCE_MESSAGE_ID"`
 prints the same source, lookup key and route offline.
 
 A 404 `NOT_INDEXED` is not an authenticated absence. To trust a receipt, verify

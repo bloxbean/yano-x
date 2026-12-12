@@ -191,8 +191,10 @@ message says what happened:
   Planned steps are shown as *planned, not committed*.
 - **Refused by admission rule**: a rule refused a step, so nothing from the
   cascade committed. The outcome names the rule, its deny code and the step.
-- **Replay** or **duplicate**: the receipt belongs to an earlier message; nothing
-  ran again.
+
+A message ID finalizes once, so every message of a rehearsal block runs in that
+block and a report that repeats an ID is refused. Only repeats within one block
+are refused: IDs are not compared across continued blocks.
 
 Conditions show whether a binding ran, which clause was false, or where an
 evaluation failed when the receipt proves it. Studio numbers conditions and

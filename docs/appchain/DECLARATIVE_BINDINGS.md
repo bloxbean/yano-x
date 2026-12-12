@@ -452,7 +452,7 @@ ordinals, events, condition results and rule traces;
 [Read the receipt](bindings/01-first-workflow.md#read-the-receipt) explains each
 position. Read it with its proof from
 `GET app-chain/chains/<chain>/outcomes/composite.event-bindings/<source-message-id-hex>/proof`
-(`bindings receipt-key <source-message-id-hex>` prints this route offline). The
+(`bindings outcome-route <source-message-id-hex>` prints this route offline). The
 response carries the record, its Merkle path to the block's outcome root, the
 block entry and that entry's state proof; verify it with
 `OutcomeProofVerifier` against caller-pinned chain identity and finality. A 404
