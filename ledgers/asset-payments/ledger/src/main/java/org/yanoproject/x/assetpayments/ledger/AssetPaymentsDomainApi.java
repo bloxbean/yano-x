@@ -1236,8 +1236,11 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
     /**
      * Wraps a CIP-30 {@code signData} result (or a session signature) as the exact {@link PaymentsMessageV1} body and
-     * pre-checks it the way the ledger's admission will, against the committed state this node holds now and its
-     * own clock. It never submits; the verdict is advisory and the ledger decides again at block time.
+     * pre-checks it the way the ledger's admission will, against the committed state this node holds now. Expiry and
+     * the TTL cap are judged at the later of this node's clock and the committed block's time, read at the same
+     * committed point as the replay-window marker: admission refuses an intent once the tip is past its
+     * {@code notAfterMs}, and the window sweeps its marker then, so a clock behind the tip must not call such an
+     * intent unused. It never submits; the verdict is advisory and the ledger decides again at block time.
      */
     private DomainApiResponse intentMessage(Chain chain, JsonNode body) {
         PaymentsMessageV1 message = switch (PaymentsIntentJson.text(body, "kind")) {
@@ -1263,7 +1266,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         WalletAuthorizer.GrantLookup grants = grantId -> accounts.values().stream()
                 .flatMap(Optional::stream).flatMap(account -> account.grants().stream())
                 .map(PaymentsViewQueries.Grant::grant).filter(grant -> grant.grantId().equals(grantId)).findFirst();
-        long now = System.currentTimeMillis();
+        long now = Math.max(System.currentTimeMillis(), blockTime(chain).orElse(0));
         WalletAuthorizer.Authorized authorized;
         try {
             authorized = switch (message) {
@@ -1286,7 +1289,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return error(422, "UNSUPPORTED_ACTION", "this ledger does not execute " + action);
         }
         // ADR-071 D6: the replay-window marker refuses a replay until the intent has expired anyway.
-        AppQueryResult used = query(chain, PaymentsViewQueries.INTENT_USED, authorized.intentId().bytes());
+        AppQueryResult used = at(chain, PaymentsViewQueries.INTENT_USED, authorized.intentId().bytes());
         if (PaymentsViewQueries.decodeSingle(used.payload()).isPresent()) {
             return error(409, "ALREADY_USED", "this intent was already used");
         }
