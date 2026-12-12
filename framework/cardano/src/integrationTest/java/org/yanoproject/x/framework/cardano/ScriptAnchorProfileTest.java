@@ -606,6 +606,102 @@ class ScriptAnchorProfileTest {
         assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
     }
 
+    /** A heartbeat moves the anchor without changing its height; a retry armed before it is dropped too. */
+    @Test
+    void noRetryIsOwedOnceAHeartbeatMovesTheAnchor() throws Exception {
+        Pair pair = pair(V2, false, Optional::empty);
+        Fixture fixture = bootstrapAndAdvance(pair, 9);
+        AnchorDatumCodec.AnchorDatum advanced = AnchorDatumCodec.decode(
+                fixture.advanceOut().getInlineDatum().serializeToBytes());
+        utxoState.put(fixture.scriptAddress(), List.of(anchorUtxo(fixture.advanceHash(),
+                fixture.advanceOutIndex(), fixture.advanceOut(), fixture.policy(), 200)));
+        pair.leader().onL1Block(200, l1Hash(200), List.of(fixture.advanceHash()));
+        TransactionOutput change = outputTo(fixture.advance(), wallet);
+        utxoState.put(wallet, List.of(walletUtxo(fixture.advanceHash(),
+                fixture.advance().getBody().getOutputs().indexOf(change), change.getValue().getCoin().longValue())));
+        assertThat(pair.leader().lastAnchoredHeight()).isEqualTo(9);
+        AtomicLong rounds = new AtomicLong(1_000_000);
+        pair.leader().setRoundClock(rounds::get);
+
+        // The anchor is max-interval old on an idle chain: a heartbeat reaches L1 but its submit reports a failure.
+        pair.leader().setWallClock(() -> advanced.updatedAtMs() + 61 * 60_000L);
+        l1Slot.set(4_000);
+        acceptThenFail.set(true);
+        int attempts = submitAttempts.get();
+        pair.leader().tick();
+        acceptThenFail.set(false);
+        assertThat(submitted).hasSize(3);
+        Transaction heartbeat = Transaction.deserialize(submitted.get(2));
+        TransactionOutput heartbeatOut = outputTo(heartbeat, fixture.scriptAddress());
+        assertThat(AnchorDatumCodec.decode(heartbeatOut.getInlineDatum().serializeToBytes()).height()).isEqualTo(9);
+
+        // The heartbeat confirms: same height, a fresh anchor.
+        String heartbeatHash = txHash(submitted.get(2));
+        utxoState.put(fixture.scriptAddress(), List.of(anchorUtxo(heartbeatHash,
+                heartbeat.getBody().getOutputs().indexOf(heartbeatOut), heartbeatOut, fixture.policy(), 300)));
+        TransactionOutput beatChange = outputTo(heartbeat, wallet);
+        utxoState.put(wallet, List.of(walletUtxo(heartbeatHash,
+                heartbeat.getBody().getOutputs().indexOf(beatChange), beatChange.getValue().getCoin().longValue())));
+        pair.leader().onL1Block(300, l1Hash(300), List.of(heartbeatHash));
+        tip[0] = 10;
+        pair.leader().tick();
+        assertThat(pair.leader().status()).containsEntry("lastAnchorTx", heartbeatHash);
+
+        // One new block, below every-blocks, after the backoff: no round.
+        rounds.addAndGet(60_000);
+        pair.leader().tick();
+        pair.leader().tick();
+        assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
+    }
+
+    /**
+     * A late confirmation that lands while the replacement round is still collecting witnesses: when that round then
+     * times out, the retry is bound to the anchor it was built against, which is no longer the anchor, so none is owed.
+     */
+    @Test
+    void noRetryIsOwedWhenTheAnchorMovedDuringTheFailedRound() throws Exception {
+        Pair pair = pair(V2, false, Optional::empty);
+        Fixture boot = bootstrap(pair);
+        AtomicLong rounds = pinClocks(pair, boot);
+
+        tip[0] = 1;
+        int attempts = submitAttempts.get();
+        pair.leader().tick();
+        assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
+        Transaction advance = Transaction.deserialize(submitted.get(1));
+        String advanceHash = txHash(submitted.get(1));
+
+        // Not observed in time: the leader restarts the round, which the follower does not see.
+        dropSignRequests.set(true);
+        rounds.addAndGet(120_001);
+        pair.leader().tick();
+        assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
+
+        // The first advance lands late, while the replacement round is still open.
+        TransactionOutput advanceOut = outputTo(advance, boot.scriptAddress());
+        utxoState.put(boot.scriptAddress(), List.of(anchorUtxo(advanceHash,
+                advance.getBody().getOutputs().indexOf(advanceOut), advanceOut, boot.policy(), 200)));
+        TransactionOutput change = outputTo(advance, wallet);
+        utxoState.put(wallet, List.of(walletUtxo(advanceHash,
+                advance.getBody().getOutputs().indexOf(change), change.getValue().getCoin().longValue())));
+        tip[0] = 2;
+        pair.leader().onL1Block(200, l1Hash(200), List.of(advanceHash));
+        pair.leader().tick();
+        assertThat(pair.leader().lastAnchoredHeight()).isEqualTo(1);
+
+        // The replacement round times out below threshold.
+        rounds.addAndGet(30_001);
+        pair.leader().tick();
+        assertThat(pair.leader().status().get("lastError")).asString().contains("below threshold");
+
+        // After the backoff, one pending block below every-blocks starts no round.
+        dropSignRequests.set(false);
+        rounds.addAndGet(30_001);
+        pair.leader().tick();
+        pair.leader().tick();
+        assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
+    }
+
     @Test
     void aLedgerValidationRejectionIsSummarizedShortAndBounded() {
         String reason = "Input not found\n" + "x".repeat(400);

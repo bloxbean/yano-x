@@ -42,16 +42,21 @@ MUTATIONS = [
      "dueByTime = !dueByCount && (lastAnchorAttemptAt == 0 || anchorAgeDue());",
      "dueByTime = !dueByCount && (lastAnchorAttemptAt == 0 || (anchorAgeDue() && retryNotBeforeMs == 0));",
      PROFILE),
-    ("R4", "a submission does not clear the retry", SERVICE,
+    ("R4", "the retry follows the anchor at failure time, not the failed round's", SERVICE,
+     "        retryAnchorTx = roundAnchorTx;\n",
+     "        retryAnchorTx = lastAnchorTxHash;\n",
+     PROFILE),
+    ("R4", "the retry survives a moved anchor", SERVICE,
+     "if (retryAt != 0 && !Objects.equals(lastAnchorTxHash, retryAnchorTx)) {",
+     "if (false) {",
+     PROFILE),
+    # Defensive steps whose effect the fixture cannot observe, declared survivors listed for coverage: a re-arm or
+    # arm that a later failure repeats; the clear on submit, which the moved-anchor drop also performs once the
+    # submission confirms; and the body-hash guard, which cannot be triggered without breaking the serializer.
+    ("R5", "a submission does not clear the retry", SERVICE,
      "            retryNotBeforeMs = 0L;\n            lastError = null;",
      "            lastError = null;",
      PROFILE),
-    ("R4", "the retry survives a moved anchor", SERVICE,
-     "if (retryAt != 0 && lastAnchored != retryAnchoredHeight) {",
-     "if (false) {",
-     PROFILE),
-    # Defensive arms whose effect the fixture cannot observe: each case is also armed by a later failure, or (the
-    # body-hash guard) cannot be triggered without breaking the serializer. Declared survivors, listed for coverage.
     ("R5", "a retry that starts no round is not re-armed", SERVICE,
      "            if (dueByRetry) {\n                // Re-arm first, so a retry that starts no round is tried again "
      "only after the backoff.\n                armRoundRetry();\n            }\n",
@@ -68,6 +73,7 @@ MUTATIONS = [
 ]
 
 EXPECTED_SURVIVORS = (
+    "a submission does not clear the retry",
     "a retry that starts no round is not re-armed",
     "a submission not observed in time arms no retry",
     "a body-hash mismatch arms no retry",

@@ -245,8 +245,10 @@ final class ScriptAnchorService {
      * none is owed. It adds a retry only; the count and time triggers are unchanged.
      */
     private volatile long retryNotBeforeMs;
-    /** The anchored height when the retry was armed; the retry is owed only while the anchor has not moved. */
-    private volatile long retryAnchoredHeight;
+    /** The anchor tx the failed round was built against; the retry is owed only while it is still the anchor. */
+    private volatile String retryAnchorTx;
+    /** The anchor tx when the current round started. */
+    private volatile String roundAnchorTx;
     private volatile String lastError;
     /** Session-local committed-view observations; never interpreted as cluster state. */
     private volatile long observedAnchorCount;
@@ -899,8 +901,8 @@ final class ScriptAnchorService {
                         : true;
             }
             long retryAt = retryNotBeforeMs;
-            if (retryAt != 0 && lastAnchored != retryAnchoredHeight) {
-                // The anchor moved since the failure (a late confirmation, another route): nothing is owed.
+            if (retryAt != 0 && !Objects.equals(lastAnchorTxHash, retryAnchorTx)) {
+                // The anchor moved since the failure (a late confirmation, a heartbeat, a rollback): nothing is owed.
                 retryNotBeforeMs = 0L;
                 retryAt = 0L;
             }
@@ -1076,6 +1078,7 @@ final class ScriptAnchorService {
                 cosign.signatures().put(selfHex, memberSigner.sign(built.bodyHash()));
             }
             pendingCosign = cosign;
+            roundAnchorTx = lastAnchorTxHash;
             lastAnchorAttemptAt = System.currentTimeMillis();
             diffuser.accept(TOPIC_SIGN, built.requestBody());
             log.info("Script-anchor co-sign round started: app blocks {}..{}, signers={}, bodyHash={}",
@@ -1173,7 +1176,7 @@ final class ScriptAnchorService {
      * and UTxO view once the backoff has passed, instead of waiting for every-blocks or the time trigger.
      */
     private void armRoundRetry() {
-        retryAnchoredHeight = lastAnchoredHeight();
+        retryAnchorTx = roundAnchorTx;
         retryNotBeforeMs = roundClock.getAsLong() + ROUND_RETRY_BACKOFF_MS;
     }
 
