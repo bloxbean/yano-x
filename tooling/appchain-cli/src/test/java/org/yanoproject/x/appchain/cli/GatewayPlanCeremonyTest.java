@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.yanoproject.x.appchain.formats.Draft;
+import org.yanoproject.x.appchain.formats.SealedApp;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -65,6 +66,73 @@ class GatewayPlanCeremonyTest {
         Files.writeString(record, "{\"seedTx\":\"" + sealed + "\"}");
         JoinCommand.requirePrepared(node, "supply", "pay", sealed);
         assertThat(record).isEqualTo(temporary.resolve("alice/gateway/supply/pay.prepare.json"));
+    }
+
+    /** Adds {@code extra} to the sealed file's first chain's settings or node settings, as tampering would. */
+    private static void tamper(CeremonyFixture fixture, String field, Map<String, String> extra) throws Exception {
+        com.fasterxml.jackson.databind.node.ObjectNode file = (com.fasterxml.jackson.databind.node.ObjectNode)
+                JSON.readTree(Files.readString(fixture.sealedFile("supply")));
+        com.fasterxml.jackson.databind.node.ObjectNode chain = (com.fasterxml.jackson.databind.node.ObjectNode)
+                file.path("genesis").path("chains").get(0);
+        com.fasterxml.jackson.databind.node.ObjectNode settings = chain.has(field)
+                ? (com.fasterxml.jackson.databind.node.ObjectNode) chain.get(field) : chain.putObject(field);
+        extra.forEach(settings::put);
+        Files.writeString(fixture.sealedFile("supply"), JSON.writeValueAsString(file));
+    }
+
+    private static CeremonyFixture sealed(Path temporary) throws Exception {
+        CeremonyFixture fixture = new CeremonyFixture(temporary);
+        fixture.draftAndCards("supply", "preview", OPERATORS, "orders=audit-log");
+        fixture.ok("seal", fixture.draft("supply").toString());
+        return fixture;
+    }
+
+    @Test
+    void joinRefusesAPlannedChainThisDistributionCannotDerive() throws Exception {
+        CeremonyFixture fixture = sealed(temporary);
+        tamper(fixture, "settings", Map.of("gateway.seed-tx", "a1".repeat(32)));
+        var refused = fixture.run(fixture.join("supply", "bob"));
+        assertThat(refused.exit()).isEqualTo(CliException.FAILURE);
+        assertThat(refused.err())
+                .contains("Not joined", "no plugin of this distribution provides its genesis derivation");
+    }
+
+    @Test
+    void joinRefusesAPlanInTheNodeLocalSettings() throws Exception {
+        CeremonyFixture fixture = sealed(temporary);
+        tamper(fixture, "nodeSettings", Map.of("gateway.seed-tx", "a1".repeat(32)));
+        var refused = fixture.run(fixture.join("supply", "bob"));
+        assertThat(refused.exit()).isEqualTo(CliException.FAILURE);
+        assertThat(refused.err()).contains("carries a gateway plan in its node-local settings");
+    }
+
+    @Test
+    void aPlannedChainSetsNoDerivedKeyNodeLocallyAndKeepsItsConfiguredGenesisId() throws Exception {
+        CeremonyFixture fixture = sealed(temporary);
+        SealedApp.Genesis genesis = fixture.sealed("supply").genesis();
+        SealedApp.ChainGenesis orders = genesis.chain("orders");
+        var expansion = new org.yanoproject.x.devtools.AppChainGenesisDerivations.Expansion(
+                List.of("machines.asset-payments.vaults.", "observers.deposits."), null, Map.of(), Map.of(), Map.of());
+
+        // Derived keys sit outside the configured genesis id; the rest of the settings is covered by it.
+        Map<String, String> derived = new java.util.TreeMap<>(orders.settings());
+        derived.put("machines.asset-payments.vaults.0.script-hash", "00".repeat(28));
+        derived.put("observers.deposits.type", "asset-vault-deposit-v1");
+        JoinCommand.requireConfiguredGenesis(genesis, chain(orders, derived, Map.of()), expansion);
+        Map<String, String> replanned = new java.util.TreeMap<>(derived);
+        replanned.put("gateway.seed-tx", "b2".repeat(32));
+        assertThatThrownBy(() -> JoinCommand.requireConfiguredGenesis(genesis, chain(orders, replanned, Map.of()),
+                expansion)).hasMessageContaining("its settings without the derived namespaces give");
+
+        JoinCommand.requireNoNodeLocalDerived(chain(orders, derived, Map.of("pool.max-messages", "10")), expansion);
+        assertThatThrownBy(() -> JoinCommand.requireNoNodeLocalDerived(chain(orders, derived,
+                Map.of("observers.deposits.min-stability-depth", "40")), expansion))
+                .hasMessageContaining("sets observers.deposits.min-stability-depth in its node-local settings");
+    }
+
+    private static SealedApp.ChainGenesis chain(SealedApp.ChainGenesis chain, Map<String, String> settings,
+                                                Map<String, String> nodeSettings) {
+        return new SealedApp.ChainGenesis(chain.id(), chain.recipe(), settings, nodeSettings, chain.bundles());
     }
 
     private static Draft with(Draft draft, Map<String, String> settings, com.fasterxml.jackson.databind.JsonNode plan) {

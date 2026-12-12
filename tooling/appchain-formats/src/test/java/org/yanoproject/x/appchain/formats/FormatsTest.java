@@ -65,6 +65,11 @@ class FormatsTest {
         assertThatThrownBy(() -> Draft.parse(draft.replace("shard-backend: julc", "shard-backend:")).chains().get(2)
                 .gatewaySettings()).hasMessageContaining("gateway.shard-backend");
         assertThatThrownBy(() -> Draft.parse(DRAFT + "    gateway: julc\n")).hasMessageContaining("gateway");
+        // An empty mapping or list inside the plan is refused like a missing value, not dropped.
+        assertThatThrownBy(() -> Draft.parse(draft.replace("{backend: aiken, lanes: [\"ab.cd\"]}", "{}"))
+                .chains().get(2).gatewaySettings()).hasMessageContaining("'gateway.open-vault' has no value");
+        assertThatThrownBy(() -> Draft.parse(draft.replace("lanes: [\"ab.cd\"]", "lanes: []"))
+                .chains().get(2).gatewaySettings()).hasMessageContaining("'gateway.open-vault.lanes' has no value");
     }
 
     @Test

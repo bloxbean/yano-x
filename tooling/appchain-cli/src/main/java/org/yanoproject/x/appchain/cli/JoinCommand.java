@@ -178,11 +178,13 @@ final class JoinCommand {
 
     /**
      * ADR-072 D4: every planned chain's derived settings are re-derived offline from its sealed plan with this
-     * distribution's bundles and must equal the sealed ones exactly; on the lead, the sealed seed transaction must be
-     * the one its prepare record holds.
+     * distribution's bundles and must equal the sealed ones exactly, and its configured genesis id is recomputed over
+     * the settings without the derived namespaces; a plan and the derived namespaces are consensus, never node-local;
+     * on the lead, the sealed seed transaction must be the one its prepare record holds.
      */
     void requireDerived(NodeDir node, SealedApp.Genesis genesis, boolean lead) {
         for (SealedApp.ChainGenesis chain : genesis.chains()) {
+            requireNoNodeLocalPlan(chain);
             org.yanoproject.x.devtools.AppChainGenesisDerivations.Expansion expansion;
             try {
                 expansion = org.yanoproject.x.devtools.AppChainGenesisDerivations.requireSealed(distribution.plugins(),
@@ -191,6 +193,8 @@ final class JoinCommand {
                 throw CliException.failure("Not joined: " + refused.getMessage());
             }
             if (expansion == null) continue;
+            requireNoNodeLocalDerived(chain, expansion);
+            requireConfiguredGenesis(genesis, chain, expansion);
             expansion.summaries().forEach((name, summary) -> {
                 terminal.say("  " + chain.id() + " gateway (derived here, compare with the others):");
                 summary.forEach(line -> terminal.say("    " + line));
@@ -201,6 +205,42 @@ final class JoinCommand {
     }
 
     static final String SEED_TX = "gateway.seed-tx";
+
+    /** A plan is consensus: a chain's node-local settings never carry one. */
+    static void requireNoNodeLocalPlan(SealedApp.ChainGenesis chain) {
+        if (org.yanoproject.x.devtools.AppChainGenesisDerivations.planned(chain.nodeSettings())) {
+            throw CliException.failure("Not joined: chain " + chain.id() + " carries a gateway plan in its node-local"
+                    + " settings; a plan is sealed with the chain's consensus settings");
+        }
+    }
+
+    /** A planned chain's node-local settings set no key in a derived namespace. */
+    static void requireNoNodeLocalDerived(SealedApp.ChainGenesis chain,
+                                          org.yanoproject.x.devtools.AppChainGenesisDerivations.Expansion expansion) {
+        List<String> nodeLocal = expansion.derivedKeys(chain.nodeSettings());
+        if (!nodeLocal.isEmpty()) {
+            throw CliException.failure("Not joined: chain " + chain.id() + " sets " + String.join(", ", nodeLocal)
+                    + " in its node-local settings; the gateway derives them as consensus settings");
+        }
+    }
+
+    /**
+     * ADR-072 D1 (I66, I77): a planned chain's sealed genesis id is the configured genesis id of its settings without
+     * the derived namespaces, so the plan, and its seed transaction, are bound to the genesis id.
+     */
+    static void requireConfiguredGenesis(SealedApp.Genesis genesis, SealedApp.ChainGenesis chain,
+                                         org.yanoproject.x.devtools.AppChainGenesisDerivations.Expansion expansion) {
+        Map<String, String> covered = expansion.withoutDerived(chain.settings());
+        covered.remove(GENESIS_ID);
+        String recomputed = SealCommand.chainGenesisId(genesis.invite(), chain.id(), covered, null);
+        if (!recomputed.equals(chain.genesisId())) {
+            throw CliException.failure("Not joined: chain " + chain.id() + " was sealed with genesis id "
+                    + chain.genesisId() + ", but its settings without the derived namespaces give " + recomputed
+                    + " (ADR-072 I66)");
+        }
+    }
+
+    static final String GENESIS_ID = "state.genesis-id";
 
     /** The prepare record {@code gateway prepare} keeps in the lead's node directory (ADR-072 D2). */
     static Path prepareRecord(NodeDir node, String application, String chainId) {

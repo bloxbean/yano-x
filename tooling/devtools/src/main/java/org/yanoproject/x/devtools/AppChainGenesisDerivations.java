@@ -99,9 +99,19 @@ public final class AppChainGenesisDerivations {
         return planned;
     }
 
-    /** What {@link #expand} derived. */
-    public record Expansion(StateCommitmentIdentity effectiveIdentity, Map<String, String> consensus,
-                            Map<String, String> nodeLocal, Map<String, List<String>> summaries) {
+    /** What {@link #expand} derived, and the derived namespaces it covers. */
+    public record Expansion(List<String> namespaces, StateCommitmentIdentity effectiveIdentity,
+                            Map<String, String> consensus, Map<String, String> nodeLocal,
+                            Map<String, List<String>> summaries) {
+        /** The keys of {@code settings} in one of the derived namespaces, sorted. */
+        public List<String> derivedKeys(Map<String, String> settings) {
+            return GenesisDerivations.derivedKeys(namespaces, settings);
+        }
+
+        /** {@code settings} without the derived namespaces. */
+        public Map<String, String> withoutDerived(Map<String, String> settings) {
+            return GenesisDerivations.withoutDerived(namespaces, settings);
+        }
     }
 
     /**
@@ -136,7 +146,7 @@ public final class AppChainGenesisDerivations {
             throw new IllegalStateException("chain " + chainId + ": the derived settings change the effective genesis"
                     + " id (ADR-072 I66)");
         }
-        return new Expansion(effective, consensus, nodeLocal, summaries);
+        return new Expansion(namespaces, effective, consensus, nodeLocal, summaries);
     }
 
     /**
@@ -149,8 +159,17 @@ public final class AppChainGenesisDerivations {
     public static Expansion requireSealed(Path plugins, String chainId, String network, Map<String, String> sealed)
             throws IOException {
         if (!planned(sealed)) return null;
+        // A distribution without bundles provides no derivation, so the plan is refused as unread.
+        if (!hasBundles(plugins)) return compare(List.of(), chainId, network, sealed);
         try (BindingPluginEnvironment environment = BindingPluginEnvironment.open(plugins)) {
             return compare(providers(environment.providers()), chainId, network, sealed);
+        }
+    }
+
+    private static boolean hasBundles(Path plugins) throws IOException {
+        if (plugins == null || !java.nio.file.Files.isDirectory(plugins)) return false;
+        try (var entries = java.nio.file.Files.list(plugins)) {
+            return entries.anyMatch(entry -> entry.getFileName().toString().endsWith(".jar"));
         }
     }
 

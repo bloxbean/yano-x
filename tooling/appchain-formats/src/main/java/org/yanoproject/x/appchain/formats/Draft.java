@@ -95,12 +95,14 @@ public record Draft(
         }
 
         private static void flatten(String key, JsonNode node, Map<String, String> out) {
+            // An empty mapping or list would leave no key behind, so the plan would read as if it were absent.
+            if (node.isNull() || node.isContainerNode() && node.isEmpty()) {
+                throw new FormatException("'" + key + "' has no value");
+            }
             if (node.isObject()) {
                 node.properties().forEach(entry -> flatten(key + "." + entry.getKey(), entry.getValue(), out));
             } else if (node.isArray()) {
                 for (int i = 0; i < node.size(); i++) flatten(key + "." + i, node.get(i), out);
-            } else if (node.isNull()) {
-                throw new FormatException("'" + key + "' has no value");
             } else {
                 out.put(key, node.asText());
             }

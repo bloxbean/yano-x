@@ -106,10 +106,7 @@ final class SealCommand {
 
             @Override
             public String genesisId(String chainId, Map<String, String> settings, JsonNode composite) {
-                Map<String, Object> input = new LinkedHashMap<>();
-                input.put("settings", new TreeMap<>(settings));
-                if (composite != null) input.put("composite", composite);
-                return SealedApp.genesisId(draft.invite(), chainId, input);
+                return chainGenesisId(draft.invite(), chainId, settings, composite);
             }
         };
         List<AppChainSealResolver.ResolvedChain> resolved;
@@ -226,6 +223,17 @@ final class SealCommand {
             if (Draft.thresholdFor(policy, members) == wanted) return policy;
         }
         return Integer.toString(wanted);
+    }
+
+    /**
+     * A chain's configured genesis id: the invite, the chain id and the settings it covers, with the composite
+     * definition when there is one. Seal computes it, and join recomputes it for a planned chain (ADR-072 D4).
+     */
+    static String chainGenesisId(String invite, String chainId, Map<String, String> settings, JsonNode composite) {
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("settings", new TreeMap<>(settings));
+        if (composite != null) input.put("composite", composite);
+        return SealedApp.genesisId(invite, chainId, input);
     }
 
     private static Map<String, String> overrides(Draft draft, Draft.Chain chain, Map<String, MemberCard> cards,
