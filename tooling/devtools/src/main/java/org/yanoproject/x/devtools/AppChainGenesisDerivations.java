@@ -49,6 +49,19 @@ public final class AppChainGenesisDerivations {
         return GenesisDerivations.hasPlan(settings);
     }
 
+    /**
+     * The draft keys in the derived namespaces of every derivation that reads state machine {@code machine} (one of
+     * its namespaces lies under {@code machines.<machine>.}), sorted: on a chain without a plan, none may be set.
+     */
+    static List<String> unplannedDerivedKeys(String machine, List<String> draftKeys, PluginProviderRegistry registry) {
+        String machinePrefix = "machines." + machine + ".";
+        List<GenesisDerivationProvider> reading = providers(registry).stream()
+                .filter(provider -> provider.derivedNamespaces().stream().anyMatch(n -> n.startsWith(machinePrefix)))
+                .toList();
+        if (reading.isEmpty()) return List.of();
+        return GenesisDerivations.derivedKeys(GenesisDerivations.namespaces(reading), toMap(draftKeys));
+    }
+
     /** The {@code genesis-derivation} contributions of a plugin catalog. */
     static List<GenesisDerivationProvider> providers(PluginProviderRegistry registry) {
         List<GenesisDerivationProvider> providers = new ArrayList<>();

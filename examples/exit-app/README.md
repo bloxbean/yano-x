@@ -67,6 +67,13 @@ earlier (`gw frozen-snapshot`, or the SDK's proof saving).
   for example to a look-alike script, and can name any other script, so anything else the user holds at a script
   that their signature unlocks is not protected. Pin the manifest on any site that real users open. To remove this
   trust, self-host the web app and the builder, with a manifest you verified, and pin it.
+- **A link may carry a pin too** (ADR-072 D8). The payments client links here with `?manifestPin=<digest>`, the
+  digest of the manifest document its node serves (`payments/deployment`). The page compares it with the served
+  manifest without the builder's telemetry and its derived fields (`trustLabel`, `allowLists`,
+  `programmableLogicBaseScriptHash`, `vaults`), which is the node's document. That pin can only add a refusal: the
+  page refuses a builder serving a different manifest than the link expects, and with the pin it reads the
+  deployment from the node's document alone, so nothing the builder adds widens it. It never stands in for the site's
+  `manifestPin` and never lets a link change the builder.
 - **Whoever serves the page is trusted.** The page's checks protect against the builder only when the page comes
   from someone else. The bundled UI comes from the builder's own jar: running your own jar is fine; opening someone
   else's bundled UI means trusting them as much as their builder. To use a builder you do not trust, open a page
@@ -81,6 +88,14 @@ earlier (`gw frozen-snapshot`, or the SDK's proof saving).
 
 **Publish and save the manifest together with snapshots.** A community hoster needs the manifest once the operators
 are gone. It is not on L1.
+
+**Where the manifest comes from.** A chain set up with the launch ceremony (ADR-072) has its manifest built by every
+member's node from the sealed plan and the verified reference scripts. Any member writes it with
+`yano-appchain gateway manifest <app> --chain <chain>` (the file `<app>.<chain>.exit-manifest.json`), which also
+checks its digest against the node's. A node serves the same document at `payments/deployment`, and `payments/info`
+names its digest. Start the builder with that file. The site's `manifestPin` is the page's pin of what the builder
+serves, which includes the builder's derived fields; copy it from the deployment panel after checking that the
+panel's node digest (the pin of the node's document) is the one `payments/info` and `gateway manifest` name.
 
 ## Running the builder
 

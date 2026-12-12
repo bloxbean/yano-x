@@ -2,6 +2,7 @@ package org.yanoproject.x.exitapp;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import org.junit.jupiter.api.Test;
+import org.yanoproject.x.assets.cardano.support.settlement.ExitAppFixtures;
 import org.yanoproject.x.assets.cardano.support.settlement.GatewayDerivation;
 import org.yanoproject.x.assets.contracts.ExitManifestV1;
 import org.yanoproject.x.assets.contracts.ProofKeyLayout;
@@ -66,6 +67,39 @@ class GatewayManifestTest {
             assertThat(ExitManifestV1.digest(json)).hasSize(64)
                     .isEqualTo(ExitManifestV1.digest(ExitManifestV1.canonicalJson(served)));
         }
+    }
+
+    /**
+     * The shared vector the web app's tests read (web/src/lib/deployment.test.ts): a node's manifest, its digest, and
+     * what the builder serves for it at /api/manifest (the document plus the builder's derived fields and telemetry).
+     * The payments client links the exit app with the digest as manifestPin; the web app must find that digest in the
+     * served manifest. Regenerate with EXITAPP_WRITE_VECTORS=1 after a manifest or builder format change.
+     */
+    @Test
+    void theManifestPinVectorIsTheNodesManifestDigestAndWhatTheBuilderServes() throws Exception {
+        String json = ExitManifestV1.json(settings(null), new ExitManifestV1.DataAvailability("member-retention", 86_400));
+        ExitManifest manifest = ExitManifest.parse(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Deployment deployment = Deployment.of(manifest, ManifestDerivations.escapeScripts(manifest));
+        ExitAppFixtures.Dedicated world = new ExitAppFixtures.Dedicated(ExitAppFixtures.TOKEN);
+        ApiServer server = new ApiServer(TestChain.planner(deployment, new TestChain.FakeL1(world)),
+                new TestChain.FakeNodes(world), "test", 1);
+        String served;
+        try {
+            int port = server.start("127.0.0.1", 0);
+            served = java.net.http.HttpClient.newHttpClient().send(java.net.http.HttpRequest.newBuilder(
+                    java.net.URI.create("http://127.0.0.1:" + port + "/api/manifest")).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString()).body();
+        } finally {
+            server.stop();
+        }
+        Map<String, Object> servedTree = TestChain.JSON.readValue(served, new TypeReference<TreeMap<String, Object>>() { });
+        servedTree.remove("l1"); // the builder's L1 tip: telemetry, and it moves
+        String vector = "{\"digest\":\"" + ExitManifestV1.digest(json) + "\",\"manifest\":" + json
+                + ",\"served\":" + ExitManifestV1.canonicalJson(servedTree) + "}\n";
+        java.nio.file.Path file = java.nio.file.Path.of(System.getProperty("exitapp.test.resources"),
+                "gateway-manifest-pin-v1.json");
+        if ("1".equals(System.getenv("EXITAPP_WRITE_VECTORS"))) java.nio.file.Files.writeString(file, vector);
+        assertThat(java.nio.file.Files.readString(file)).isEqualTo(vector);
     }
 
     @Test
