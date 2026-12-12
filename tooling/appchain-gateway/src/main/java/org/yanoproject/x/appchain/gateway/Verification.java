@@ -5,6 +5,9 @@ import org.yanoproject.x.assets.cardano.support.settlement.GatewayDerivation;
 import org.yanoproject.x.assets.cardano.support.settlement.GatewayPlutus;
 
 import java.math.BigInteger;
+import org.yanoproject.x.framework.cardano.api.anchor.AnchorDatumV1;
+import org.yanoproject.x.framework.cardano.api.anchor.AnchorDatumV2;
+
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -21,22 +24,46 @@ import java.util.TreeSet;
 public final class Verification {
     private static final HexFormat HEX = HexFormat.of();
 
-    public record Finding(boolean ok, String text) {
+    /** One check: {@code ok}, or a failure; a {@code note} is reported and never fails the verification. */
+    public record Finding(boolean ok, boolean note, String text) {
+        public Finding(boolean ok, String text) {
+            this(ok, false, text);
+        }
+
+        static Finding note(String text) {
+            return new Finding(true, true, text);
+        }
+    }
+
+    /** The sealed anchor set a bootstrap datum must carry: the members' public keys (hex) and the threshold. */
+    public record AnchorSet(List<String> memberKeysHex, int threshold) {
+        public AnchorSet {
+            memberKeysHex = memberKeysHex.stream().map(key -> key.toLowerCase(java.util.Locale.ROOT)).sorted()
+                    .toList();
+        }
     }
 
     private final GatewayL1 l1;
     private final GatewayDerivation.Derived d;
     private final Network network;
+    private final AnchorSet sealed;
     private final List<Finding> findings = new ArrayList<>();
+    /** The reference-script outpoints this verification checked and found holding the derived script. */
+    private final Map<String, String> checkedReferences = new java.util.TreeMap<>();
 
-    public Verification(GatewayL1 l1, GatewayDerivation.Derived d, Network network) {
+    public Verification(GatewayL1 l1, GatewayDerivation.Derived d, Network network, AnchorSet sealed) {
         this.l1 = l1;
         this.d = d;
         this.network = network;
+        this.sealed = java.util.Objects.requireNonNull(sealed, "sealed anchor set");
     }
 
     /** Checks every bootstrap transaction a record names; {@code record} maps the record's step names to tx hashes. */
     public List<Finding> verify(DeploymentRecord record) {
+        if (d.openVault().isPresent()) {
+            throw new IllegalArgumentException("gateway verify checks dedicated vaults; this plan has an open vault,"
+                    + " which a later release deploys and verifies");
+        }
         String seedTx = HEX.formatHex(d.plan().seedTxId());
         Optional<GatewayL1.Transaction> seed = l1.transaction(seedTx);
         check(seed.isPresent() && seed.get().outputs().size() >= d.plan().seedOutputs(), "seed transaction "
@@ -47,13 +74,29 @@ public final class Verification {
         thread(record.transactions().get("exit-mode-thread"));
         for (int v = 0; v < d.vaults().size(); v++) shards(v, record.transactions().get("shards-" + v));
         references(record.references());
-        for (int v = 0; v < d.vaults().size(); v++) {
-            String floor = record.transactions().get("floor-" + v);
-            // Anyone can add a floor top-up and the readiness gate does not wait for it, so it is reported only.
-            findings.add(new Finding(true, "vault " + v + " floor top-up " + (floor == null ? "not made yet; run"
-                    + " gateway deploy" : floor + (l1.transaction(floor).isPresent() ? " is on L1" : " is not on L1"))));
-        }
+        for (int v = 0; v < d.vaults().size(); v++) floor(v, record.transactions().get("floor-" + v));
         return List.copyOf(findings);
+    }
+
+    /**
+     * The reference-script outpoints this verification checked, under their canonical executor keys
+     * ({@code vaults.N.script-ref}, {@code vaults.N.shard-script-ref}): only these are written to a node.
+     */
+    public Map<String, String> checkedReferences() {
+        return Map.copyOf(checkedReferences);
+    }
+
+    /**
+     * Anyone can add a floor top-up and the readiness gate does not wait for it, so it is reported only: ok when the
+     * named transaction made an output {@link Deployment#isFloorOutput} accepts, a note otherwise.
+     */
+    private void floor(int v, String hash) {
+        GatewayDerivation.Vault vault = d.vaults().get(v);
+        boolean made = hash != null && l1.transaction(hash).map(tx -> tx.outputs().stream().anyMatch(output ->
+                Deployment.isFloorOutput(output, vault.address(), d.plan().continuationFloor()))).orElse(false);
+        findings.add(made ? new Finding(true, "vault " + v + " floor top-up " + hash + " pays the continuation floor"
+                + " with the top-up datum") : Finding.note("vault " + v + " floor top-up "
+                + (hash == null ? "not made yet" : hash + " holds no floor output") + "; run gateway deploy"));
     }
 
     public static boolean passed(List<Finding> findings) {
@@ -70,9 +113,53 @@ public final class Verification {
                 + d.anchorSeed() + ")");
         String unit = HEX.formatHex(d.anchor().threadPolicyId()) + HEX.formatHex(d.anchor().threadAssetName());
         String anchorAddress = enterprise(d.anchor().scriptHash());
-        check(tx.get().outputs().stream().anyMatch(output -> output.address().equals(anchorAddress)
-                        && BigInteger.ONE.equals(output.amounts().get(unit))),
-                "anchor bootstrap " + hash + " places the pinned anchor thread token at the anchor validator");
+        Optional<GatewayL1.Output> placed = tx.get().outputs().stream().filter(output ->
+                output.address().equals(anchorAddress) && BigInteger.ONE.equals(output.amounts().get(unit)))
+                .findFirst();
+        check(placed.isPresent(), "anchor bootstrap " + hash + " places the pinned anchor thread token at the"
+                + " anchor validator");
+        placed.ifPresent(output -> findings.add(anchorDatum(hash, output.inlineDatum())));
+    }
+
+    /** D5 step 9: the bootstrap datum names this chain and carries the sealed members and threshold. */
+    private Finding anchorDatum(String hash, String inlineDatum) {
+        String what = "anchor bootstrap " + hash + "'s datum names chain " + d.chain().chainId() + " and its sealed "
+                + sealed.memberKeysHex().size() + " members with threshold " + sealed.threshold();
+        if (inlineDatum == null) return new Finding(false, what + ": it has no inline datum");
+        String chainId;
+        byte[] genesisId;
+        List<String> members;
+        int threshold;
+        try {
+            byte[] cbor = HEX.parseHex(inlineDatum);
+            if (AnchorDatumV2.versionOf(cbor) == AnchorDatumV2.ABI_VERSION) {
+                AnchorDatumV2 datum = AnchorDatumV2.decode(cbor);
+                chainId = datum.chainId();
+                genesisId = datum.chainGenesisId();
+                members = datum.memberKeysHex();
+                threshold = datum.threshold();
+            } else {
+                AnchorDatumV1 datum = AnchorDatumV1.decode(cbor);
+                chainId = datum.chainId();
+                genesisId = datum.chainGenesisId();
+                members = datum.memberKeysHex();
+                threshold = datum.threshold();
+            }
+        } catch (RuntimeException undecodable) {
+            return new Finding(false, what + ": the datum is not an anchor datum");
+        }
+        List<String> sortedMembers = members.stream().map(key -> key.toLowerCase(java.util.Locale.ROOT)).sorted()
+                .toList();
+        if (!chainId.equals(d.chain().chainId())) return new Finding(false, what + ": it names chain " + chainId);
+        if (!java.util.Arrays.equals(genesisId, d.chain().effectiveGenesisId())) {
+            return new Finding(false, what + ": it names genesis " + HEX.formatHex(genesisId) + ", not "
+                    + HEX.formatHex(d.chain().effectiveGenesisId()));
+        }
+        if (!sortedMembers.equals(sealed.memberKeysHex())) {
+            return new Finding(false, what + ": it carries other members (" + sortedMembers.size() + ")");
+        }
+        if (threshold != sealed.threshold()) return new Finding(false, what + ": its threshold is " + threshold);
+        return new Finding(true, what);
     }
 
     private void thread(String hash) {
@@ -157,24 +244,27 @@ public final class Verification {
         String unspendable = Wallets.unspendableAddress(network);
         for (int v = 0; v < d.vaults().size(); v++) {
             GatewayDerivation.Vault vault = d.vaults().get(v);
-            reference(references.get("vaults." + v + ".script-ref"), unspendable, vault.scriptHash(),
+            reference("vaults." + v + ".script-ref", references, unspendable, vault.scriptHash(),
                     "vault " + v + " reference script");
-            reference(references.get("vaults." + v + ".shard-script-ref"), unspendable, vault.shardScriptHash(),
+            reference("vaults." + v + ".shard-script-ref", references, unspendable, vault.shardScriptHash(),
                     "vault " + v + " shard reference script");
         }
     }
 
-    private void reference(String outpoint, String unspendable, byte[] hash, String what) {
-        if (outpoint == null) {
+    private void reference(String key, Map<String, String> references, String unspendable, byte[] hash,
+                           String what) {
+        String outpoint = references.get(key);
+        if (outpoint == null || !outpoint.matches("[0-9a-f]{64}#[0-9]{1,5}")) {
             findings.add(new Finding(false, "the record names no " + what));
             return;
         }
         String[] parts = outpoint.split("#");
         Optional<GatewayL1.Output> output = l1.transaction(parts[0]).flatMap(tx -> tx.outputs().stream()
                 .filter(candidate -> candidate.index() == Integer.parseInt(parts[1])).findFirst());
-        check(output.isPresent() && output.get().address().equals(unspendable)
-                        && HEX.formatHex(hash).equals(output.get().referenceScriptHash()),
-                what + " " + outpoint + " holds the derived script " + HEX.formatHex(hash)
+        boolean ok = output.isPresent() && output.get().address().equals(unspendable)
+                && HEX.formatHex(hash).equals(output.get().referenceScriptHash());
+        if (ok) checkedReferences.put(key, outpoint);
+        check(ok, what + " " + outpoint + " holds the derived script " + HEX.formatHex(hash)
                         + " at the unspendable address");
     }
 

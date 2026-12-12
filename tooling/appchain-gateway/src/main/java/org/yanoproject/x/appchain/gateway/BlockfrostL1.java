@@ -57,8 +57,8 @@ public final class BlockfrostL1 implements GatewayL1 {
         Result<TransactionContent> content = call(() -> backend.getTransactionService().getTransaction(hash));
         if (!content.isSuccessful() || content.getValue() == null || content.getValue().getBlockHeight() == null) {
             if (content.code() != 404 && content.code() != 200 && content.code() != 0) {
-                throw new IllegalStateException("L1 transaction " + hash + " could not be read: "
-                        + content.getResponse());
+                throw new IllegalStateException("L1 transaction " + hash + " could not be read from " + origin()
+                        + ": " + sanitize(content.getResponse()));
             }
             return Optional.empty();
         }
@@ -93,8 +93,8 @@ public final class BlockfrostL1 implements GatewayL1 {
             Result<List<Utxo>> result = call(() -> backend.getUtxoService().getUtxos(address, 100, current));
             if (!result.isSuccessful()) {
                 if (result.code() == 404) break;
-                throw new IllegalStateException("the outputs at " + address + " could not be read: "
-                        + result.getResponse());
+                throw new IllegalStateException("the outputs at " + address + " could not be read from " + origin()
+                        + ": " + sanitize(result.getResponse()));
             }
             List<Utxo> utxos = result.getValue();
             if (utxos == null || utxos.isEmpty()) break;
@@ -113,7 +113,7 @@ public final class BlockfrostL1 implements GatewayL1 {
     @Override
     public String submit(byte[] signed) {
         Result<String> result = call(() -> backend.getTransactionService().submitTransaction(signed));
-        if (!result.isSuccessful()) throw new SubmitRefused(String.valueOf(result.getResponse()));
+        if (!result.isSuccessful()) throw new SubmitRefused(sanitize(String.valueOf(result.getResponse())));
         String hash = result.getValue();
         return hash == null ? "" : hash.replace("\"", "").trim();
     }
@@ -130,11 +130,12 @@ public final class BlockfrostL1 implements GatewayL1 {
             HttpResponse<String> response = http.send(HttpRequest.newBuilder(URI.create(baseUrl + path))
                     .timeout(Duration.ofSeconds(30)).GET().build(), HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
-                throw new IllegalStateException(path + " could not be read: HTTP " + response.statusCode());
+                throw new IllegalStateException(origin() + " /" + path.replaceAll("\\?.*", "") + " could not be read:"
+                        + " HTTP " + response.statusCode());
             }
             return JSON.readTree(response.body());
         } catch (java.io.IOException e) {
-            throw new IllegalStateException("L1 could not be reached: " + e.getMessage(), e);
+            throw new IllegalStateException("L1 " + origin() + " could not be reached: " + sanitize(e.getMessage()));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted", e);
@@ -150,18 +151,44 @@ public final class BlockfrostL1 implements GatewayL1 {
         Result<T> run() throws ApiException;
     }
 
-    private static <T> Result<T> call(Call<T> call) {
+    private <T> Result<T> call(Call<T> call) {
         try {
             return call.run();
         } catch (ApiException unreachable) {
-            throw new IllegalStateException("L1 could not be reached: " + unreachable.getMessage(), unreachable);
+            throw new IllegalStateException("L1 " + origin() + " could not be reached: "
+                    + sanitize(unreachable.getMessage()));
         }
     }
 
-    private static <T> T value(Result<T> result, String what) {
+    private <T> T value(Result<T> result, String what) {
         if (!result.isSuccessful() || result.getValue() == null) {
-            throw new IllegalStateException(what + " could not be read: " + result.getResponse());
+            throw new IllegalStateException(what + " could not be read from " + origin() + ": "
+                    + sanitize(result.getResponse()));
         }
         return result.getValue();
+    }
+
+    /**
+     * The endpoint's origin (scheme, host and port): what error messages name, since a provider URL can carry an
+     * access token in its path or query.
+     */
+    public String origin() {
+        URI uri = URI.create(baseUrl);
+        return uri.getScheme() + "://" + uri.getHost() + (uri.getPort() < 0 ? "" : ":" + uri.getPort());
+    }
+
+    private String sanitize(String message) {
+        if (message == null) return "";
+        String trimmed = baseUrl.substring(0, baseUrl.length() - 1);
+        return message.replace(baseUrl, origin() + "/").replace(trimmed, origin());
+    }
+
+    /** The network magic the endpoint reports ({@code /genesis}), checked before anything is read or signed. */
+    public long networkMagic() {
+        JsonNode genesis = getJson("genesis");
+        if (!genesis.has("network_magic")) {
+            throw new IllegalStateException("L1 " + origin() + " reports no network_magic in /genesis");
+        }
+        return genesis.path("network_magic").asLong();
     }
 }

@@ -253,6 +253,22 @@ class StepRunnerTest {
     }
 
     @Test
+    void aConfirmedJournalEntryOnL1WinsOverALaterHolderOfTheOutputs() {
+        // A6: once a settlement moves the minted outputs, done() names the settlement; the journal keeps the mint.
+        FakeL1 l1 = new FakeL1();
+        Journal journal = Journal.open(directory.resolve("journal.json"));
+        AtomicInteger builds = new AtomicInteger();
+        String mint = runner(l1, journal, mining(l1)).run(mint(l1, "seed#1", builds, 100));
+        StepRunner.Step moved = new StepRunner.Step("mint", () -> Optional.of("settlement"), Optional::empty,
+                () -> {
+                    throw new IllegalStateException("not built");
+                });
+        assertThat(runner(l1, journal, mining(l1)).run(moved)).isEqualTo(mint);
+        assertThat(journal.get("mint").orElseThrow().txHash()).isEqualTo(mint);
+        assertThat(runner(l1, journal, mining(l1)).finished(moved)).isTrue();
+    }
+
+    @Test
     void aJournalHoldsNoKeyAndSurvivesReopening() {
         Journal journal = Journal.open(directory.resolve("j.json"));
         journal.put(new Journal.Entry("seed-transaction", "ab", new byte[]{1, 2}, 7, List.of("x#0"),

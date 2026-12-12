@@ -56,6 +56,78 @@ public final class Deployment {
         return BigInteger.valueOf((bytes + 400L) * 4_310L + 1_000_000L);
     }
 
+    /**
+     * What the deploy step named {@code step} pays from the deployer's free funds, before fees: a reference output's
+     * lovelace or a floor; the mints are paid from their seeds.
+     */
+    public static BigInteger stepCost(String step, GatewayDerivation.Derived d) {
+        int dash = step.lastIndexOf('-');
+        if (step.startsWith("reference-vault-")) {
+            return referenceLovelace(Wallets.plutusBytes(d.programs().vaults().get(index(step, dash)).vault()));
+        }
+        if (step.startsWith("reference-shard-")) {
+            return referenceLovelace(Wallets.plutusBytes(d.programs().vaults().get(index(step, dash)).shard()));
+        }
+        if (step.startsWith("floor-")) return d.plan().continuationFloor();
+        return BigInteger.ZERO;
+    }
+
+    /** A3: what the steps not finished yet pay from the deployer's free funds, before fees. */
+    public static BigInteger outstandingCost(StepRunner runner, List<StepRunner.Step> steps,
+                                             GatewayDerivation.Derived d) {
+        BigInteger total = BigInteger.ZERO;
+        for (StepRunner.Step step : steps) {
+            if (!runner.finished(step)) total = total.add(stepCost(step.name(), d));
+        }
+        return total;
+    }
+
+    private static int index(String step, int dash) {
+        return Integer.parseInt(step.substring(dash + 1));
+    }
+
+    /**
+     * A recorded seed transaction checked against the plan (D9: prepare reuses a seed transaction only when it is this
+     * plan's): outputs 0..n-1 pay the anchor wallet and the deployer the planned seed amounts. Empty when it matches,
+     * otherwise what differs.
+     */
+    public static Optional<String> seedMismatch(GatewayL1.Transaction tx, String anchorWallet, String deployer,
+                                                int seedOutputs) {
+        for (int i = 0; i < seedOutputs; i++) {
+            int index = i;
+            Optional<GatewayL1.Output> output = tx.outputs().stream().filter(o -> o.index() == index).findFirst();
+            String to = i == 0 ? anchorWallet : deployer;
+            BigInteger lovelace = i == 0 ? ANCHOR_SEED : i == 1 ? EXIT_SEED : SHARD_SEED;
+            if (output.isEmpty() || !to.equals(output.get().address())
+                    || !lovelace.equals(output.get().lovelace())) {
+                return Optional.of("seed transaction " + tx.hash() + "'s output " + i + " is not the planned seed"
+                        + " output (" + seedOutputs + " seed outputs for this plan)");
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * D5 step 7 before the first paying deploy step: seed output 0 is still at the anchor wallet, or the pinned anchor
+     * thread is at the derived anchor address. Empty when one holds; otherwise the refusal.
+     */
+    public static Optional<String> anchorSeedGone(GatewayL1 l1, String anchorWallet, Network network,
+                                                  GatewayDerivation.Derived d) {
+        if (l1.unspent(anchorWallet).stream().anyMatch(output -> output.outpoint().equals(d.anchorSeed()))) {
+            return Optional.empty();
+        }
+        String address = com.bloxbean.cardano.client.address.AddressProvider.getEntAddress(
+                com.bloxbean.cardano.client.address.Credential.fromScript(d.anchor().scriptHash()), network)
+                .getAddress();
+        String unit = HEX.formatHex(d.anchor().threadPolicyId()) + HEX.formatHex(d.anchor().threadAssetName());
+        if (l1.unspent(address).stream().anyMatch(output -> output.amounts().containsKey(unit))) {
+            return Optional.empty();
+        }
+        return Optional.of("seed output 0 (" + d.anchorSeed() + ") is no longer at the anchor wallet and the pinned"
+                + " anchor thread is not at " + address + ", so this gateway can never anchor. Nothing was paid; the"
+                + " gateway needs a new ceremony. Nothing was deleted");
+    }
+
     /** What the deployment's reference scripts and floor top-ups cost, before fees. */
     public static BigInteger deployCost(GatewayDerivation.Derived d) {
         BigInteger total = BigInteger.ZERO;
@@ -162,14 +234,23 @@ public final class Deployment {
                 });
     }
 
+    /**
+     * A floor top-up output: at the vault's address, with the top-up datum, holding at least the continuation floor in
+     * lovelace and nothing else. {@link #floor}'s completion and {@code gateway verify} use this one check.
+     */
+    public static boolean isFloorOutput(GatewayL1.Output output, String vaultAddress, BigInteger floor) {
+        return vaultAddress.equals(output.address())
+                && canonical(ConstrPlutusData.of(2).serializeToHex()).equals(canonical(output.inlineDatum()))
+                && output.amounts().keySet().equals(Set.of("lovelace")) && output.lovelace().compareTo(floor) >= 0;
+    }
+
     /** Vault {@code v}'s floor top-up: the continuation floor in lovelace with the top-up datum. */
     public static StepRunner.Step floor(GatewayL1 l1, TxBuilder builder, Wallets.Wallet deployer,
                                         GatewayDerivation.Derived d, int v) {
         GatewayDerivation.Vault vault = d.vaults().get(v);
-        String datum = canonical(ConstrPlutusData.of(2).serializeToHex());
         return new StepRunner.Step("floor-" + v, () -> l1.unspent(vault.address()).stream()
-                .filter(output -> datum.equals(canonical(output.inlineDatum()))).map(GatewayL1.Output::txHash)
-                .findFirst(), Optional::empty, () -> {
+                .filter(output -> isFloorOutput(output, vault.address(), d.plan().continuationFloor()))
+                .map(GatewayL1.Output::txHash).findFirst(), Optional::empty, () -> {
                     Tx tx = new Tx().payToContract(vault.address(), Amount.lovelace(d.plan().continuationFloor()),
                             ConstrPlutusData.of(2)).from(deployer.address());
                     return builder.sign(tx, deployer, l1.tip().slot(), signed -> { });

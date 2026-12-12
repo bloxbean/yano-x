@@ -65,9 +65,29 @@ public final class StepRunner {
         this.listener = listener;
     }
 
+    /**
+     * Whether the step needs nothing more: its confirmed journal entry is on L1, or L1 shows it done. Nothing is
+     * written.
+     */
+    public boolean finished(Step step) {
+        Optional<Journal.Entry> recorded = journal.get(step.name());
+        if (recorded.isPresent() && CONFIRMED.equals(recorded.get().state())
+                && l1.transaction(recorded.get().txHash()).isPresent()) {
+            return true;
+        }
+        return step.done().get().isPresent();
+    }
+
     /** Runs the step to its stability depth; returns the hash of the transaction that did it. */
     public String run(Step step) {
         Optional<Journal.Entry> recorded = journal.get(step.name());
+        // A confirmed entry whose transaction is on L1 names the step's own transaction, which a later holder of its
+        // outputs (a settlement that moved them) does not replace.
+        if (recorded.isPresent() && CONFIRMED.equals(recorded.get().state())
+                && l1.transaction(recorded.get().txHash()).isPresent()) {
+            listener.on(step.name(), "done", recorded.get().txHash());
+            return awaitStable(step.name(), recorded.get().txHash());
+        }
         Optional<String> done = step.done().get();
         if (done.isPresent()) {
             String hash = done.get();

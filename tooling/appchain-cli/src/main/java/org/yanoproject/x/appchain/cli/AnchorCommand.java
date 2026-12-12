@@ -176,6 +176,7 @@ final class AnchorCommand {
             // thread exists and refuses when its read of the anchor address cannot decide, so a rerun submits nothing
             // twice (the seed makes the mint one-shot).
             Anchoring.Lead lead = Anchoring.lead(node, genesis.name(), chain);
+            confirmBootstrap(terminal, genesis.network());
             JsonNode result = bootstrapResult(local, path, deadline);
             String submitted = result.path("txHash").asText("");
             if (!submitted.isEmpty()) {
@@ -253,6 +254,12 @@ final class AnchorCommand {
     }
 
     /** Whether a member observed or wrote an anchor of this chain: its thread exists on L1. */
+    /** I76: the pinned bootstrap pays from the anchor wallet; on mainnet only the typed network name confirms it. */
+    static void confirmBootstrap(Terminal terminal, String network) {
+        GatewayCommand.requireTypedMainnet(terminal, network, "The anchor bootstrap pays its fee and the thread"
+                + " output's ADA from this node's anchor wallet");
+    }
+
     static boolean anchored(JsonNode anchor) {
         return anchor.path("observedAnchorCount").asLong(0) > 0 || anchor.path("lastAnchoredHeight").asLong(0) > 0
                 || anchor.path("anchoredCount").asLong(0) > 0;

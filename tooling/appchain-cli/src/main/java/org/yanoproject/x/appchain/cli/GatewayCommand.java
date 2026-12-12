@@ -104,6 +104,14 @@ final class GatewayCommand {
         Wallets.Wallet anchor = wallet(node, ANCHOR_KEY, network, "anchor");
         BlockfrostL1 l1 = l1(draft.network(), args.value("l1"));
         Journal record = Journal.open(JoinCommand.prepareRecord(node, draft.name(), chain.id()));
+        String recordedOutputs = record.field("seedOutputs").orElse(null);
+        if (record.field("seedTx").isPresent() && !Integer.toString(seedOutputs).equals(recordedOutputs)) {
+            throw CliException.failure("The prepare record " + JoinCommand.prepareRecord(node, draft.name(), chain.id())
+                    + " holds a seed transaction for " + recordedOutputs + " seed outputs; this plan needs "
+                    + seedOutputs + ". Prepare a new draft for the changed plan (nothing was deleted)");
+        }
+        // I74: every seed this node's deployer wallet still holds for any prepared ceremony stays out of selection.
+        Set<String> reserved = reservedSeeds(node);
 
         BigInteger seedCost = Deployment.seedCost(seedOutputs);
         terminal.say("Gateway deployer wallet: " + deployer.address());
@@ -112,29 +120,48 @@ final class GatewayCommand {
         terminal.say("The seed transaction makes " + seedOutputs + " seed outputs (" + ada(seedCost) + " ADA plus the"
                 + " fee); gateway deploy later pays about " + ada(deployEstimate(vaults)) + " ADA for the reference"
                 + " scripts and floor top-ups.");
-        String done = record.field("seedTx").orElse(null);
-        boolean onL1 = done != null && l1.transaction(done).isPresent();
-        if (!onL1) {
+        // D9: a seed transaction already on L1, from the record or from the draft (a lost record), is reused only when
+        // its outputs are this plan's seed outputs.
+        String candidate = record.field("seedTx").orElse(plan.path("seed-tx").asText(null));
+        java.util.Optional<GatewayL1.Transaction> landed = candidate == null || candidate.isBlank()
+                ? java.util.Optional.empty() : l1.transaction(candidate);
+        if (landed.isPresent()) {
+            java.util.Optional<String> mismatch = Deployment.seedMismatch(landed.get(), anchor.address(),
+                    deployer.address(), seedOutputs);
+            if (mismatch.isPresent()) {
+                throw CliException.failure("The recorded seed transaction does not fit this plan: " + mismatch.get()
+                        + ". Prepare a new draft for the changed plan (nothing was deleted)");
+            }
+        } else {
             BigInteger needed = seedCost.add(deployEstimate(vaults));
-            fund(draft.network(), l1, deployer, needed, Set.of(), args);
+            fund(draft.network(), l1, deployer, needed, reserved, args);
         }
         int depth = DevKit.is(draft.network()) || "devnet".equals(draft.network()) ? 2 : 36;
         StepRunner runner = new StepRunner(l1, record, depth, 2000, timeout(args), (step, event, hash) -> {
-            if (StepRunner.PERSISTED.equals(event)) record.field("seedTx", hash);
+            if (StepRunner.PERSISTED.equals(event)) {
+                record.field("seedOutputs", Integer.toString(seedOutputs));
+                record.field("seedTx", hash);
+            }
             listener.on(step, event, hash);
         });
-        TxBuilder builder = new TxBuilder(l1.backend(), Set.of(), ttlSlots(draft.network()));
+        TxBuilder builder = new TxBuilder(l1.backend(), reserved, ttlSlots(draft.network()));
+        StepRunner.Step step = Deployment.seed(l1, builder, deployer, anchor.address(), seedOutputs);
+        if (landed.isPresent()) {
+            String found = landed.get().hash();
+            step = new StepRunner.Step(step.name(), () -> java.util.Optional.of(found), step.conflict(), step.build());
+            record.field("seedOutputs", Integer.toString(seedOutputs));
+        }
         String seedTx;
         try {
-            seedTx = runner.run(Deployment.seed(l1, builder, deployer, anchor.address(), seedOutputs));
+            seedTx = runner.run(step);
         } catch (StepRunner.StepRefused | IllegalStateException | IllegalArgumentException refused) {
             throw CliException.failure("The seed transaction is not done: " + refused.getMessage());
         }
         record.field("seedTx", seedTx);
         ObjectNode updated = ((ObjectNode) plan.deepCopy()).put("seed-tx", seedTx);
         List<Draft.Chain> chains = new ArrayList<>();
-        for (Draft.Chain candidate : draft.chains()) {
-            chains.add(candidate.id().equals(chain.id()) ? candidate.withGateway(updated) : candidate);
+        for (Draft.Chain other : draft.chains()) {
+            chains.add(other.id().equals(chain.id()) ? other.withGateway(updated) : other);
         }
         NodeDir.write(draftFile, new Draft(draft.name(), draft.invite(), draft.network(), draft.operators(),
                 draft.threshold(), draft.membership(), draft.sequencing(), chains).toYaml());
@@ -163,18 +190,37 @@ final class GatewayCommand {
         }
         Wallets.Wallet deployer = wallet(node, DEPLOYER_KEY, network, "gateway deployer");
         BlockfrostL1 l1 = l1(genesis.network(), args.value("l1"));
-        Set<String> seeds = Deployment.seeds(derived);
-        terminal.say("Deploying " + genesis.name() + "/" + chain.id() + "'s gateway from " + deployer.address()
-                + ": the exit-mode thread, " + derived.vaults().size() + " shard set(s), the reference scripts and"
-                + " the floor top-ups (about " + ada(Deployment.deployCost(derived)) + " ADA plus fees)");
-        fund(genesis.network(), l1, deployer, Deployment.deployCost(derived), seeds, args);
+        Set<String> seeds = new java.util.LinkedHashSet<>(Deployment.seeds(derived));
+        seeds.addAll(reservedSeeds(node));
         Journal journal = Journal.open(node.path("gateway", genesis.name(), chain.id() + ".journal.json"));
         int depth = Integer.parseInt(chain.settings().getOrDefault("l1.stability-depth", "2"));
         StepRunner runner = new StepRunner(l1, journal, depth, 2000, timeout(args), listener);
         TxBuilder builder = new TxBuilder(l1.backend(), seeds, ttlSlots(genesis.network()));
+        List<StepRunner.Step> steps = Deployment.steps(l1, l1.backend(), builder, deployer, network, derived);
+        // A3: only the steps not done yet are paid for; with none left there is nothing to fund or confirm.
+        BigInteger outstanding = Deployment.outstandingCost(runner, steps, derived);
+        boolean pending = steps.stream().anyMatch(step -> !runner.finished(step));
+        if (pending) {
+            // A4: no paying step runs for a gateway that can never anchor.
+            Path anchorKey = node.path("secrets", ANCHOR_KEY);
+            if (!Files.isRegularFile(anchorKey)) {
+                throw CliException.failure("This node has no anchor wallet (" + anchorKey + "), which holds seed"
+                        + " output 0; the node that ran gateway prepare deploys");
+            }
+            String anchorWallet = Wallets.wallet(NodeDir.read(anchorKey).strip(), network).address();
+            java.util.Optional<String> gone = Deployment.anchorSeedGone(l1, anchorWallet, network, derived);
+            if (gone.isPresent()) throw CliException.failure("The gateway is not deployed: " + gone.get());
+            terminal.say("Deploying " + genesis.name() + "/" + chain.id() + "'s gateway from " + deployer.address()
+                    + ": the exit-mode thread, " + derived.vaults().size() + " shard set(s), the reference scripts"
+                    + " and the floor top-ups (about " + ada(outstanding) + " ADA plus fees still to pay)");
+            fund(genesis.network(), l1, deployer, outstanding, seeds, args);
+        } else {
+            terminal.say("Every step of " + genesis.name() + "/" + chain.id() + "'s gateway is done on L1; nothing"
+                    + " is paid");
+        }
         Map<String, String> transactions = new LinkedHashMap<>();
         try {
-            for (StepRunner.Step step : Deployment.steps(l1, l1.backend(), builder, deployer, network, derived)) {
+            for (StepRunner.Step step : steps) {
                 transactions.put(step.name(), runner.run(step));
             }
         } catch (StepRunner.StepRefused | IllegalStateException | IllegalArgumentException refused) {
@@ -225,15 +271,20 @@ final class GatewayCommand {
         // D5: verify reads L1 through the operator's own node.
         String url = args.value("l1") != null ? args.value("l1")
                 : NodeClient.local(node).base() + "/api/v1/";
-        GatewayL1 l1 = new BlockfrostL1(url);
+        BlockfrostL1 l1 = new BlockfrostL1(url);
+        Verification verification = new Verification(l1, derived, network, new Verification.AnchorSet(
+                genesis.members().stream().map(SealedApp.Member::publicKey).toList(), genesis.threshold()));
         List<Verification.Finding> findings;
         try {
-            findings = new Verification(l1, derived, network).verify(record);
+            findings = verification.verify(record);
+        } catch (IllegalArgumentException unsupported) {
+            throw CliException.failure(unsupported.getMessage());
         } catch (IllegalStateException unreachable) {
-            throw CliException.failure("Cannot verify through " + url + ": " + unreachable.getMessage()
+            throw CliException.failure("Cannot verify through " + l1.origin() + ": " + unreachable.getMessage()
                     + "; start this node first");
         }
-        findings.forEach(finding -> terminal.say("  " + (finding.ok() ? "ok    " : "FAILED") + "  " + finding.text()));
+        findings.forEach(finding -> terminal.say("  " + (finding.note() ? "note  " : finding.ok() ? "ok    "
+                : "FAILED") + "  " + finding.text()));
         if (!Verification.passed(findings)) {
             throw CliException.failure("The deployment does not match the sealed gateway. Do not use its vaults; the"
                     + " readiness gate keeps them closed. If a seed was spent by another transaction, the gateway"
@@ -241,11 +292,8 @@ final class GatewayCommand {
         }
         terminal.ok("The bootstrap transactions match the sealed gateway");
         waitReady(node, chain, derived, timeout(args));
-        Map<String, String> refs = new java.util.TreeMap<>();
-        record.references().forEach((key, value) -> {
-            if (key.endsWith("script-ref")) refs.put(key, value);
-        });
-        GatewayNode.store(node, genesis.name(), chain.id(), refs);
+        // Only the canonical keys and outpoints this verification checked reach the node's configuration.
+        GatewayNode.store(node, genesis.name(), chain.id(), new java.util.TreeMap<>(verification.checkedReferences()));
         NodeConfig.write(node, node.joined());
         terminal.ok("Wrote the reference-script outpoints into this node's configuration");
         terminal.next("restart this node for its settlement executor to use them:  yano.sh appchain stop  then"
@@ -261,22 +309,48 @@ final class GatewayCommand {
         long deadline = System.currentTimeMillis() + timeoutMillis;
         terminal.say("Waiting for the ledger's readiness gate (the anchor advance after the bootstrap, the shard"
                 + " bootstrap and the exit-mode thread placement) …");
+        String unmet = "no answer from payments/info";
         while (true) {
             JsonNode info = client.get(path).orElse(null);
             if (info != null) {
-                String text = info.toString();
-                boolean all = derived.vaults().stream().allMatch(vault -> text.contains(vault.address()));
-                if (all) {
+                if (ready(info, derived)) {
                     terminal.ok("Every vault is ready on this node's ledger");
                     return;
                 }
+                unmet = info.path("gateway").path("unmet").toString();
             }
             if (System.currentTimeMillis() > deadline) {
-                throw CliException.notReady("The gateway is not ready on this node yet (payments/info lists no vault"
-                        + " address); run gateway verify again later");
+                throw CliException.notReady("The gateway is not ready on this node yet (unmet: " + unmet + "); run"
+                        + " gateway verify again later");
             }
             Devnet.sleep(5000);
         }
+    }
+
+    /**
+     * ADR-072 D6: the ledger reports the gateway ready, and lists every derived vault as ready at its derived address
+     * (an unready vault's address is not offered).
+     */
+    static boolean ready(JsonNode info, GatewayDerivation.Derived derived) {
+        Map<String, String> expected = new LinkedHashMap<>();
+        derived.vaults().forEach(vault -> expected.put(vault.vaultId().hex(), vault.address()));
+        return ready(info, expected);
+    }
+
+    /** {@link #ready(JsonNode, GatewayDerivation.Derived)} for the vault addresses by vault id. */
+    static boolean ready(JsonNode info, Map<String, String> addressesByVaultId) {
+        if (!info.path("gateway").path("ready").asBoolean(false)) return false;
+        for (Map.Entry<String, String> vault : addressesByVaultId.entrySet()) {
+            boolean listed = false;
+            for (JsonNode entry : info.path("vaults")) {
+                if (vault.getKey().equals(entry.path("vaultId").asText()) && entry.path("ready").asBoolean(false)
+                        && vault.getValue().equals(entry.path("address").asText())) {
+                    listed = true;
+                }
+            }
+            if (!listed) return false;
+        }
+        return true;
     }
 
     // ------------------------------------------------------------------ shared
@@ -311,7 +385,7 @@ final class GatewayCommand {
         return planned.getFirst();
     }
 
-    private static long magic(String network) {
+    static long magic(String network) {
         return DevKit.networkMagic(network).orElseThrow(() -> CliException.failure("A gateway runs on devkit,"
                 + " preview, preprod or mainnet, not " + network));
     }
@@ -321,10 +395,66 @@ final class GatewayCommand {
     }
 
     private static BlockfrostL1 l1(String network, String override) {
-        if (override != null) return new BlockfrostL1(override);
-        if (DevKit.is(network)) return new BlockfrostL1(DevKit.info().storeUrl());
-        throw CliException.failure("Name a Blockfrost-compatible L1 API for " + network + " with --l1 <url> (the lead's"
-                + " own Yano node, or a provider)");
+        BlockfrostL1 l1;
+        if (override != null) {
+            l1 = new BlockfrostL1(override);
+        } else if (DevKit.is(network)) {
+            l1 = new BlockfrostL1(DevKit.info().storeUrl());
+        } else {
+            throw CliException.failure("Name a Blockfrost-compatible L1 API for " + network + " with --l1 <url> (the"
+                    + " lead's own Yano node, or a provider)");
+        }
+        requireNetwork(l1, network);
+        return l1;
+    }
+
+    /** #4: the L1 endpoint is on the application's network before anything is read, signed or paid. */
+    static void requireNetwork(BlockfrostL1 l1, String network) {
+        long expected = magic(network);
+        long reported;
+        try {
+            reported = l1.networkMagic();
+        } catch (IllegalStateException unreadable) {
+            throw CliException.failure("Cannot tell which network " + l1.origin() + " serves: "
+                    + unreadable.getMessage());
+        }
+        if (reported != expected) {
+            throw CliException.failure("The L1 API " + l1.origin() + " serves network magic " + reported + ", but the"
+                    + " application runs on " + network + " (magic " + expected + "); nothing was read or signed");
+        }
+    }
+
+    /** I74: the seed outputs 1..n-1 of every seed transaction this node prepared (its deployer wallet holds them). */
+    static Set<String> reservedSeeds(NodeDir node) throws IOException {
+        Set<String> reserved = new java.util.TreeSet<>();
+        Path root = node.path("gateway");
+        if (!Files.isDirectory(root)) return reserved;
+        try (var files = Files.walk(root, 2)) {
+            for (Path file : files.filter(path -> path.getFileName().toString().endsWith(".prepare.json")).toList()) {
+                Journal record = Journal.open(file);
+                String seedTx = record.field("seedTx").orElse(null);
+                String outputs = record.field("seedOutputs").orElse(null);
+                if (seedTx == null) continue;
+                if (outputs == null) {
+                    throw CliException.failure("The prepare record " + file + " names seed transaction " + seedTx
+                            + " without its seed output count; prepare that chain again");
+                }
+                for (int i = 1; i < Integer.parseInt(outputs); i++) reserved.add(seedTx + "#" + i);
+            }
+        }
+        return reserved;
+    }
+
+    /**
+     * I76: a payment on mainnet needs the operator to type the network's name, which {@code --yes} never implies.
+     * Every paying command calls this before it pays on mainnet.
+     */
+    static void requireTypedMainnet(Terminal terminal, String network, String what) {
+        if (!"mainnet".equals(network)) return;
+        String typed = terminal.ask(what + " on Cardano mainnet. Type mainnet to continue", "", null);
+        if (!"mainnet".equals(typed == null ? "" : typed.strip())) {
+            throw CliException.failure("Not confirmed; nothing was paid");
+        }
     }
 
     /**
@@ -364,16 +494,12 @@ final class GatewayCommand {
                 long ada = needed.add(headroom).subtract(have).divide(BigInteger.valueOf(1_000_000)).longValue() + 1;
                 DevKit.fund(deployer.address(), ada);
                 terminal.ok("Funded the deployer with " + ada + " test ADA from DevKit's faucet");
-                awaitBalance(l1, deployer, needed, seeds);
+                awaitBalance(l1, deployer, needed, seeds, timeout(args));
             }
             return;
         }
         if ("mainnet".equals(network)) {
-            String typed = terminal.ask("This pays about " + ada(needed) + " ADA plus fees on Cardano mainnet. Type"
-                    + " mainnet to continue", "", null);
-            if (!"mainnet".equals(typed == null ? "" : typed.strip())) {
-                throw CliException.failure("Not confirmed; nothing was paid");
-            }
+            requireTypedMainnet(terminal, network, "This pays about " + ada(needed) + " ADA plus fees");
         } else if (!args.flag("yes") && !terminal.confirm("This pays about " + ada(needed) + " ADA plus fees on "
                 + network + ". Continue?", false)) {
             throw CliException.failure("Not confirmed; nothing was paid");
@@ -381,12 +507,13 @@ final class GatewayCommand {
         if (have.compareTo(needed) < 0) {
             terminal.say("Send at least " + ada(needed.add(headroom).subtract(have)) + " ADA to " + deployer.address()
                     + "; this command continues once it arrives.");
-            awaitBalance(l1, deployer, needed, seeds);
+            awaitBalance(l1, deployer, needed, seeds, timeout(args));
         }
     }
 
-    private void awaitBalance(GatewayL1 l1, Wallets.Wallet deployer, BigInteger needed, Set<String> seeds) {
-        long deadline = System.currentTimeMillis() + 900_000;
+    private void awaitBalance(GatewayL1 l1, Wallets.Wallet deployer, BigInteger needed, Set<String> seeds,
+                              long timeoutMillis) {
+        long deadline = System.currentTimeMillis() + timeoutMillis;
         while (true) {
             BigInteger have = l1.unspent(deployer.address()).stream()
                     .filter(output -> !seeds.contains(output.outpoint()))

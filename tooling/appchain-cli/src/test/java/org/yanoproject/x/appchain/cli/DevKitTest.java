@@ -61,4 +61,22 @@ class DevKitTest {
         assertThat(AnchorCommand.anchored(((com.fasterxml.jackson.databind.node.ObjectNode) pinned.deepCopy())
                 .put("lastAnchoredHeight", 7))).isTrue();
     }
+
+    @Test
+    void verifyWaitsForTheLedgersReadinessNotForAListedAddress() throws Exception {
+        com.fasterxml.jackson.databind.ObjectMapper json = new com.fasterxml.jackson.databind.ObjectMapper();
+        Map<String, String> expected = Map.of("aa", "addr_vault");
+        JsonNode listedButUnready = json.readTree("{\"gateway\": {\"ready\": false}, \"vaults\": [{\"vaultId\":"
+                + " \"aa\", \"ready\": false, \"address\": \"addr_vault\"}]}");
+        assertThat(GatewayCommand.ready(listedButUnready, expected)).isFalse();
+        JsonNode gatewayNotReady = json.readTree("{\"gateway\": {\"ready\": false}, \"vaults\": [{\"vaultId\":"
+                + " \"aa\", \"ready\": true, \"address\": \"addr_vault\"}]}");
+        assertThat(GatewayCommand.ready(gatewayNotReady, expected)).isFalse();
+        JsonNode otherAddress = json.readTree("{\"gateway\": {\"ready\": true}, \"vaults\": [{\"vaultId\":"
+                + " \"aa\", \"ready\": true, \"address\": \"addr_other\"}]}");
+        assertThat(GatewayCommand.ready(otherAddress, expected)).isFalse();
+        JsonNode ready = json.readTree("{\"gateway\": {\"ready\": true}, \"vaults\": [{\"vaultId\":"
+                + " \"aa\", \"ready\": true, \"address\": \"addr_vault\"}]}");
+        assertThat(GatewayCommand.ready(ready, expected)).isTrue();
+    }
 }
