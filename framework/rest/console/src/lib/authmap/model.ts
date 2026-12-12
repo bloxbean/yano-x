@@ -81,8 +81,7 @@ export function assertAuthMapEnvelope(
 ): void {
   const identity = envelope.chainId === chainId
     && envelope.stateMachineId === AUTHMAP_STATE_MACHINE_ID
-    && Number.isSafeInteger(envelope.committedHeight) && envelope.committedHeight >= 0
-    && isHex(envelope.stateRoot);
+    && hasCommittedState(envelope);
   const level = mapRoute
     ? envelope.apiVersion === AUTHMAP_API_VERSION
       && envelope.verificationLevel === AUTHENTICATED_RECORD
@@ -92,11 +91,18 @@ export function assertAuthMapEnvelope(
   }
 }
 
+/** The response's committed height and state root are well formed. */
+function hasCommittedState(envelope: AuthMapEnvelope<unknown>): boolean {
+  return Number.isSafeInteger(envelope.committedHeight) && envelope.committedHeight >= 0
+    && isHex(envelope.stateRoot);
+}
+
 /**
  * Identity gate for outcome-record routes (ADR-071): receipts and direct
  * consumptions are outcome records of the map, and a role command result is
  * an outcome record of its owning component (`source`). Each is served with
- * its composed proof rather than a state proof key.
+ * its composed proof rather than a state proof key, whose state height and
+ * root are the response's committed height and root.
  */
 export function assertOutcomeEnvelope(
   envelope: AuthMapEnvelope<unknown>, chainId: string, lookupKey: string,
@@ -108,7 +114,10 @@ export function assertOutcomeEnvelope(
     || envelope.verificationLevel !== OUTCOME_RECORD
     || envelope.source !== source
     || !isHex(envelope.lookupKey) || envelope.lookupKey !== lookupKey.toLowerCase()
+    || !hasCommittedState(envelope)
     || !envelope.outcomeProof
+    || envelope.outcomeProof.stateHeight !== envelope.committedHeight
+    || envelope.outcomeProof.stateRootHex !== envelope.stateRoot
     || envelope.proofKey !== undefined) {
     throw new Error('Outcome-record response identity does not match the selected chain and lookup key');
   }

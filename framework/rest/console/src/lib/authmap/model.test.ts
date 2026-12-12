@@ -140,6 +140,18 @@ describe('authenticated-map envelope identity gates', () => {
     expect(() => assertOutcomeEnvelope({ ...outcome, verificationLevel: 'authenticated-record' },
       'map-chain', key)).toThrow();
     expect(() => assertOutcomeEnvelope(envelope, 'map-chain', key)).toThrow();
+    // The committed height and root are well formed, and the proof was composed under exactly them.
+    const proof = outcome.outcomeProof!;
+    expect(() => assertOutcomeEnvelope({ ...outcome, committedHeight: -1,
+      outcomeProof: { ...proof, stateHeight: -1 } }, 'map-chain', key)).toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, stateRoot: 'zz',
+      outcomeProof: { ...proof, stateRootHex: 'zz' } }, 'map-chain', key)).toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, outcomeProof: {} as typeof proof }, 'map-chain', key))
+      .toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, outcomeProof: { ...proof, stateHeight: 6 } },
+      'map-chain', key)).toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, outcomeProof: { ...proof, stateRootHex: 'bb'.repeat(32) } },
+      'map-chain', key)).toThrow();
   });
 
   it('derives the outcome lookup keys the map emits', () => {
