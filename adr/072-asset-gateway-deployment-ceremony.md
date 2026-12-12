@@ -1,6 +1,6 @@
 # ADR-072 — Deploying the asset gateway with the app-ledger ceremony
 
-- **Status:** Accepted (2026-12-12, by the maintainer). Proposed (2026-12-12, r4). Design only; no implementation. r2 answers the review of r1
+- **Status:** Accepted (2026-12-12, by the maintainer); amended in r5 by what M1 settled (§16). Proposed (2026-12-12, r4). Design only; no implementation. r2 answers the review of r1
   (`d5049bb0f`), r3 the re-review of r2 (`5d9379861`) and r4 the check of r3 (`181a54fc3`), by Fable
   and Codex as triaged by Fable
   (revision history).
@@ -292,7 +292,8 @@ chains:
 - The deployer is the lead (Q4). The plan's other script parameters (continuation floor, batch caps,
   exit-delay bounds, mint window, anchor validity window) default to the profile's values, as
   `GatewayDevnet.derive` uses them; a plan may set them within the scripts' bounds. `seal` adds the
-  derivation digest of its own distribution.
+  derivation digest of its own distribution. (*r5*: in M1 the batch caps, the exit-delay bounds, the
+  mint window and the open vault's lane status are fixed by the derivation version; §16 A1.)
 - **One seed transaction.** `gateway prepare` builds one transaction whose outputs are the seeds, in
   a fixed role order: output 0, the anchor thread, paid to the lead's anchor wallet; output 1, the
   exit-mode thread; then one shard seed per dedicated vault in vault order; then the open vault's
@@ -327,7 +328,8 @@ chains:
   - `machines.asset-payments.*`: `domain.*`, `vaults.N.*`, `open-vault.*`, `forced.*`, observer ids;
   - `observers.<id>.*` of `asset-vault-deposit-v1`, `asset-vault-payout-v1`, `asset-anchor-v1`,
     `asset-shard-bootstrap-v1`, `asset-exit-mode-v1` and `asset-forced-withdrawal-v1`;
-  - `anchor.mode = script` and `anchor-profile.pinned.*`;
+  - `anchor-profile.version` and `anchor-profile.pinned.*` (*r5*: `anchor.mode` is a sealed input
+    that the plan requires to be `script`, not a derived key; §16 A1);
   - the executor's non-secret pins as node-local settings (`effects.executors.asset-settlement.*`
     without `owner`, fee wallets or other keys, which `gateway role` sets, D5).
 
@@ -570,8 +572,8 @@ Exits keep needing proofs at the latest L1-stable anchor height (059-D8b), which
 | M0 | Nothing but the base for M1, M3 and M4 | This ADR accepted; ADR-071 M5 merged into the payments stack | The branch for M1 is cut from that merge |
 | M1 | `GatewayDerivation` (D3) in #193's order with the derivation digest; the plan format (D2); the shared settings-only `Effective`; seal's catalog contribution, the genesis-id rule, I67 and the set comparison; `join`'s re-derivation and the lead's `seed-tx` check; the node-start check | M0 | T1–T4; `test`, `verifyArtifactInventory`, `verifyJvmOnlyBuild`; I66–I70, I77 |
 | M2 | D6, in the readiness-gates PR: the gate for dedicated and open vaults (direct credit and held-deposit claims), the exit-thread placement fact, the reason codes and recovery vectors, the omission of unready addresses from `payments/info` | #193 merged; independent of M0 and ADR-071 | T5, T6's validator-boundary cases, T12; I71 |
-| M3 | `network: devkit` (D7); `gateway prepare`, `deploy`, `verify` (with its diagnostics), `role`, `manifest` (D5); optional reference outpoints in `AssetSettlementSettings`; `anchor` with the pinned identity and the forced-inbox scan rule; the journal (D9); D8's `gateway` section, node-local deposit rule and `payments/deployment` | M1, M2 | T6's DevKit cases, T7–T9; T10 without the exit soak; I73–I76 |
-| M4 | Payments client and exit app (D8); docs: `payments-chain.md` describes the ceremony; QA harness on the ceremony (D10); release-QA test `appchain-payments-gateway` | M3 | T10 in full (T11's soak run once), T13, T14; smoke of the built ZIP |
+| M3 | §16 A1's M3 items; `network: devkit` (D7); `gateway prepare`, `deploy`, `verify` (with its diagnostics), `role`, `manifest` (D5); optional reference outpoints in `AssetSettlementSettings`; `anchor` with the pinned identity and the forced-inbox scan rule; the journal (D9); D8's `gateway` section, node-local deposit rule and `payments/deployment` | M1, M2 | T6's DevKit cases, T7–T9; T10 without the exit soak; I73–I76 |
+| M4 | §16 A1's M4 item; payments client and exit app (D8); docs: `payments-chain.md` describes the ceremony; QA harness on the ceremony (D10); release-QA test `appchain-payments-gateway` | M3 | T10 in full (T11's soak run once), T13, T14; smoke of the built ZIP |
 | M5 | The preview/preprod rehearsal runbook and the mainnet gates (design; running them needs the maintainer's authorization) | M4 | Runbook reviewed |
 
 ## 9. Verification and test plan
@@ -730,6 +732,40 @@ All resolved in r2 by the maintainer's triage.
   a pre-ready uncredited dedicated-vault deposit leaves through exit mode.
 - DevKit cannot advance time, which keeps exit-mode drills on the private time-advanced L1 (T11).
 
+## 16. Amendments
+
+### A1 (r5). What the M1 implementation settled
+
+M1 (PR #208) settled these points. The decisions and invariants above are unchanged except where a
+point names them.
+
+- **The anchor mode is a sealed input.** `anchor.mode` is not in a derived namespace. The plan
+  requires it to be `script`: seal refuses a gateway chain whose anchor block names another mode, and
+  a gateway chain without an anchor block is sealed with `script`. The derivation pins the anchor
+  identity under `anchor-profile.pinned.*` and sets `anchor-profile.version`. The runtime forwards
+  `anchor.mode` only to a node that anchors, so the node-start comparison (D4) reads it on no node.
+- **Parameters fixed by the derivation version.** In M1 the plan selects the seed transaction, the
+  shard backend, the dedicated vaults, the open vault (backend, continuation floor, lanes), the
+  escape-hatch timings, the exit delay and the continuation floor. The settle and exit batch caps, the
+  exit-delay bounds, the forced-inbox mint window and the open vault's lane status are fixed by the
+  derivation version and covered by its derivation digest. Making them selectable within the scripts'
+  bounds, as D2 allows, is a follow-up that changes the plan format and the derivation version.
+- **Networks and chain kinds.** A plan is sealed on preview, preprod or mainnet in M1; `devkit`
+  comes with M3 (D7). A plan is sealed on a standalone `asset-payments` chain only (Q7), and not with
+  authenticated snapshots, whose identity profile depends on the constructed machine.
+- **Join.** `join` recomputes `G_cfg` from the invite, the chain id and the sealed settings without
+  the derived namespaces, and refuses a different sealed genesis id. It refuses a plan in a chain's
+  node-local settings and, for a planned chain, any node-local key in a derived namespace.
+- **M3 entry items.**
+  - The executor's non-secret pins (D3) are written by seal as node-local settings and compared at
+    `join` and at node start. M1 derives them but does not write them.
+  - The prepare record is the file `<node-dir>/gateway/<application>/<chain>.prepare.json`, whose
+    `seedTx` the lead's `join` compares with the sealed `seed-tx`. `gateway prepare` writes it.
+  - T4 runs on a started node and reads `GET …/state/identity`. M1 checks the constructed runtime's
+    state identity.
+- **M4 item.** A payments chain sealed without a plan does not accept hand-entered gateway values
+  (§7): seal refuses keys in the derived namespaces when the chain has no plan.
+
 ## Revision history
 
 - **r1** (2026-12-11): initial proposal.
@@ -790,3 +826,12 @@ All resolved in r2 by the maintainer's triage.
   - T6: M2 rejects a token name inconsistent with its actual carrier; on DevKit a self-consistent mint
     for another vault lands on L1 and is refused against the sealed deployment by the D6 gate and
     `gateway verify` (M3); the shard script cannot pin the vault hash, which derives from it.
+- **r5** (2026-12-12; records what the M1 implementation, PR #208, settled, after its review round 1
+  by Fable with Codex's findings triaged):
+  - §16 A1: `anchor.mode` is a sealed input required to be `script`, not a derived key (D3's expansion
+    list updated).
+  - §16 A1, D2: the batch caps, the exit-delay bounds, the mint window and the open vault's lane
+    status are fixed by the derivation version in M1; selectable values are a follow-up.
+  - §16 A1: `join` recomputes `G_cfg` and keeps plans and derived keys out of node-local settings.
+  - §8: M3 gains the executor pins written and compared at `join` and start, the prepare-record file
+    name and T4 on a started node; M4 gains the refusal of hand-entered gateway values without a plan.
