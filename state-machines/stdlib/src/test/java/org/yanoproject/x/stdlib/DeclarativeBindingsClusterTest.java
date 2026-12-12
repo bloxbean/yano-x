@@ -239,14 +239,13 @@ class DeclarativeBindingsClusterTest {
         assertThat(located.status()).isEqualTo(OutcomeProofLookup.Status.AVAILABLE);
         long recordHeight = OutcomeRecordV1.decode(located.proof().record()).height();
         byte[] entryKey = FinalizedBlockMessageRootIndex.blockKey(recordHeight);
-        verifyCertifiedProof(node, entryKey, members, chain);
-        var snapshot = node.stateProofEnvelope(entryKey).orElseThrow().proof().snapshot();
+        VerifiedRoot root = verifyCertifiedProof(node, entryKey, members, chain);
         var lookup = node.outcomeProof(BindingReceiptV1.OUTCOME_SOURCE, lookupKey, OptionalLong.empty(),
-                OptionalInt.empty(), snapshot.height());
+                OptionalInt.empty(), root.height());
         assertThat(lookup.status()).isEqualTo(OutcomeProofLookup.Status.AVAILABLE);
         var verified = OutcomeProofVerifier.verifyFor(lookup.proof(),
-                OutcomeProofVerifier.Expected.of(BindingReceiptV1.OUTCOME_SOURCE, lookupKey), snapshot.stateRoot(),
-                snapshot.identity().profile().id());
+                OutcomeProofVerifier.Expected.of(BindingReceiptV1.OUTCOME_SOURCE, lookupKey), root.stateRoot(),
+                root.profileId());
         assertThat(verified.valid()).as(verified.reason()).isTrue();
         return verified.record().orElseThrow().body();
     }
@@ -348,7 +347,11 @@ class DeclarativeBindingsClusterTest {
         verifyCertifiedProof(node, key, members, CHAIN);
     }
 
-    static void verifyCertifiedProof(AppChainSubsystem node, byte[] key, Set<String> members, String chain) {
+    /** A certified state root: the height, root and commitment profile a certified proof verified under. */
+    record VerifiedRoot(long height, byte[] stateRoot, String profileId) { }
+
+    /** Verifies a key's certified proof and returns the height, root and profile it verified under. */
+    static VerifiedRoot verifyCertifiedProof(AppChainSubsystem node, byte[] key, Set<String> members, String chain) {
         var envelope = node.stateProofEnvelope(key).orElseThrow();
         var nativeProof = envelope.proof();
         var snapshot = nativeProof.snapshot();
@@ -375,6 +378,7 @@ class DeclarativeBindingsClusterTest {
         var wrong = new ProofVerifier.FinalityTrustContext(chain, metadata.id(), hex(identity.genesisId()),
                 members, THRESHOLD, hex(seed(100)));
         assertThat(ProofVerifier.verifyCertified(proof, wrong)).isFalse();
+        return new VerifiedRoot(proof.committedHeight(), HexFormat.of().parseHex(proof.stateRootHex()), proof.profile());
     }
 
     private static long auditCount(AppChainSubsystem node, byte[] key) {

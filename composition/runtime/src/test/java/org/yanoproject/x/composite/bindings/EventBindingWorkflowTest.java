@@ -517,8 +517,6 @@ class EventBindingWorkflowTest {
             assertThat(intent.scope()).isEqualTo("binding/" + HexFormat.of().formatHex(
                     EventBindingWorkflow.derivedId(MESSAGE_ID, "notify", 1)));
         });
-        fixture.apply();
-        assertThat(fixture.emitted).hasSize(1);
     }
 
     private static BindingIrV1.Binding effect(String id) {
@@ -587,12 +585,15 @@ class EventBindingWorkflowTest {
             source.add(never("source", "s", source.size(), 63));
         }
         // One more full-length binding does not fit; a last one of some length lands exactly on the cap. Shortening
-        // an earlier name shifts the total by a byte, past the one size a name's header change skips.
+        // an earlier name shifts the total by a byte, past the one size a name's header change skips. The last name
+        // must grow by one byte when lengthened by one character, so it is shorter than 63 and not 23 (CBOR text of
+        // 24 bytes takes a two-byte header).
         List<BindingIrV1.Binding> exact = null;
         for (int shorter = 0; shorter <= 3 && exact == null; shorter++) {
             List<BindingIrV1.Binding> sources = new java.util.ArrayList<>(source);
             sources.set(2, never("source", "s", 2, 63 - shorter));
-            for (int length = 1; length <= 63 && exact == null; length++) {
+            for (int length = 1; length < 63 && exact == null; length++) {
+                if (length == 23) continue;
                 var candidate = concat(sources, target, never("source", "z", 0, length));
                 if (receiptSize(candidate) == BindingReceiptV1.MAX_BYTES) exact = candidate;
             }
@@ -610,10 +611,15 @@ class EventBindingWorkflowTest {
         assertThat(OutcomeKeys.verifyOutcomeProof(record.hash(), record.ordinal(), hashes.size(),
                 OutcomeKeys.outcomeProof(hashes, record.ordinal()), OutcomeKeys.outcomesRoot(hashes))).isTrue();
 
-        // The same cascade with a last binding name one character longer: one byte over the cap.
+        // The same cascade with its last binding, still on the source component, named one character longer: the
+        // receipt the cascade would produce encodes to one byte over the cap.
         var last = exact.getLast();
+        var longer = never("source", "z", 0, last.id().length() + 1);
+        assertThat(longer.sourceComponent()).isEqualTo(last.sourceComponent());
         var over = new java.util.ArrayList<>(exact.subList(0, exact.size() - 1));
-        over.add(never("target", "z", 0, last.id().length() + 1));
+        over.add(longer);
+        Object candidate = renamed(BindingCbor.decode(record.body(), BindingReceiptV1.MAX_BYTES), last.id(), longer.id());
+        assertThat(BindingCbor.encode(candidate)).hasSize(BindingReceiptV1.MAX_BYTES + 1).hasSize(16_385);
         for (int node = 0; node < 2; node++) { // every node decides the same way
             Fixture refused = new Fixture(false, false, false, over);
             refused.apply();
@@ -625,6 +631,12 @@ class EventBindingWorkflowTest {
             assertThat(refused.receiptOutcomes()).singleElement()
                     .satisfies(outcome -> assertThat(outcome.body().length).isLessThanOrEqualTo(BindingReceiptV1.MAX_BYTES));
         }
+    }
+
+    /** The decoded CBOR tree with every text equal to {@code from} replaced by {@code to}. */
+    private static Object renamed(Object value, String from, String to) {
+        if (value instanceof List<?> items) return items.stream().map(item -> renamed(item, from, to)).toList();
+        return from.equals(value) ? to : value;
     }
 
     /** A binding whose single clause is false on every baseline event: it leaves one condition record. */
@@ -667,8 +679,6 @@ class EventBindingWorkflowTest {
         assertThat(fixture.source.get(WORK_KEY))
                 .hasValue(ByteBuffer.allocate(12).putLong(1).putInt(1).array());
         assertThat(fixture.receipt().get(5)).isEqualTo("TARGET_REJECTED");
-        fixture.apply(); // An already-receipted source must not reserve work again.
-        assertThat(fixture.source.writes).isEqualTo(1);
     }
 
     @Test

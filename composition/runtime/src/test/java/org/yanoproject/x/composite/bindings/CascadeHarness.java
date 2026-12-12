@@ -93,10 +93,15 @@ final class CascadeHarness implements CompositeWorkflowContext {
     }
 
     void apply(long height, List<AppMessage> messages) {
+        apply(height, messages, new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(height));
+    }
+
+    /** Applies one block with a caller-held outcome buffer, which stays inspectable when the block throws. */
+    void apply(long height, List<AppMessage> messages,
+               org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer buffer) {
         AppBlock block = new AppBlock(1, "chain", height, new byte[32], 0, new byte[0], height,
                 new byte[32], new byte[32], messages, new byte[32], FinalityCert.empty());
         // ADR-059 addition 15: the block's outcome buffer, as the runtime attaches it with the composite's id.
-        var buffer = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(height);
         engine.apply(AppBlockExecutionContext.fromValidatedBlock(block).withOutcomes(buffer, "composite"), this);
         outcomes.addAll(buffer.records());
     }

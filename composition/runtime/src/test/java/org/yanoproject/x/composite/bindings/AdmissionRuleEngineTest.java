@@ -179,9 +179,11 @@ class AdmissionRuleEngineTest {
             throw new IllegalStateException("plugin fault");
         }));
         var message = recordTo("a", 1, "n");
-        assertThatThrownBy(() -> harness.apply(1, List.of(message))).isInstanceOf(IllegalStateException.class)
+        var buffer = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(1);
+        assertThatThrownBy(() -> harness.apply(1, List.of(message), buffer)).isInstanceOf(IllegalStateException.class)
                 .hasMessage("plugin fault");
-        assertThat(harness.receiptBytes(message.getMessageId())).isEmpty();
+        // The block's own buffer, read after the fault: no receipt was emitted for the message.
+        assertThat(CascadeHarness.receiptBytes(buffer.records(), message.getMessageId())).isEmpty();
     }
 
     @Test

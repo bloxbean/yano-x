@@ -137,14 +137,24 @@ class AppChainFinalDistributionAcceptanceTest {
         ObjectNode next = (ObjectNode) json.readTree(fixture.toFile());
         next.put("height", next.path("height").longValue() + 1);
         next.put("timestamp", next.path("timestamp").longValue() + 1);
+        // A message id finalizes once (ADR-071 D5): the continued block carries a fresh message. Dry-run refuses
+        // a repeated id only within one fixture; it does not compare ids across continued fixtures.
+        String freshId = "5a".repeat(32);
+        assertThat(next.path("messages")).hasSize(1);
+        ((ObjectNode) next.path("messages").get(0)).put("messageIdHex", freshId);
         json.writeValue(fixture.toFile(), next);
-        var replayArgs = new ArrayList<>(List.of("dry-run"));
-        replayArgs.addAll(common);
-        replayArgs.addAll(List.of("--fixture", fixture.toString(), "--prior-result", prior.toString()));
-        JsonNode replay = json.readTree(successfulBindings(launcher, replayArgs).output());
-        assertThat(replay.path("receipts")).isEqualTo(rehearsal.path("receipts"));
-        assertThat(replay.path("postState")).isEqualTo(rehearsal.path("postState"));
-        assertThat(replay.path("assurance").textValue()).contains("not authenticated", "no post-state root");
+        var continuedArgs = new ArrayList<>(List.of("dry-run"));
+        continuedArgs.addAll(common);
+        continuedArgs.addAll(List.of("--fixture", fixture.toString(), "--prior-result", prior.toString()));
+        JsonNode continued = json.readTree(successfulBindings(launcher, continuedArgs).output());
+        assertThat(continued.path("receipts")).hasSize(1);
+        assertThat(continued.at("/receipts/0/messageIdHex").textValue()).isEqualTo(freshId);
+        var continuedReceipt = org.yanoproject.x.composite.contracts.BindingReceiptV1.decode(
+                HexFormat.of().parseHex(continued.at("/receipts/0/receiptHex").textValue()));
+        assertThat(continuedReceipt.accepted()).isTrue();
+        assertThat(continuedReceipt.height()).isEqualTo(next.path("height").longValue());
+        assertThat(continued.path("postState").isEmpty()).isFalse();
+        assertThat(continued.path("assurance").textValue()).contains("not authenticated", "no post-state root");
 
         // Governed DPP and feed recipes from the test fixtures; validation runs with the packaged launcher
         // classpath, so the released catalog must accept real governed schemas and policies.

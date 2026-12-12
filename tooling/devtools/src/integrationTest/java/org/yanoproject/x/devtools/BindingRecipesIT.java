@@ -785,20 +785,25 @@ class BindingRecipesIT {
         assertThat(located.status()).isEqualTo(OutcomeProofLookup.Status.AVAILABLE);
         byte[] entryKey = FinalizedBlockMessageRootIndex.blockKey(OutcomeRecordV1.decode(located.proof().record())
                 .height());
-        verifyCertifiedProof(node, entryKey, members, chain, pinnedIdentity, pinnedContext);
-        var snapshot = node.stateProofEnvelope(entryKey).orElseThrow().proof().snapshot();
+        VerifiedRoot root = verifyCertifiedProof(node, entryKey, members, chain, pinnedIdentity, pinnedContext);
         var lookup = node.outcomeProof(BindingReceiptV1.OUTCOME_SOURCE, lookupKey, OptionalLong.empty(),
-                OptionalInt.empty(), snapshot.height());
+                OptionalInt.empty(), root.height());
         assertThat(lookup.status()).isEqualTo(OutcomeProofLookup.Status.AVAILABLE);
         var verified = OutcomeProofVerifier.verifyFor(lookup.proof(),
-                OutcomeProofVerifier.Expected.of(BindingReceiptV1.OUTCOME_SOURCE, lookupKey), snapshot.stateRoot(),
+                OutcomeProofVerifier.Expected.of(BindingReceiptV1.OUTCOME_SOURCE, lookupKey), root.stateRoot(),
                 pinnedIdentity.profile().id());
         assertThat(verified.valid()).as(verified.reason()).isTrue();
         return verified.record().orElseThrow().body();
     }
 
-    /** Verifies a key's certified membership proof against fixture-owned membership and initial identity pins. */
-    private static void verifyCertifiedProof(AppChainSubsystem node, byte[] key, Set<String> members, String chain,
+    /** A certified state root: the height and root a certified proof verified under. */
+    private record VerifiedRoot(long height, byte[] stateRoot) { }
+
+    /**
+     * Verifies a key's certified membership proof against fixture-owned membership and initial identity pins, and
+     * returns the height and root it verified under.
+     */
+    private static VerifiedRoot verifyCertifiedProof(AppChainSubsystem node, byte[] key, Set<String> members, String chain,
                                              StateCommitmentIdentity pinnedIdentity, byte[] pinnedContext) {
         var envelope = node.stateProofEnvelope(key).orElseThrow();
         var nativeProof = envelope.proof();
@@ -822,6 +827,7 @@ class BindingRecipesIT {
         var trust = new ProofVerifier.FinalityTrustContext(chain, metadata.id(), hex(pinnedIdentity.genesisId()),
                 members, 2, hex(pinnedContext));
         assertThat(ProofVerifier.verifyCertified(proof, trust)).isTrue();
+        return new VerifiedRoot(proof.committedHeight(), HexFormat.of().parseHex(proof.stateRootHex()));
     }
 
     /**
