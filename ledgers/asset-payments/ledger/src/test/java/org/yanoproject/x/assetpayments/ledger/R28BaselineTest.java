@@ -22,7 +22,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * r28 ({@code ae0a399f0}, receipts at {@code ap/receipt/}). Running the same scenario now must give:
  * <ul>
  *   <li>the same payment state, apart from the removed {@code ap/receipt/} keys and the domain record's settings
- *       digest, which r28 extends with the data-availability settings (every other field of the record equal);</li>
+ *       digest, which r28 extends with the data-availability settings (every other field of the record equal); and
+ *       apart from the intents' replay record, which ADR-071 M5 moves to the replay window: each baseline
+ *       {@code ap/used/<IntentId>} is now {@code ap/rw/intents/m/<IntentId>} with the same value, the baseline's
+ *       {@code ap/used-queue} keys are gone and the window's buckets and meta are not compared;</li>
  *   <li>the same effects;</li>
  *   <li>receipts as outcome records whose bodies are the baseline's {@code ap/receipt/} values byte for byte, keyed
  *       by the intent id; in a composite, under the component id, only for accepted intents.</li>
@@ -34,6 +37,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class R28BaselineTest {
     static final JsonNode BASELINE = load();
     static final String RECEIPT = HexFormat.of().formatHex("ap/receipt/".getBytes());
+    static final String USED = HexFormat.of().formatHex("ap/used/".getBytes());
+    static final String USED_QUEUE = HexFormat.of().formatHex("ap/used-queue".getBytes());
+    static final String MARKER = HexFormat.of().formatHex("ap/rw/intents/m/".getBytes());
+    static final String WINDOW = HexFormat.of().formatHex("ap/rw/intents/".getBytes());
 
     static JsonNode load() {
         try {
@@ -72,13 +79,17 @@ class R28BaselineTest {
             JsonNode expected = baseline.get(index);
             TreeMap<String, String> before = new TreeMap<>();
             expected.path("state").fields().forEachRemaining(entry -> {
-                if (payment.apply(entry.getKey()) != null && !entry.getKey().contains(RECEIPT)) {
-                    before.put(entry.getKey(), entry.getValue().asText());
+                String key = entry.getKey();
+                if (payment.apply(key) != null && !key.contains(RECEIPT) && !key.contains(USED_QUEUE)) {
+                    before.put(key.startsWith(USED) ? MARKER + key.substring(USED.length()) : key,
+                            entry.getValue().asText());
                 }
             });
             TreeMap<String, String> now = new TreeMap<>();
             blocks.get(index).state().forEach((key, value) -> {
-                if (payment.apply(key) != null) now.put(key, value);
+                if (payment.apply(key) != null && (!key.contains(WINDOW) || key.startsWith(MARKER))) {
+                    now.put(key, value);
+                }
             });
             assertThat(now.keySet()).as("payment state keys at height %d", height).isEqualTo(before.keySet());
             now.forEach((key, value) -> {
