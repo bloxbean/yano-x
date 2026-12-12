@@ -83,7 +83,7 @@ final class SealCommand {
             findings.warnings().forEach(warning -> warnings.add("Chain " + chain.id() + ": " + warning));
         }
         Map<String, Map<String, String>> overrides = new HashMap<>();
-        String devnetTtl = "devnet".equals(draft.network()) ? Long.toString(devnetAnchorValidity(distribution)) : null;
+        String devnetTtl = sealedAnchorValidity(draft.network(), distribution, () -> DevKit.genesis("shelley"));
         for (Draft.Chain chain : draft.chains()) overrides.put(chain.id(), overrides(draft, chain, cards, devnetTtl));
 
         Map<String, List<String>> derivedSummaries = new TreeMap<>();
@@ -338,19 +338,48 @@ final class SealCommand {
      */
     static long devnetAnchorValidity(Distribution distribution) {
         Path template = distribution.devnetGenesisTemplate();
-        if (!Files.isRegularFile(template)) return 299;
+        if (!Files.isRegularFile(template)) return DEVNET_ANCHOR_VALIDITY;
         try {
-            JsonNode genesis = new ObjectMapper().readTree(template.toFile());
-            long k = genesis.path("securityParam").asLong(0);
-            BigDecimal f = genesis.path("activeSlotsCoeff").decimalValue();
-            if (k < 1 || f.signum() <= 0 || f.compareTo(BigDecimal.ONE) > 0) {
-                throw CliException.failure("The devnet genesis has no usable securityParam/activeSlotsCoeff");
-            }
-            long horizon = BigDecimal.valueOf(3 * k).divide(f, 0, RoundingMode.FLOOR).longValue();
-            return Math.max(1, Math.min(299, horizon - 1));
+            return anchorValidity(new ObjectMapper().readTree(template.toFile()), "The devnet genesis");
         } catch (IOException unreadable) {
             throw CliException.failure("Cannot read " + template + ": " + unreadable.getMessage());
         }
+    }
+
+    /** The cap on a fast network's anchor validity: about a minute of the stock 0.2-second devnet. */
+    static final long DEVNET_ANCHOR_VALIDITY = 299;
+
+    /**
+     * The anchor validity a seal fixes for {@code network}: a devnet's from its genesis template, DevKit's from its
+     * Shelley genesis (its epochs are as short, so the 7200-slot default also reaches past its forecast horizon);
+     * null on a public network, which keeps the default.
+     */
+    static String sealedAnchorValidity(String network, Distribution distribution,
+                                       java.util.function.Supplier<byte[]> devkitShelleyGenesis) {
+        if ("devnet".equals(network)) return Long.toString(devnetAnchorValidity(distribution));
+        if (DevKit.is(network)) {
+            try {
+                JsonNode genesis = new ObjectMapper().readTree(devkitShelleyGenesis.get());
+                if (!genesis.has("securityParam") && !genesis.has("activeSlotsCoeff")) {
+                    return Long.toString(DEVNET_ANCHOR_VALIDITY);
+                }
+                return Long.toString(anchorValidity(genesis, "DevKit's Shelley genesis"));
+            } catch (IOException unreadable) {
+                throw CliException.failure("DevKit's Shelley genesis is unreadable: " + unreadable.getMessage());
+            }
+        }
+        return null;
+    }
+
+    /** One slot inside the forecast horizon of 3k/f slots, at most {@link #DEVNET_ANCHOR_VALIDITY}. */
+    static long anchorValidity(JsonNode genesis, String what) {
+        long k = genesis.path("securityParam").asLong(0);
+        BigDecimal f = genesis.path("activeSlotsCoeff").decimalValue();
+        if (k < 1 || f.signum() <= 0 || f.compareTo(BigDecimal.ONE) > 0) {
+            throw CliException.failure(what + " has no usable securityParam/activeSlotsCoeff");
+        }
+        long horizon = BigDecimal.valueOf(3 * k).divide(f, 0, RoundingMode.FLOOR).longValue();
+        return Math.max(1, Math.min(DEVNET_ANCHOR_VALIDITY, horizon - 1));
     }
 
     /** The core genesis seed of a chain's topics: block; registrars named by operator become their member keys. */
