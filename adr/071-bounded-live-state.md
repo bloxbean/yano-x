@@ -393,6 +393,12 @@ markers and queues.
   `max(64, 2 × ids inserted in this block)`. The count includes ids inserted by derived commands (composite cascades,
   multi-authorization messages), so markers cannot accumulate faster than they are removed. A resumable offset inside
   a bucket carries a partial sweep to the next block.
+- **Plan-carried windows (r4.4).** A window whose writes travel in a transition plan opens and closes once per
+  committing command, not once per block. The authenticated map's direct-authorization window works this way (M4), so
+  its markers, bucket, meta and sweep commit only with the command that inserted. Such a window closes per committing
+  command; the sweep budget applies per close, so a block can write several buckets; idle blocks do not sweep, and
+  expired markers stay until the next committing command. The residue is bounded by I7: every close sweeps at least
+  twice what it inserted, and the window's state changes only at those closes.
 - **Safety inputs (r2).** Replay safety rests only on the caller's expiry check and the strict `maxExpiry < now`
   sweep condition (I5). The window's `maxSpan` (for example `max-intent-ttl-ms`) and an optional extra time margin
   bound state size only; they are not safety inputs.
@@ -903,3 +909,6 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   `maxSpan` (an expiry further ahead is refused) and sorts a bucket's ids; the insert follows the statement's other
   checks. T24 and I7 state the honest bound: one span of ids while the budget covers what expires, about two spans
   after a rate drop, with the rate-drop case in T24.
+- **r4.4** (2026-12-12; text alignment with the M4a review, after acceptance): D6 describes plan-carried windows. Such
+  a window closes per committing command, the budget is per close, idle blocks do not sweep, and the residue is
+  bounded by I7.
