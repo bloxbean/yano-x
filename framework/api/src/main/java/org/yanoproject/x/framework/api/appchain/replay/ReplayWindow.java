@@ -41,6 +41,11 @@ import java.util.regex.Pattern;
  * {@code bucket.maxExpiry < now}, at most {@code max(64, 2 × ids inserted in this block)} markers per block, with a
  * resumable offset inside a bucket; it then writes this block's bucket and the meta once.
  *
+ * <p>A window whose writes travel in a transition plan (the authenticated map's direct-authorization window) instead
+ * opens and closes one {@code BlockWork} per committing command, so its writes commit only with that command. Such a
+ * plan-carried window closes per committing command; the budget is per close; idle blocks do not sweep; residue is
+ * bounded by ADR-071 I7. Every close sweeps at least twice what it inserted, and state changes only at those closes.
+ *
  * <p>Replay safety (ADR-071 I5) rests only on two rules: an insert refuses {@code expiry < now}, and a marker is
  * deleted only when its bucket's {@code maxExpiry < now}. Every later block has {@code now} at least as large, so
  * once a marker is gone the statement's own expiry refuses it. {@code maxSpan} and the sweep budget bound state size

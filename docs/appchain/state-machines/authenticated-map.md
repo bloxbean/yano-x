@@ -478,6 +478,14 @@ member; after its deadline it is rejected with `AUTHORIZATION_DEADLINE` (18).
 The digest covers every field, the deadline included, so a statement re-signed
 with another deadline is a new authorization.
 
+The replay identity is the statement digest, not the actor and authorization
+id: two statements that share an authorization id but differ in any field
+(coverage, deadline, action) are distinct, and each is consumed once. The
+window's writes commit with the direct command that uses it, so the window is
+swept only when a direct command commits: expired markers stay in state until
+the next committing direct command removes them. They never admit a replay,
+because an expired statement is refused by its own deadline.
+
 For an `approval` collection, derive the proposal payload with
 `authenticated-map approval-payload --action-hex ... --genesis-id ...`. Actors
 sign `PROPOSE` and `APPROVE` statements for payload domain
