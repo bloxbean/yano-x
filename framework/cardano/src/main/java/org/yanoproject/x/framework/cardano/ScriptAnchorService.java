@@ -1261,6 +1261,10 @@ final class ScriptAnchorService {
         while (true) {
             int end = detail.indexOf("; ", start);
             int stop = end < 0 ? detail.length() : end;
+            while (start < stop && detail.charAt(start) == ' ')
+                start++;
+            if (end < 0 && start == stop && shown + omitted > 0)
+                break; // a trailing separator ends the list; it names no entry
             if (shown < 3) {
                 String entry = detail.substring(start, Math.min(stop, start + 128)).trim();
                 int space = entry.indexOf(' ');
