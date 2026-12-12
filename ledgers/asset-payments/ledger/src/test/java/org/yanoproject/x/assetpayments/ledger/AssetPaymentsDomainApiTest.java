@@ -337,6 +337,34 @@ class AssetPaymentsDomainApiTest {
     }
 
     @Test
+    void anUnreadyVaultIsNotOfferedAndItsUnmetGatesAreShown() throws Exception {
+        // ADR-072 D6, D8: until every readiness fact of a dedicated vault is committed, info omits its address,
+        // script hash and registry proof, reports deposits off with the unmet gates, and deposits/build refuses.
+        assertThat(get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("gateway").path("ready").asBoolean())
+                .isTrue();
+        ledger.writer().delete(AssetPaymentsContract.readyShardsKey(USDM_VAULT));
+        ledger.writer().delete(AssetPaymentsContract.readyThreadKey());
+        JsonNode info = get(AssetPaymentsDomainApi.INFO, "info", Map.of());
+        JsonNode usdm = info.path("vaults").get(1);
+        assertThat(usdm.path("vaultId").asText()).isEqualTo(USDM_VAULT.hex());
+        assertThat(usdm.path("ready").asBoolean()).isFalse();
+        assertThat(texts(usdm.path("unmet"))).containsExactly("NOT_BOOTSTRAPPED", "THREAD_NOT_PLACED");
+        assertThat(usdm.has("address")).isFalse();
+        assertThat(usdm.has("scriptHash")).isFalse();
+        assertThat(usdm.has("proof")).isFalse();
+        assertThat(usdm.path("depositsEnabled").asBoolean()).isFalse();
+        assertThat(info.path("gateway").path("ready").asBoolean()).isFalse();
+        assertThat(texts(info.path("gateway").path("unmet").path(USDM_VAULT.hex())))
+                .containsExactly("NOT_BOOTSTRAPPED", "THREAD_NOT_PLACED");
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("vaultId", USDM_VAULT.hex());
+        request.put("quantity", "100");
+        request.put("changeAddress", HEX.formatHex(alice.address()));
+        request.put("utxos", List.of());
+        assertThat(build(request, 409).path("error").asText()).isEqualTo("VAULT_NOT_READY");
+    }
+
+    @Test
     void infoDescribesTheDomainAndTheRegistryAndOtherChainsAreNotFound() throws Exception {
         JsonNode info = get(AssetPaymentsDomainApi.INFO, "info", Map.of());
         assertThat(info.path("intentTopic").asText()).isEqualTo(AssetPaymentsContract.INTENT_TOPIC);

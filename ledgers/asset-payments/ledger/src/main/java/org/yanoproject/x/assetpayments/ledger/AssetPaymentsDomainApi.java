@@ -322,26 +322,40 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return view;
         }).orElse(null));
         OpenState open = openState(chain);
+        Map<Hash32, List<String>> readiness = readiness(chain);
         List<Object> vaults = new ArrayList<>();
         for (RegistryEntryV1 vault : chain.info().vaults()) {
             Map<String, Object> view = entryView(chain, vault);
-            view.put("address", vault.vaultAddress());
-            view.put("scriptHash", HEX.formatHex(vault.scriptHash()));
+            // ADR-072 D6: until a dedicated vault is ready, its address and script hash are not offered (its registry
+            // record, which carries them, neither), deposits are off and the unmet gates say why.
+            List<String> unmet = readiness.getOrDefault(vault.vaultId(), List.of());
+            boolean ready = unmet.isEmpty();
+            if (readiness.containsKey(vault.vaultId())) {
+                view.put("ready", ready);
+                if (!ready) view.put("unmet", unmet);
+            }
+            if (ready) {
+                view.put("address", vault.vaultAddress());
+                view.put("scriptHash", HEX.formatHex(vault.scriptHash()));
+            }
             view.put("activeFromSlot", vault.activeFromSlot());
             view.put("addedAtHeight", vault.addedAtHeight());
-            view.put("depositsEnabled", vault.status().depositsEnabled());
+            view.put("depositsEnabled", ready && vault.status().depositsEnabled());
             // ADR-066 D9: a controlled asset's current controls, next to its ISSUER_CONTROLLED label.
             Map<String, Object> current = vault.controls().isPresent() ? currentControls(chain, vault.vaultId())
                     : null;
             // ADR-066 D5a (K7): transfers run only while neither the members' status nor the issuer pauses them.
             view.put("transfersEnabled", Availability.transfersEnabled(vault, current != null
                     && Boolean.TRUE.equals(current.get("issuerPaused"))));
-            view.put("proof", proof(chain, AssetPaymentsContract.registryKey(vault.vaultId()), vault.encode()));
+            if (ready) {
+                view.put("proof", proof(chain, AssetPaymentsContract.registryKey(vault.vaultId()), vault.encode()));
+            }
             if (isLane(chain, vault)) view.putAll(open.laneView(vault.vaultId()));
             if (current != null) view.put("controls", current);
             vaults.add(view);
         }
         out.put("vaults", vaults);
+        out.put("gateway", gatewayView(readiness));
         out.put("openVault", open.view());
         out.put("exitMode", open.exitModeView());
         out.put("trust", trust(chain));
@@ -1143,6 +1157,11 @@ final class AssetPaymentsDomainApi implements DomainApi {
         Hash32 vaultId = vault.vaultId();
         DomainApiResponse programmable = programmableVault(vault);
         if (programmable != null) return programmable;
+        List<String> unmet = readiness(chain).getOrDefault(vaultId, List.of());
+        if (!unmet.isEmpty()) {
+            return error(409, "VAULT_NOT_READY", "this vault is not ready yet (" + String.join(", ", unmet)
+                    + "); a deposit sent now is recorded uncredited");
+        }
         if (!vault.status().depositsEnabled()) {
             return error(409, "DEPOSITS_PAUSED", "this vault does not credit deposits now");
         }
@@ -2028,6 +2047,23 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("status", null);
         view.put("kind", LANE);
         view.put("listing", null);
+        return view;
+    }
+
+    /** ADR-072 D6: each dedicated vault's unmet readiness gates at the INFO point; an empty list is a ready vault. */
+    private Map<Hash32, List<String>> readiness(Chain chain) {
+        return PaymentsViewQueries.decodeReadiness(at(chain, PaymentsViewQueries.READINESS, new byte[0]).payload());
+    }
+
+    /** ADR-072 D8: the gateway's readiness, ready once every dedicated vault is, with the unmet gates by vault. */
+    private static Map<String, Object> gatewayView(Map<Hash32, List<String>> readiness) {
+        Map<String, Object> unmet = new LinkedHashMap<>();
+        readiness.forEach((vaultId, gates) -> {
+            if (!gates.isEmpty()) unmet.put(vaultId.hex(), gates);
+        });
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("ready", unmet.isEmpty());
+        view.put("unmet", unmet);
         return view;
     }
 
