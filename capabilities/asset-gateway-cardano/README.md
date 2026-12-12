@@ -3,8 +3,18 @@
 This module is the runtime bundle `org.yanoproject.x.asset-gateway.cardano` of ADR-059. It contributes the gateway's
 L1 observers (`asset-vault-deposit-v1`, `asset-vault-payout-v1`, `asset-anchor-v1`, `asset-shard-bootstrap-v1`,
 `asset-exit-mode-v1`, `asset-forced-withdrawal-v1`), the
-`asset-anchor-handoff-v1` membership-handoff gate, and the `asset-settlement` effect executor. The settlement
-builders and the members' body check live in the pure support library `asset-gateway-cardano-support`.
+`asset-anchor-handoff-v1` membership-handoff gate, the `asset-settlement` effect executor, and the `asset-gateway`
+genesis derivation. The settlement builders, the members' body check and the gateway derivation itself
+(`GatewayDerivation`) live in the pure support library `asset-gateway-cardano-support`.
+
+## The genesis derivation
+
+`asset-gateway` (ADR-072 D2-D4) reads a chain's `gateway.*` plan. At seal it checks the plan, writes it in canonical
+form with `gateway.derivation-digest` (the SHA-256 of the derivation version and its twelve script templates), and
+then derives from the plan and the chain's effective genesis id every setting under `machines.asset-payments.domain.`,
+`vaults.`, `open-vault.` and `forced.`, the ledger's observer ids and exit delay, the six gateway observers and the
+pinned script anchor. A gateway chain anchors with `anchor.mode: script`. Join and node start derive the same settings
+again and refuse any change, addition or removal. A plan is sealable on preview, preprod and mainnet.
 
 ## The forced-withdrawal observer
 
