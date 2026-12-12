@@ -572,8 +572,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
      *       when the chain has no anchor yet, or the receipt is newer than the latest anchor, against the committed
      *       root of this response, labelled {@code committed, not anchored};</li>
      *   <li>no index row: {@code found=false}, {@code status=NOT_INDEXED}, which is not an authenticated absence
-     *       (outcome roots cannot prove that a receipt never existed), and whether the intent's single-use marker is
-     *       still in state ({@code used}), read at the same committed point;</li>
+     *       (outcome roots cannot prove that a receipt never existed), and whether the intent's replay-window marker
+     *       is still in state ({@code used}, ADR-071 D6), read at the same committed point; the sweep removes it
+     *       once the intent has expired, so {@code false} does not mean the intent was never decided;</li>
      *   <li>410 {@code STATE_PRUNED} when the root's proofs were pruned here, 409 {@code NO_ROOT} when this node has
      *       no block at the root;</li>
      *   <li>a block entry whose side-store rows are missing, or a record that is not this intent's receipt: the
@@ -1284,7 +1285,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         if (!actions(chain).contains(action)) {
             return error(422, "UNSUPPORTED_ACTION", "this ledger does not execute " + action);
         }
-        // ADR-059 D14 (r28): the single-use marker refuses a replay until the intent has expired anyway.
+        // ADR-071 D6: the replay-window marker refuses a replay until the intent has expired anyway.
         AppQueryResult used = query(chain, PaymentsViewQueries.INTENT_USED, authorized.intentId().bytes());
         if (PaymentsViewQueries.decodeSingle(used.payload()).isPresent()) {
             return error(409, "ALREADY_USED", "this intent was already used");
