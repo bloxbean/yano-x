@@ -54,6 +54,11 @@ public final class AppChainSealResolver {
          */
         default void derived(String chainId, String derivation, List<String> summary) {
         }
+
+        /** The L1 network magic a plan is derived with: a public network's, or DevKit's from its genesis (D7). */
+        default java.util.OptionalLong networkMagic(String network) {
+            return AppChainGenesisDerivations.networkMagic(network);
+        }
     }
 
     public record ChainRequest(

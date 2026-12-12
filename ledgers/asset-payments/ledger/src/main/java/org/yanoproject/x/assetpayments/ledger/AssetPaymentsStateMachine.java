@@ -337,7 +337,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             PaymentsViewQueries.INFO, PaymentsViewQueries.ACCOUNT, PaymentsViewQueries.INTENT_USED,
             PaymentsViewQueries.DATA_AVAILABILITY,
             PaymentsViewQueries.CLAIM, PaymentsViewQueries.CLAIMS_OF, PaymentsViewQueries.INTENT_CLAIM,
-            PaymentsViewQueries.FORCED,
+            PaymentsViewQueries.FORCED, PaymentsViewQueries.READINESS,
             ControlViews.CONTROLS, ControlViews.ACCOUNT_CONTROLS, ControlViews.ISSUER_RECEIPT,
             ControlViews.FORCED_TRANSFERS, ControlViews.FROZEN_OF, ControlViews.ISSUER_RECEIPTS_OF,
             ControlViews.CONTROLS_SETTINGS, ControlViews.KYC_STATUS, ControlViews.BLOCK_TIME, ControlViews.KYC_ENTRY,

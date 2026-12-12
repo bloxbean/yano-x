@@ -100,7 +100,9 @@ final class StartCommand {
             Files.move(node.path("logs", "node.log"), node.path("logs", "node.log.previous"));
         }
         Files.createDirectories(node.path("data"));
-        ProcessBuilder builder = new ProcessBuilder(distribution.launcher().toString(), "start:" + network);
+        // A DevKit member runs Yano's devnet profile as an L1 client of DevKit's node (ADR-072 D7, node.yaml).
+        ProcessBuilder builder = new ProcessBuilder(distribution.launcher().toString(),
+                "start:" + (DevKit.is(network) ? "devnet" : network));
         builder.environment().putAll(environment);
         builder.directory(distribution.home().toFile());
         if (foreground) {

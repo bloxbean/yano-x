@@ -130,6 +130,41 @@ class GatewayPlanCeremonyTest {
                 .hasMessageContaining("sets observers.deposits.min-stability-depth in its node-local settings");
     }
 
+    @Test
+    void joinRefusesSealedExecutorPinsItsDerivationDoesNotGive() throws Exception {
+        // A1 (r5): seal writes the executor's non-secret pins as node settings; join compares them.
+        CeremonyFixture fixture = sealed(temporary);
+        SealedApp.ChainGenesis orders = fixture.sealed("supply").genesis().chain("orders");
+        String pin = "effects.executors.asset-settlement.vaults.0.shard-seed";
+        var expansion = new org.yanoproject.x.devtools.AppChainGenesisDerivations.Expansion(List.of(), null,
+                Map.of(), Map.of(pin, "a1".repeat(32) + "#2"), Map.of());
+        JoinCommand.requireSealedPins(chain(orders, orders.settings(), Map.of(pin, "a1".repeat(32) + "#2")),
+                expansion);
+        assertThatThrownBy(() -> JoinCommand.requireSealedPins(chain(orders, orders.settings(),
+                Map.of(pin, "a1".repeat(32) + "#3")), expansion)).hasMessageContaining(pin + " is ");
+        assertThatThrownBy(() -> JoinCommand.requireSealedPins(chain(orders, orders.settings(), Map.of()),
+                expansion)).hasMessageContaining(pin + " is missing");
+    }
+
+    @Test
+    void newWritesTheGatewayPlanFromTheGatewayFlag() throws Exception {
+        CeremonyFixture fixture = new CeremonyFixture(temporary);
+        var created = fixture.run("new", "paydemo", "--network", "devkit", "--operators", "alice,bob,carol",
+                "--chain", "pay=custom-plugin", "--answer", "pay.stateMachine=asset-payments", "--gateway",
+                "pay.vaults=lovelace:ADA:6," + "f0".repeat(28) + ".544f4b:TOK:0", "--gateway", "pay.exit-delay-ms=21600000",
+                "--yes", "--output", temporary.toString());
+        assertThat(created.exit()).as(created.err()).isZero();
+        Draft draft = Draft.parse(Files.readString(temporary.resolve("paydemo.draft.yaml")));
+        assertThat(draft.network()).isEqualTo("devkit");
+        assertThat(draft.chains().getFirst().gatewaySettings()).containsEntry("gateway.vaults.0.asset", "lovelace")
+                .containsEntry("gateway.vaults.1.ticker", "TOK").containsEntry("gateway.vaults.1.decimals", "0")
+                .containsEntry("gateway.exit-delay-ms", "21600000").doesNotContainKey("gateway.seed-tx");
+        var seeded = fixture.run("new", "other", "--network", "devkit", "--operators", "alice", "--chain",
+                "pay=custom-plugin", "--answer", "pay.stateMachine=asset-payments", "--gateway",
+                "pay.seed-tx=" + "a1".repeat(32), "--yes", "--output", temporary.toString());
+        assertThat(seeded.err()).contains("seed-tx is written by");
+    }
+
     private static SealedApp.ChainGenesis chain(SealedApp.ChainGenesis chain, Map<String, String> settings,
                                                 Map<String, String> nodeSettings) {
         return new SealedApp.ChainGenesis(chain.id(), chain.recipe(), settings, nodeSettings, chain.bundles());

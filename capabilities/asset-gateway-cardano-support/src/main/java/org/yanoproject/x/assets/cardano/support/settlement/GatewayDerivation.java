@@ -366,10 +366,26 @@ public final class GatewayDerivation {
                             byte[] exitDelegateHash, String shardSeed, byte[] shardScriptHash, String shardAddress) {
     }
 
-    /** Every derived value of a deployment, in derivation order. */
+    /** A dedicated vault's applied programs (flat): its validator and its shard script (policy and address). */
+    public record VaultPrograms(byte[] vault, byte[] shard) {
+    }
+
+    /** The open vault's applied programs (flat). */
+    public record OpenPrograms(byte[] vault, byte[] shard, byte[] exitDelegate) {
+    }
+
+    /**
+     * The applied programs (flat) the deployment mints with and publishes as reference scripts: the exit-mode thread
+     * policy and validator, and each vault's validator and shard script. Their hashes are the derived values.
+     */
+    public record Programs(byte[] exitPolicy, byte[] exitValidator, List<VaultPrograms> vaults,
+                           Optional<OpenPrograms> openVault) {
+    }
+
+    /** Every derived value of a deployment, in derivation order, and the programs behind them. */
     public record Derived(Chain chain, Plan plan, Hash32 domainId, VaultPins.Anchor anchor, byte[] exitPolicyId,
                           byte[] inboxPolicyId, byte[] exitScriptHash, String exitAddress, byte[] exitThreadTokenName,
-                          List<Vault> vaults, Optional<OpenVault> openVault) {
+                          List<Vault> vaults, Optional<OpenVault> openVault, Programs programs) {
         /** The anchor thread's seed outpoint (seed output 0). */
         public String anchorSeed() {
             return HEX.formatHex(plan.seedTxId()) + "#0";
@@ -427,8 +443,9 @@ public final class GatewayDerivation {
                 anchorScript, chain.effectiveGenesisId(), ascii(chain.anchorApplicationId()),
                 ascii(chain.commitmentProfile()), chain.formatFingerprint());
         // 3. the escape hatch
-        byte[] exitPolicy = ShardBackend.scriptHash(FlatTemplates.applyData(
-                program(DERIVATION_DIRECTORY + "ExitModeThreadPolicy.plutus.json"), b(seed), i(1)));
+        byte[] exitPolicyFlat = FlatTemplates.applyData(
+                program(DERIVATION_DIRECTORY + "ExitModeThreadPolicy.plutus.json"), b(seed), i(1));
+        byte[] exitPolicy = ShardBackend.scriptHash(exitPolicyFlat);
         EscapeHatchScripts.Parameters inboxOnly = new EscapeHatchScripts.Parameters(domain, anchor, exitPolicy,
                 new byte[28], plan.heartbeatTimeoutMs(), plan.forcedDeadlineMs(), plan.maxPauseMs(),
                 layout.forcedKeyPrefix(), layout.domainStatusKey(), MAX_MINT_WINDOW_MS);
@@ -439,15 +456,18 @@ public final class GatewayDerivation {
         byte[] exitScript = EscapeHatchScripts.exitModeHash(hatch);
         // 4-6. per dedicated vault: shard, vault, shard token names
         List<Vault> vaults = new ArrayList<>();
+        List<VaultPrograms> vaultPrograms = new ArrayList<>();
         for (int v = 0; v < plan.vaults().size(); v++) {
             VaultPlan vaultPlan = plan.vaults().get(v);
             int seedIndex = FIRST_SHARD_SEED + v;
             ShardBackend.ShardScript shard = plan.shardBackend().derive(seed, seedIndex, network);
-            byte[] vaultHash = DedicatedVaultScripts.scriptHash(new DedicatedVaultScripts.Parameters(domain,
+            DedicatedVaultScripts.Parameters vaultParameters = new DedicatedVaultScripts.Parameters(domain,
                     vaultPlan.asset(), network, anchor, shard.scriptHash(), exitPolicy, exitScript,
                     layout.claimKeyPrefix(), layout.depositKeyPrefix(), layout.exitKeyPrefix(),
                     layout.domainStatusKey(), MAX_SETTLE_BATCH, MAX_EXIT_BATCH, plan.continuationFloor(),
-                    EXIT_DELAY_FLOOR_MS, EXIT_DELAY_CEILING_MS, plan.maxPauseMs()));
+                    EXIT_DELAY_FLOOR_MS, EXIT_DELAY_CEILING_MS, plan.maxPauseMs());
+            byte[] vaultHash = DedicatedVaultScripts.scriptHash(vaultParameters);
+            vaultPrograms.add(new VaultPrograms(DedicatedVaultScripts.flat(vaultParameters), shard.flat()));
             List<byte[]> names = new ArrayList<>();
             for (int s = 0; s < SHARDS; s++) names.add(ShardBackend.shardTokenName(s, vaultHash));
             vaults.add(new Vault(vaultPlan, GatewayIds.vaultId(domain, vaultPlan.asset(), 0), vaultHash,
@@ -457,6 +477,7 @@ public final class GatewayDerivation {
         // 7. the exit-mode thread token
         byte[] exitThreadName = exitScript.clone();
         // 8. the open vault
+        List<OpenPrograms> openPrograms = new ArrayList<>();
         Optional<OpenVault> open = plan.openVault().map(openPlan -> {
             int seedIndex = FIRST_SHARD_SEED + plan.vaults().size();
             ShardBackend.ShardScript shard = plan.shardBackend().derive(seed, seedIndex, network);
@@ -466,13 +487,16 @@ public final class GatewayDerivation {
                     MAX_EXIT_BATCH, openPlan.continuationFloor(), EXIT_DELAY_FLOOR_MS, EXIT_DELAY_CEILING_MS,
                     plan.maxPauseMs()));
             OpenVaultBackend.requireWithinGuard(scripts);
+            openPrograms.add(new OpenPrograms(scripts.vaultFlat(), shard.flat(), scripts.exitDelegateFlat()));
             return new OpenVault(openPlan, GatewayIds.openVaultId(domain), scripts.vaultHash(),
                     enterprise(scripts.vaultHash(), network), scripts.exitDelegateHash(),
                     HEX.formatHex(seed) + "#" + seedIndex, shard.scriptHash(),
                     enterprise(shard.scriptHash(), network));
         });
+        Programs programs = new Programs(exitPolicyFlat, EscapeHatchScripts.exitModeFlat(hatch),
+                List.copyOf(vaultPrograms), openPrograms.stream().findFirst());
         return new Derived(chain, plan, domain, anchor, exitPolicy, inbox, exitScript,
-                enterprise(exitScript, network), exitThreadName, List.copyOf(vaults), open);
+                enterprise(exitScript, network), exitThreadName, List.copyOf(vaults), open, programs);
     }
 
     // ------------------------------------------------------------------ the expansion
