@@ -1,4 +1,4 @@
-baseline: 7 test selections pass on the unmutated tree
+baseline: 8 test selections pass on the unmutated tree
 
 M1   KILLED        receipt cap one byte above the outcome body cap  [:composition:runtime:test --tests *EventBindingWorkflowTest]
 M2   KILLED        receipt cap left at 65,536  [:composition:runtime:test --tests *EventBindingWorkflowTest]
@@ -13,5 +13,7 @@ M10  KILLED        binding cascade claims its source id again  [:composition:run
 M11  KILLED        governance bundle accepts a result under another source  [:sdk:client:test --tests *AuthenticatedMapProofBundleTest]
 M12  KILLED        governance bundle accepts a result under another message id  [:sdk:client:test --tests *AuthenticatedMapProofBundleTest]
 M13  KILLED        command result read under the map source  [:state-machines:stdlib:test --tests *AuthenticatedMapDomainApiTest]
+M14  KILLED        governance bundle accepts any accepted command for the mutation  [:sdk:client:test --tests *AuthenticatedMapProofBundleTest]
+M15  KILLED        dry-run reports only receipts keyed by a fixture message  [:tooling:devtools:test --tests *BindingDryRunReceiptsTest]
 
-13 of 13 mutations killed by their tests; 0 expected survivors; 0 unexpected
+15 of 15 mutations killed by their tests; 0 expected survivors; 0 unexpected

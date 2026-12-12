@@ -2,8 +2,9 @@
 """ADR-071 M4b: each new outcome-record rule must fail its tests when it is broken (D2, D5, D10; T10, T22, T23).
 
 Rules: the binding receipt cap and condition bound (T23), binding receipts and role command results as outcome
-records (D2, T10), one drain per after-commit entry with no claim key (D5, D10, I13, T22), and the governance proof
-bundle and domain API reading the command result as the owning component's outcome record (D2).
+records (D2, T10), one drain per after-commit entry with no claim key (D5, D10, I13, T22), the governance proof
+bundle and domain API reading the command result as the owning component's outcome record and binding it to the
+activation command (D2), and dry-run reporting every binding receipt its block emitted (D2).
 
 The shared runner (mutation_runner.py) first runs every test selection unmutated, then applies each edit, runs its
 tests and restores the file. Only a failing-test result counts as KILLED; it exits nonzero unless every mutation is
@@ -27,6 +28,7 @@ APPROVALS = ROLES + "/GovernedRoleApprovalWorkflow.java"
 REGISTRY = ROLES + "/DomainActorRegistryComponent.java"
 BUNDLE = "sdk/client/src/main/java/org/yanoproject/x/client/AuthenticatedMapProofBundle.java"
 DOMAIN_API = "state-machines/stdlib/src/main/java/org/yanoproject/x/stdlib/AuthenticatedMapDomainApi.java"
+DRY_RUN = "tooling/devtools/src/main/java/org/yanoproject/x/devtools/BindingDryRun.java"
 
 BINDINGS = ":composition:runtime:test --tests *EventBindingWorkflowTest"
 COMPACTION = ":composition:runtime:test --tests *BindingReceiptCompactionTest"
@@ -34,6 +36,7 @@ DRAIN = ":composition:runtime:test --tests *AfterCommitDrainTest"
 ASSEMBLY = ":state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest"
 SDK_BUNDLE = ":sdk:client:test --tests *AuthenticatedMapProofBundleTest"
 API = ":state-machines:stdlib:test --tests *AuthenticatedMapDomainApiTest"
+DRY_RUN_TESTS = ":tooling:devtools:test --tests *BindingDryRunReceiptsTest"
 
 MUTATIONS = [
     # T23: the receipt cap is the outcome body cap, and the condition bound keeps the worst failed step inside it
@@ -81,6 +84,16 @@ MUTATIONS = [
     ("M13", "command result read under the map source", DOMAIN_API,
      "        return outcome(chain, component, messageId, body -> {",
      "        return outcome(chain, AuthenticatedMapComponent.COMPONENT_ID, messageId, body -> {", API),
+    # D2: the governance result binds to the activation command of its mutation
+    ("M14", "governance bundle accepts any accepted command for the mutation", BUNDLE,
+     "                || !MessageDigest.isEqual(result.commandDigest(), activationDigest(mutation.mutationId()))\n",
+     "", SDK_BUNDLE),
+    # D2: dry-run reports every binding receipt the block emitted, after-commit ones included
+    ("M15", "dry-run reports only receipts keyed by a fixture message", DRY_RUN,
+     "            if (!record.source().equals(BindingReceiptV1.OUTCOME_SOURCE)) continue;",
+     "            if (!record.source().equals(BindingReceiptV1.OUTCOME_SOURCE) || messages.stream().noneMatch(\n"
+     "                    message -> java.util.Arrays.equals(message.getMessageId(), record.lookupKey()))) continue;",
+     DRY_RUN_TESTS),
 ]
 
 
