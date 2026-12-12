@@ -91,7 +91,7 @@ abstract class StickyViewClusterSupport {
     }
 
     /**
-     * Stops the load, lets the pools drain, then advances one block at a time to the height before the first hand-back
+     * Stops the load (waiting out any top-up in flight), lets the pools drain, then advances one block at a time to the height before the first hand-back
      * height at least {@code minimumAhead} heights above the drained tip; returns that hand-back height.
      */
     long idleJustBeforeAHandBack(long minimumAhead) throws InterruptedException {
@@ -100,7 +100,8 @@ abstract class StickyViewClusterSupport {
         long handBack = nextHandBackAfter(tip() + minimumAhead - 1);
         while (tip() < handBack - 1) {
             long now = tip();
-            cluster.fillNext(5);
+            // One message: with min-interval 0 a larger batch can split across two blocks and overshoot.
+            cluster.fillNext(1);
             awaitTip(now + 1);
             awaitDrained();
         }

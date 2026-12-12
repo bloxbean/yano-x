@@ -370,10 +370,21 @@ final class EngineCluster implements AutoCloseable {
         }
     }
 
-    /** Stops the load; the pools drain as blocks commit. */
+    /**
+     * Stops the load; the pools drain as blocks commit. Returns only after any top-up already running on the loader
+     * thread has finished, so no load message reaches a pool after this call.
+     */
     void stopLoad() {
         if (loading.compareAndSet(true, false)) {
             load.cancel(false);
+            try {
+                loader.submit(() -> { }).get(10, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted while stopping the load", interrupted);
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
+                throw new IllegalStateException("the load did not stop", failure);
+            }
         }
     }
 
