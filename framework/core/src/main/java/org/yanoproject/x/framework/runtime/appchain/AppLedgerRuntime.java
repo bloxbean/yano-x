@@ -3971,6 +3971,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         });
     }
 
+    /** ADR-072 D8: the public document an effect executor product on this node serves under {@code name}. */
+    @Override
+    public Optional<String> effectDocument(String name) {
+        EffectRuntime current = effectRuntime;
+        return current == null ? Optional.empty() : current.publicDocument(name);
+    }
+
     /** ADR-059 addition 12: the settings the state machine sees, co-signing as wired now. */
     @Override
     public Optional<AnchorPublicationSettings> anchorPublication() {
@@ -6755,6 +6762,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             public EffectExecutorOperationalSnapshot
                     operationalSnapshot() {
                 return delegate.operationalSnapshot();
+            }
+
+            @Override
+            public Optional<String> publicDocument(String name) {
+                return delegate.publicDocument(name);
             }
 
             @Override
