@@ -245,10 +245,10 @@ final class ScriptAnchorService {
      * none is owed. It adds a retry only; the count and time triggers are unchanged.
      */
     private volatile long retryNotBeforeMs;
-    /** The anchor tx the failed round was built against; the retry is owed only while it is still the anchor. */
-    private volatile String retryAnchorTx;
-    /** The anchor tx when the current round started. */
-    private volatile String roundAnchorTx;
+    /** The thread output the failed round spent; the retry is owed only while it is still the thread output. */
+    private volatile String retryAnchorInput;
+    /** The thread output the current round spends. */
+    private volatile String roundAnchorInput;
     private volatile String lastError;
     /** Session-local committed-view observations; never interpreted as cluster state. */
     private volatile long observedAnchorCount;
@@ -901,7 +901,7 @@ final class ScriptAnchorService {
                         : true;
             }
             long retryAt = retryNotBeforeMs;
-            if (retryAt != 0 && !Objects.equals(lastAnchorTxHash, retryAnchorTx)) {
+            if (retryAt != 0 && anchorMovedFrom(retryAnchorInput)) {
                 // The anchor moved since the failure (a late confirmation, a heartbeat, a rollback): nothing is owed.
                 retryNotBeforeMs = 0L;
                 retryAt = 0L;
@@ -1078,7 +1078,7 @@ final class ScriptAnchorService {
                 cosign.signatures().put(selfHex, memberSigner.sign(built.bodyHash()));
             }
             pendingCosign = cosign;
-            roundAnchorTx = lastAnchorTxHash;
+            roundAnchorInput = outpointKey(built.anchorUtxo());
             lastAnchorAttemptAt = System.currentTimeMillis();
             diffuser.accept(TOPIC_SIGN, built.requestBody());
             log.info("Script-anchor co-sign round started: app blocks {}..{}, signers={}, bodyHash={}",
@@ -1176,8 +1176,24 @@ final class ScriptAnchorService {
      * and UTxO view once the backoff has passed, instead of waiting for every-blocks or the time trigger.
      */
     private void armRoundRetry() {
-        retryAnchorTx = roundAnchorTx;
+        retryAnchorInput = roundAnchorInput;
         retryNotBeforeMs = roundClock.getAsLong() + ROUND_RETRY_BACKOFF_MS;
+    }
+
+    /** Whether the thread output is visible and is no longer {@code spent}; false while the view is unavailable. */
+    private boolean anchorMovedFrom(String spent) {
+        if (spent == null)
+            return false;
+        try {
+            Utxo current = findAnchorUtxo(ledger.metaBytes(META_SCRIPT_POLICY_ID), ledger.metaBytes(META_SCRIPT_HASH));
+            return current != null && !spent.equals(outpointKey(current));
+        } catch (RuntimeException unavailable) {
+            return false; // keep the retry; the round itself reports the view
+        }
+    }
+
+    private static String outpointKey(Utxo utxo) {
+        return utxo.outpoint().txHash().toLowerCase(Locale.ROOT) + "#" + utxo.outpoint().index();
     }
 
     /**
