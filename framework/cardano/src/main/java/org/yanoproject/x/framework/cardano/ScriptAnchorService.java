@@ -1166,7 +1166,7 @@ final class ScriptAnchorService {
             recordFailure("assemble/submit", failure);
             String rejection = validationRejection(failure);
             if (rejection != null) {
-                logWarnSafely("Script-anchor submit rejected by ledger validation: {}", rejection);
+                logWarnSafely("Script-anchor submit rejected by ledger validation (rules: {})", rejection);
             }
         }
     }
@@ -1197,8 +1197,9 @@ final class ScriptAnchorService {
     }
 
     /**
-     * The rules and reasons of a Yano ledger-validation rejection, short and bounded, or null for any other failure.
-     * Read by class name so this module needs no runtime dependency.
+     * The rule identifiers of a Yano ledger-validation rejection (for example {@code OutsideValidityIntervalUTxO}),
+     * short and bounded, or null for any other failure. Rejection messages are not copied: a validation listener may
+     * supply them. Read by class name so this module needs no runtime dependency.
      */
     static String validationRejection(Throwable failure) {
         Throwable current = failure;
@@ -1213,16 +1214,15 @@ final class ScriptAnchorService {
                 int shown = 0;
                 for (Object error : errors) {
                     if (shown == 3) {
-                        out.append("; +").append(errors.size() - shown).append(" more");
+                        out.append(", +").append(errors.size() - shown).append(" more");
                         break;
                     }
                     if (error == null)
                         continue;
                     Object rule = error.getClass().getMethod("rule").invoke(error);
-                    Object message = error.getClass().getMethod("message").invoke(error);
                     if (shown > 0)
-                        out.append("; ");
-                    out.append(bounded(rule, 64)).append(": ").append(bounded(message, 160));
+                        out.append(", ");
+                    out.append(ruleIdentifier(rule));
                     shown++;
                 }
                 return shown == 0 ? null : out.toString();
@@ -1233,14 +1233,16 @@ final class ScriptAnchorService {
         return null;
     }
 
-    private static String bounded(Object value, int max) {
-        String text = String.valueOf(value);
-        StringBuilder out = new StringBuilder(Math.min(text.length(), max + 3));
-        for (int i = 0; i < text.length() && out.length() < max; i++) {
+    /** A rule name kept to identifier characters and 64 of them; anything else becomes '?'. */
+    private static String ruleIdentifier(Object rule) {
+        String text = String.valueOf(rule);
+        StringBuilder out = new StringBuilder(Math.min(text.length(), 67));
+        for (int i = 0; i < text.length() && out.length() < 64; i++) {
             char c = text.charAt(i);
-            out.append(Character.isISOControl(c) ? ' ' : c);
+            out.append(c < 128 && (Character.isLetterOrDigit(c) || c == '.' || c == '_' || c == '-' || c == ':')
+                    ? c : '?');
         }
-        if (text.length() > max)
+        if (text.length() > 64)
             out.append("...");
         return out.toString();
     }

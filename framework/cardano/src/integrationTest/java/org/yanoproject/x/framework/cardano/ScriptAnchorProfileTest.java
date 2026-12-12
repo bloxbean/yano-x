@@ -703,17 +703,17 @@ class ScriptAnchorProfileTest {
     }
 
     @Test
-    void aLedgerValidationRejectionIsSummarizedShortAndBounded() {
-        String reason = "Input not found\n" + "x".repeat(400);
+    void aLedgerValidationRejectionIsSummarizedAsBoundedRuleNamesOnly() {
+        String secret = "token=abc123";
         Throwable rejected = new IllegalStateException("wrapped", new TransactionValidationException(List.of(
-                new VetoableEvent.Rejection("UtxoRule", reason),
-                new VetoableEvent.Rejection("FeeRule", "fee too small"),
-                new VetoableEvent.Rejection("CollateralRule", "no collateral"),
-                new VetoableEvent.Rejection("ExtraRule", "extra"))));
+                new VetoableEvent.Rejection("OutsideValidityIntervalUTxO", "slot 5 outside [7, 607) " + secret),
+                new VetoableEvent.Rejection("Fee Rule\n" + "x".repeat(100), secret),
+                new VetoableEvent.Rejection("CollateralRule", secret),
+                new VetoableEvent.Rejection("ExtraRule", secret))));
         String summary = ScriptAnchorService.validationRejection(rejected);
-        assertThat(summary).startsWith("UtxoRule: Input not found x").contains("; FeeRule: fee too small")
-                .endsWith("; +1 more").doesNotContain("\n").doesNotContain("ExtraRule");
-        assertThat(summary.length()).isLessThan(500);
+        assertThat(summary).startsWith("OutsideValidityIntervalUTxO, Fee?Rule?x").contains("..., CollateralRule")
+                .endsWith(", +1 more").doesNotContain(secret).doesNotContain("\n").doesNotContain("ExtraRule");
+        assertThat(summary.length()).isLessThan(200);
         assertThat(ScriptAnchorService.validationRejection(new IllegalStateException("submit rejected"))).isNull();
     }
 
