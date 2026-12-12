@@ -86,6 +86,7 @@ final class SealCommand {
         String devnetTtl = "devnet".equals(draft.network()) ? Long.toString(devnetAnchorValidity(distribution)) : null;
         for (Draft.Chain chain : draft.chains()) overrides.put(chain.id(), overrides(draft, chain, cards, devnetTtl));
 
+        Map<String, List<String>> derivedSummaries = new TreeMap<>();
         AppChainSealResolver.SealHooks hooks = new AppChainSealResolver.SealHooks() {
             @Override
             public Map<String, String> overrides(String chainId) {
@@ -99,11 +100,13 @@ final class SealCommand {
             }
 
             @Override
+            public void derived(String chainId, String derivation, List<String> summary) {
+                derivedSummaries.put(chainId, summary);
+            }
+
+            @Override
             public String genesisId(String chainId, Map<String, String> settings, JsonNode composite) {
-                Map<String, Object> input = new LinkedHashMap<>();
-                input.put("settings", new TreeMap<>(settings));
-                if (composite != null) input.put("composite", composite);
-                return SealedApp.genesisId(draft.invite(), chainId, input);
+                return chainGenesisId(draft.invite(), chainId, settings, composite);
             }
         };
         List<AppChainSealResolver.ResolvedChain> resolved;
@@ -153,6 +156,11 @@ final class SealCommand {
         NodeDir.write(output, sealed.toJson());
         terminal.ok("Sealed " + output);
         Show.sealed(terminal, sealed);
+        // ADR-072 D5: what each gateway derives, for the operators to read out and compare with their own join.
+        derivedSummaries.forEach((chainId, summary) -> {
+            terminal.say("  " + chainId + " gateway:");
+            summary.forEach(line -> terminal.say("    " + line));
+        });
         warnings.forEach(terminal::warn);
         for (SealedApp.ChainGenesis chain : chains) {
             String machine = chain.settings().get("state-machine");
@@ -217,6 +225,17 @@ final class SealCommand {
         return Integer.toString(wanted);
     }
 
+    /**
+     * A chain's configured genesis id: the invite, the chain id and the settings it covers, with the composite
+     * definition when there is one. Seal computes it, and join recomputes it for a planned chain (ADR-072 D4).
+     */
+    static String chainGenesisId(String invite, String chainId, Map<String, String> settings, JsonNode composite) {
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("settings", new TreeMap<>(settings));
+        if (composite != null) input.put("composite", composite);
+        return SealedApp.genesisId(invite, chainId, input);
+    }
+
     private static Map<String, String> overrides(Draft draft, Draft.Chain chain, Map<String, MemberCard> cards,
                                                  String devnetTtl) {
         Map<String, String> values = new TreeMap<>();
@@ -230,6 +249,9 @@ final class SealCommand {
         if (chain.anchor() != null) {
             values.put("anchor.mode", chain.anchor().mode());
             values.put("anchor.every-blocks", Integer.toString(chain.anchor().everyBlocks()));
+        } else if (chain.gateway() != null) {
+            // ADR-072 D3: a gateway pins a script anchor, so a gateway chain anchors in script mode by default.
+            values.put("anchor.mode", "script");
         }
         for (String key : chain.settings().keySet()) {
             if (RESERVED.contains(key) || key.startsWith("sequencer.") || key.startsWith("membership.")
@@ -240,6 +262,10 @@ final class SealCommand {
             }
             if (key.startsWith("topics.")) {
                 throw CliException.failure("Chain " + chain.id() + ": set topic policies in the chain's topics: "
+                        + "block, not under settings:");
+            }
+            if (key.startsWith("gateway.")) {
+                throw CliException.failure("Chain " + chain.id() + ": write the gateway plan in the chain's gateway: "
                         + "block, not under settings:");
             }
             switch (AppChainSealResolver.settingPlace(key)) {
@@ -264,6 +290,8 @@ final class SealCommand {
             // The resolver checks the complete seed, host defaults included, with the host's own parser.
             values.putAll(topicSettings(chain.topics(), cards));
         }
+        // ADR-072 D2: the plan is sealed under gateway.; the gateway's genesis derivation checks its fields.
+        values.putAll(chain.gatewaySettings());
         if ("true".equals(chain.settings().get("anchor.enabled"))) {
             throw CliException.failure("Chain " + chain.id() + ": anchoring is turned on later with "
                     + "`yano.sh appchain anchor`, not in the draft");

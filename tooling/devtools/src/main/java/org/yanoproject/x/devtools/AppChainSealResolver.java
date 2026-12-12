@@ -47,6 +47,13 @@ public final class AppChainSealResolver {
          * @return 64 lowercase hex characters
          */
         String genesisId(String chainId, Map<String, String> settings, JsonNode composite);
+
+        /**
+         * Receives what a plugin genesis derivation derived for a planned chain (ADR-072 D3), for the operator to read
+         * out and compare: the contribution's name and its summary lines.
+         */
+        default void derived(String chainId, String derivation, List<String> summary) {
+        }
     }
 
     public record ChainRequest(
