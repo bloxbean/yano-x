@@ -1650,6 +1650,12 @@ incomplete restore; they do not protect against someone with write access to the
 ledger directory, who could equally remove the manifest. Keep that directory
 writable only by the node's operator.
 
+**Ledger format.** A new store is stamped with the ledger format id of the
+build that created it (`ledger_format` in its meta), and a snapshot carries it.
+Stores written before the ADR-071 formats are refused at open, as is any store
+whose id is missing or different: wipe the store and redeploy the chain. There
+is no upgrade path.
+
 Older builds wrote a `.manifest-verified` marker before binding. A ledger that
 carries only that marker is checked again on its first start after an upgrade:
 the manifest signature and chain id are verified, but not the file hashes,

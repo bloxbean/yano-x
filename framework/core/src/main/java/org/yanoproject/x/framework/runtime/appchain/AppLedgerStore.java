@@ -135,6 +135,13 @@ public final class AppLedgerStore implements AutoCloseable {
             "state_commitment_fingerprint".getBytes(StandardCharsets.UTF_8);
     private static final byte[] KEY_STATE_GENESIS_ID =
             "state_commitment_genesis_id".getBytes(StandardCharsets.UTF_8);
+    /** The ledger format this build writes and reads ({@link #LEDGER_FORMAT}), stamped when the store is created. */
+    static final byte[] KEY_LEDGER_FORMAT = "ledger_format".getBytes(StandardCharsets.UTF_8);
+    /**
+     * The one ledger format id of this build: changed when the stored formats change (ADR-071 §7). There is no
+     * upgrade path: a store with another id, or none, was written before the current formats and is refused at open.
+     */
+    static final byte[] LEDGER_FORMAT = "yano-x-app-ledger/adr-071".getBytes(StandardCharsets.US_ASCII);
     private static final String KEY_MPF_PROOF_PRUNE_WATERMARK =
             "mpf_proof_prune_watermark";
     private static final String KEY_MPF_PROOF_GC_COMPLETED_WATERMARK =
@@ -265,6 +272,7 @@ public final class AppLedgerStore implements AutoCloseable {
                     this, jmtStore, stateCommitmentIdentity, stateCommitFaults);
             stateCommitFaults.at(
                     StateCommitFaultInjector.FaultPoint.BEFORE_RESTART_VERIFICATION);
+            verifyLedgerFormat(path);
             verifyRetainedStateIdentity();
             backfillTipTimestamp();
             stateCommitFaults.at(
@@ -715,6 +723,30 @@ public final class AppLedgerStore implements AutoCloseable {
     /** Committed state root, or null before the first block. */
     byte[] stateRoot() {
         return getMeta(KEY_STATE_ROOT);
+    }
+
+    /**
+     * ADR-071 §7: stores written before the ADR-071 formats are refused at open. A store without any block and without
+     * a format id is new and is stamped with {@link #LEDGER_FORMAT}; every other store must carry exactly that id.
+     * The state root, the genesis identity and every on-chain digest are untouched: the id is node-local meta.
+     */
+    private void verifyLedgerFormat(String path) {
+        byte[] retained = getMeta(KEY_LEDGER_FORMAT);
+        if (retained == null && tipHeight() == 0 && getMeta(KEY_STATE_PROFILE) == null) {
+            try (WriteOptions options = new WriteOptions().setSync(true)) {
+                db.put(metaCf, options, KEY_LEDGER_FORMAT, LEDGER_FORMAT);
+            } catch (RocksDBException failure) {
+                throw new RuntimeException("Failed to record the app ledger format", failure);
+            }
+            return;
+        }
+        if (!Arrays.equals(retained, LEDGER_FORMAT)) {
+            throw new IllegalStateException("The app ledger at " + path + " was written in "
+                    + (retained == null ? "an unmarked format" : "format '"
+                    + new String(retained, StandardCharsets.US_ASCII) + "'") + ", not '"
+                    + new String(LEDGER_FORMAT, StandardCharsets.US_ASCII) + "': stores written before the ADR-071"
+                    + " formats are refused at open. Wipe the store and redeploy the chain.");
+        }
     }
 
     /** Fail closed if this RocksDB belongs to another ADR-025 chain generation. */
