@@ -103,6 +103,9 @@ import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotSo
 import org.yanoproject.x.framework.api.appchain.snapshot.SnapshotCanonicalCodec;
 import org.yanoproject.x.framework.api.appchain.snapshot.SnapshotDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
+import org.yanoproject.x.framework.api.appchain.genesis.EffectiveStateIdentity;
+import org.yanoproject.x.framework.api.appchain.genesis.GenesisDerivationProvider;
+import org.yanoproject.x.framework.api.appchain.genesis.GenesisDerivations;
 import org.yanoproject.x.framework.api.appchain.state.StateIntegrityReport;
 import org.yanoproject.x.framework.api.appchain.state.StateProof;
 import org.yanoproject.x.framework.api.appchain.state.StateProofEnvelope;
@@ -663,18 +666,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             String effectiveStateMachineId = stateMachine == null
                     ? config.stateMachineId()
                     : Objects.requireNonNull(stateMachine.id(), "AppStateMachine.id returned null");
-            StateCommitmentIdentity baseStateIdentity = StateCommitmentIdentity.fromSettings(
-                    config.pluginSettings());
-            // ADR-071 D1: every chain carries the per-block entry; its format is part of the state identity.
-            StateCommitmentIdentity blockIndexedStateIdentity =
-                    baseStateIdentity.withApplicationProfile(FinalizedBlockMessageRootIndex.formatDigest());
-            StateCommitmentIdentity applicationStateIdentity = blockIndexedStateIdentity;
-            if (!OrderedLogStateMachine.ID.equals(effectiveStateMachineId)) {
-                applicationStateIdentity = FinalizedMessageIndexedStateMachine.configuration(
-                                config.pluginSettings(), consensusProfile.maxBlockMessages())
-                        .map(index -> blockIndexedStateIdentity.withApplicationProfile(index.digest()))
-                        .orElse(blockIndexedStateIdentity);
-            }
+            // ADR-071 D1, ADR-072 D3: the settings-only fold (the per-block entry's format on every chain, the
+            // finalized-message index when configured), shared with seal and join.
+            StateCommitmentIdentity applicationStateIdentity = EffectiveStateIdentity.of(
+                    config.pluginSettings(), effectiveStateMachineId, consensusProfile.maxBlockMessages());
             AuthenticatedSnapshotSettings snapshotSettings =
                     AuthenticatedSnapshotSettings.from(config);
             StateCommitmentIdentity provisionalStateIdentity = snapshotSettings.enabled()
@@ -794,6 +789,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             } else {
                 this.stateCommitmentIdentity = applicationStateIdentity;
             }
+            requireGenesisDerivations(effectiveStateMachineId);
             this.stateMachine = effectiveStateMachine;
             // ADR-071 D1: the framework's per-block entry subject joins the machine's own.
             List<ProofSubjectProvider> proofSubjectProviders = new ArrayList<>(
@@ -7785,6 +7781,21 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         return Objects.requireNonNull(provider.create(config.chainId(), config.pluginSettings()),
                 "MembershipHandoffGateProvider.create returned null");
+    }
+
+    /**
+     * ADR-072 D4 (node start): a chain whose settings carry a genesis-derivation plan starts only when every derived
+     * setting equals the plugin's derivation from this runtime's effective genesis id, and that id is the settings-only
+     * fold of the settings without the derived namespaces. A plan no registered contribution reads is refused too.
+     */
+    private void requireGenesisDerivations(String stateMachineId) {
+        // A chain without a plan has nothing derived; its providers are not resolved.
+        if (!GenesisDerivations.hasPlan(config.pluginSettings())) return;
+        List<GenesisDerivationProvider> providers = pluginProviders.names(GenesisDerivationProvider.class).stream()
+                .map(name -> pluginProviders.require(GenesisDerivationProvider.class, name)).toList();
+        GenesisDerivations.requireDerived(providers, config.chainId(), protocolMagic, stateCommitmentIdentity,
+                GenesisDerivations.chainSettings(config.pluginSettings(), config.stateMachineId()), stateMachineId,
+                consensusProfile.maxBlockMessages());
     }
 
     /**
