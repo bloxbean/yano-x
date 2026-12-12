@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfileCommitment;
 import org.yanoproject.x.framework.api.appchain.consensus.ConsensusContext;
 import org.yanoproject.x.framework.api.appchain.consensus.ConsensusQuorum;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
 import org.yanoproject.x.framework.api.appchain.topics.TopicKeys;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
@@ -506,7 +507,10 @@ public final class TopicPolicyAcceptance {
     }
 
     private BindingReceiptV1 receipt(String id, int node) {
-        return BindingReceiptV1.decode(clients[node].query("composite/binding-receipt-v1/" + id, new byte[0]).payload());
+        // ADR-071 D2: a binding receipt is the outcome record of composite.event-bindings keyed by the message id.
+        var located = clients[node].outcomeProof(BindingReceiptV1.OUTCOME_SOURCE, Hex.decode(id), null)
+                .orElseThrow(() -> new AssertionError("no binding receipt for " + id));
+        return BindingReceiptV1.decode(OutcomeRecordV1.decode(located.proof().record()).body());
     }
 
     private void balance(long expected) {

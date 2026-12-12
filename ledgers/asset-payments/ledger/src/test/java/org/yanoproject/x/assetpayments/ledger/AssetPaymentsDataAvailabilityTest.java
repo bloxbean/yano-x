@@ -122,7 +122,8 @@ class AssetPaymentsDataAvailabilityTest {
                 PaymentsHarness.KEYS.exitLeafKey(id, account))) {
             assertThat(discloses(machine, disclosed)).as(new String(disclosed, StandardCharsets.US_ASCII)).isTrue();
         }
-        for (byte[] redacted : List.of(AssetPaymentsContract.usedKey(id), AssetPaymentsContract.usedQueueKey(0),
+        for (byte[] redacted : List.of(AssetPaymentsContract.intentMarkerKey(id),
+                PaymentsHarness.INTENT_WINDOW.bucketKey(0), PaymentsHarness.INTENT_WINDOW.metaKey(),
                 AssetPaymentsContract.grantKey(id), AssetPaymentsContract.usageKey(id, id),
                 AssetPaymentsContract.receiptKey(id), AssetPaymentsContract.intentClaimKey(id),
                 AssetPaymentsContract.settleQueueKey(id, 0, 0), AssetPaymentsContract.settleBatchKey(0),
