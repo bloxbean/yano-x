@@ -121,7 +121,8 @@ class AuthenticatedMapProofBundleTest {
                         AuthenticatedMapProofBundle.ENTRY, entryKey, entry, entryProof)),
                 List.of(outcomes.fact(AuthenticatedMapProofBundle.RECEIPT, 2, tree, root)));
         assertThat(misbound.verify(trusted)).isFalse();
-        // A receipt claimed under a lookup key it was not proved under fails the outcome proof.
+        // A receipt claimed under a lookup key it was not proved under fails the outcome proof, even when its body
+        // names that key's message and matches the action.
         var misnamed = new AuthenticatedMapProofBundle(
                 AuthenticatedMapProofBundle.Kind.BASIC, CHAIN,
                 ProofVerifier.JMT_BLAKE2B256_V1, GENESIS, 1, Hex.encode(root),
@@ -131,7 +132,7 @@ class AuthenticatedMapProofBundleTest {
                 List.of(new AuthenticatedMapProofBundle.OutcomeFact(AuthenticatedMapProofBundle.RECEIPT,
                         AuthenticatedMapContract.STATE_MACHINE_ID,
                         AuthenticatedMapContract.receiptOutcomeKey(Hex.decode("44".repeat(32))),
-                        outcomes.fact(AuthenticatedMapProofBundle.RECEIPT, 1, tree, root).proof())));
+                        outcomes.fact(AuthenticatedMapProofBundle.RECEIPT, 2, tree, root).proof())));
         assertThat(misnamed.verify(trusted)).isFalse();
         var unrelatedEntryBundle = new AuthenticatedMapProofBundle(
                 AuthenticatedMapProofBundle.Kind.BASIC, CHAIN,
