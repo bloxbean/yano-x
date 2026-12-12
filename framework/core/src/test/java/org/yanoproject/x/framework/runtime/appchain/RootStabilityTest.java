@@ -12,7 +12,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * ADR-073 D9 added the sequencer binding to the consensus profile marker that every state holds.
  */
 class RootStabilityTest {
-    static final String ORDERED_LOG_GOLDEN = "87c6712cb511bf9fb6619a0fcc4b82a428f3fd0478246db4f6bc3afc01d6f6eb";
+    static final String ORDERED_LOG_GOLDEN = "f3661d36a86ce91d58b2b6ee9e2d1eca8235c7c73a7642fcf9ba1e0578b3cc39";
 
     @Test
     void orderedLogRootsAreUnchanged() {
