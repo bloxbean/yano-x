@@ -245,7 +245,7 @@ final class AppChainProjectResolver {
         materializeStateCommitmentIdentity(
                 blueprint.metadata().name(), chain, sortedCapabilities, consensus, prefix);
         if (!planned.isEmpty()) {
-            expandGenesisDerivations(blueprint, chain.chainId(), planned, consensus, prefix);
+            expandGenesisDerivations(blueprint, chain.chainId(), planned, consensus, nodeTemplate, prefix);
         }
 
         Map<String, String> bindingDigests = chain.composite() == null ? Map.of()
@@ -336,8 +336,8 @@ final class AppChainProjectResolver {
         List<String> draftKeys = new ArrayList<>(hooks.overrides(chainId).keySet());
         draftKeys.addAll(hooks.nodeSettings(chainId).keySet());
         try (BindingPluginEnvironment environment = derivationPlugins(blueprint, chainId)) {
-            var planned = AppChainGenesisDerivations.prepare(chainId, blueprint.spec().network(), settings, draftKeys,
-                    environment.providers());
+            var planned = AppChainGenesisDerivations.prepare(chainId, blueprint.spec().network(),
+                    hooks.networkMagic(blueprint.spec().network()), settings, draftKeys, environment.providers());
             consensus.keySet().removeIf(key -> key.startsWith(prefix));
             settings.forEach((key, value) -> consensus.put(prefix + key, value));
             return planned.stream().map(provider -> provider.id()).toList();
@@ -349,13 +349,17 @@ final class AppChainProjectResolver {
      * fold, derives every planned namespace from it and writes them into the sealed settings.
      */
     private void expandGenesisDerivations(AppChainProjectModel.Blueprint blueprint, String chainId,
-                                          List<String> plannedIds, Map<String, String> consensus, String prefix) {
+                                          List<String> plannedIds, Map<String, String> consensus,
+                                          Map<String, String> nodeTemplate, String prefix) {
         try (BindingPluginEnvironment environment = derivationPlugins(blueprint, chainId)) {
             var planned = AppChainGenesisDerivations.providers(environment.providers()).stream()
                     .filter(provider -> plannedIds.contains(provider.id())).toList();
-            long magic = AppChainGenesisDerivations.networkMagic(blueprint.spec().network()).orElseThrow();
+            long magic = hooks.networkMagic(blueprint.spec().network()).orElseThrow();
             var expansion = AppChainGenesisDerivations.expand(planned, chainId, magic, suffix(consensus, prefix));
             expansion.consensus().forEach((key, value) -> consensus.put(prefix + key, value));
+            // A1 (r5): the derivation's node-local values (the executor's non-secret pins) are sealed as node
+            // settings, which join writes into every node's configuration and node start compares.
+            expansion.nodeLocal().forEach((key, value) -> nodeTemplate.put(prefix + key, value));
             expansion.summaries().forEach((name, summary) -> hooks.derived(chainId, name, summary));
         }
     }

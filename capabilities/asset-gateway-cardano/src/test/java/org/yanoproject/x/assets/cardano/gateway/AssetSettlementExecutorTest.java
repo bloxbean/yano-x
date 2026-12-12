@@ -1237,6 +1237,42 @@ class AssetSettlementExecutorTest {
 
     /** M4S2-F1 non-blocking: with two vaults configured, the refusal reported is the spent vault's own. */
     @Test
+    void referenceScriptOutpointsAreOptionalUntilTheNodeBuilds() throws Exception {
+        // ADR-072 D5: a node starts before deploy, without the reference-script outpoints; it co-signs and
+        // reconciles, and the owner and an exit relayer, which build with them, refuse until verify writes them.
+        Map<String, String> member = config(false);
+        member.remove("vaults.0.script-ref");
+        member.remove("vaults.0.shard-script-ref");
+        assertThat(AssetSettlementSettings.parse(member).scriptRefs()).isEmpty();
+        Map<String, String> owner = config(true);
+        owner.remove("vaults.0.script-ref");
+        owner.remove("vaults.0.shard-script-ref");
+        assertThatThrownBy(() -> AssetSettlementSettings.parse(owner))
+                .hasMessageContaining("run gateway verify");
+        Map<String, String> relayer = new LinkedHashMap<>(member);
+        Path key = temp.resolve("relayer.skey");
+        Files.writeString(key, HexFormat.of().formatHex(FEE_SEED));
+        relayer.put("exit-relayer.enabled", "true");
+        relayer.put("exit-relayer.fee-wallet.key-file", key.toString());
+        assertThatThrownBy(() -> AssetSettlementSettings.parse(relayer))
+                .hasMessageContaining("run gateway verify");
+        Map<String, String> half = config(false);
+        half.remove("vaults.0.shard-script-ref");
+        assertThatThrownBy(() -> AssetSettlementSettings.parse(half))
+                .hasMessageContaining("vaults.0.shard-script-ref");
+        Map<String, String> twoVaults = config(false);
+        twoVaults.put("vaults.1.asset", "lovelace");
+        twoVaults.put("vaults.1.script-hash", HexFormat.of().formatHex(ADA_VAULT_HASH));
+        twoVaults.put("vaults.1.address", enterprise(ADA_VAULT_HASH));
+        twoVaults.put("vaults.1.shard-policy-id", SettlementFixtures.shardPolicy(0xa3));
+        twoVaults.put("vaults.1.shard-seed", SettlementFixtures.seed(0xa3));
+        twoVaults.put("vaults.1.shard-script-hash", HexFormat.of().formatHex(ADA_SHARD_HASH));
+        twoVaults.put("vaults.1.shard-address", enterprise(ADA_SHARD_HASH));
+        assertThatThrownBy(() -> AssetSettlementSettings.parse(twoVaults))
+                .hasMessageContaining("every vault or of none");
+    }
+
+    @Test
     void aMemberWithTwoVaultsReportsTheSpentVaultsRefusal() throws Exception {
         seed(500);
         Node owner = new Node(OWNER_SEED);

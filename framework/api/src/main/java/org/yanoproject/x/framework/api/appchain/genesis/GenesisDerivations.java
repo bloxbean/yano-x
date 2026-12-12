@@ -107,6 +107,23 @@ public final class GenesisDerivations {
         return differences;
     }
 
+    /**
+     * ADR-072 A1 (r5): how a node's settings differ from a derivation's node-local values (the values seal writes into
+     * every node's configuration, such as an executor's non-secret pins): each must be present with the derived value.
+     */
+    public static List<String> nodeLocalDifferences(Map<String, String> settings, Map<String, String> expected) {
+        List<String> differences = new ArrayList<>();
+        for (Map.Entry<String, String> entry : new java.util.TreeMap<>(expected).entrySet()) {
+            String actual = settings.get(entry.getKey());
+            if (actual == null) {
+                differences.add(entry.getKey() + " is missing (derived: " + entry.getValue() + ")");
+            } else if (!actual.equals(entry.getValue())) {
+                differences.add(entry.getKey() + " is " + actual + ", derived " + entry.getValue());
+            }
+        }
+        return differences;
+    }
+
     /** The providers that {@code settings} carry a plan for. */
     public static List<GenesisDerivationProvider> plannedProviders(List<GenesisDerivationProvider> providers,
                                                                    Map<String, String> settings) {
@@ -157,6 +174,11 @@ public final class GenesisDerivations {
                 throw new IllegalArgumentException("chain " + chainId + ": the settings derived by "
                         + provider.id() + " differ from its derivation (ADR-072 I68): "
                         + String.join("; ", differences));
+            }
+            List<String> local = nodeLocalDifferences(settings, derivation.nodeLocal());
+            if (!local.isEmpty()) {
+                throw new IllegalArgumentException("chain " + chainId + ": this node's settings differ from the"
+                        + " node-local values " + provider.id() + " derives (ADR-072 A1): " + String.join("; ", local));
             }
         }
     }

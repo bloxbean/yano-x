@@ -31,7 +31,10 @@ public final class AppChainGenesisDerivations {
     private AppChainGenesisDerivations() {
     }
 
-    /** The L1 network magic of a public network a plan may be sealed on; empty for the lead-produced devnet. */
+    /**
+     * The L1 network magic of a public network a plan may be sealed on; empty for the lead-produced devnet and for
+     * DevKit, whose magic its operators read from DevKit's genesis (ADR-072 D7).
+     */
     public static OptionalLong networkMagic(String network) {
         return switch (network == null ? "" : network) {
             case "mainnet" -> OptionalLong.of(764_824_073L);
@@ -64,8 +67,9 @@ public final class AppChainGenesisDerivations {
      * @param draftKeys  the keys the draft sets
      * @return the planned providers, empty for a chain without a plan
      */
-    static List<GenesisDerivationProvider> prepare(String chainId, String network, Map<String, String> consensus,
-                                                   List<String> draftKeys, PluginProviderRegistry registry) {
+    static List<GenesisDerivationProvider> prepare(String chainId, String network, OptionalLong networkMagic,
+                                                   Map<String, String> consensus, List<String> draftKeys,
+                                                   PluginProviderRegistry registry) {
         if (!planned(consensus)) return List.of();
         List<GenesisDerivationProvider> all = providers(registry);
         GenesisDerivations.requireClaimed(all, chainId, consensus);
@@ -77,9 +81,9 @@ public final class AppChainGenesisDerivations {
                     + (authored.size() == 1 ? " is" : " are") + " derived from the chain's plan at seal and cannot be"
                     + " set in the draft (ADR-072 I67)");
         }
-        long magic = networkMagic(network).orElseThrow(() -> new IllegalArgumentException("chain " + chainId
-                + ": a gateway plan is sealed on preview, preprod or mainnet, whose network magic is fixed; network "
-                + network + " has none"));
+        long magic = networkMagic.orElseThrow(() -> new IllegalArgumentException("chain " + chainId
+                + ": a gateway plan is sealed on devkit, preview, preprod or mainnet, whose network magic is known;"
+                + " network " + network + " has none"));
         if ("true".equals(consensus.get(SNAPSHOTS_ENABLED))) {
             throw new IllegalArgumentException("chain " + chainId + ": a planned chain cannot enable authenticated"
                     + " snapshots, whose identity profile depends on the constructed machine");
@@ -103,6 +107,16 @@ public final class AppChainGenesisDerivations {
     public record Expansion(List<String> namespaces, StateCommitmentIdentity effectiveIdentity,
                             Map<String, String> consensus, Map<String, String> nodeLocal,
                             Map<String, List<String>> summaries) {
+        /** The effective genesis id (G_eff) the derivation used. */
+        public byte[] effectiveGenesisId() {
+            return effectiveIdentity.genesisId();
+        }
+
+        /** How a node's settings differ from the derived node-local values (A1: present, with the derived value). */
+        public List<String> nodeLocalDifferences(Map<String, String> settings) {
+            return GenesisDerivations.nodeLocalDifferences(settings, nodeLocal);
+        }
+
         /** The keys of {@code settings} in one of the derived namespaces, sorted. */
         public List<String> derivedKeys(Map<String, String> settings) {
             return GenesisDerivations.derivedKeys(namespaces, settings);
@@ -156,13 +170,13 @@ public final class AppChainGenesisDerivations {
      *
      * @param sealed the chain's sealed consensus settings, keys relative to the chain prefix
      */
-    public static Expansion requireSealed(Path plugins, String chainId, String network, Map<String, String> sealed)
-            throws IOException {
+    public static Expansion requireSealed(Path plugins, String chainId, String network, OptionalLong networkMagic,
+                                          Map<String, String> sealed) throws IOException {
         if (!planned(sealed)) return null;
         // A distribution without bundles provides no derivation, so the plan is refused as unread.
-        if (!hasBundles(plugins)) return compare(List.of(), chainId, network, sealed);
+        if (!hasBundles(plugins)) return compare(List.of(), chainId, network, networkMagic, sealed);
         try (BindingPluginEnvironment environment = BindingPluginEnvironment.open(plugins)) {
-            return compare(providers(environment.providers()), chainId, network, sealed);
+            return compare(providers(environment.providers()), chainId, network, networkMagic, sealed);
         }
     }
 
@@ -174,8 +188,8 @@ public final class AppChainGenesisDerivations {
     }
 
     static Expansion compare(List<GenesisDerivationProvider> all, String chainId, String network,
-                                   Map<String, String> sealed) {
-        long magic = networkMagic(network).orElseThrow(() -> new IllegalArgumentException("chain " + chainId
+                             OptionalLong networkMagic, Map<String, String> sealed) {
+        long magic = networkMagic.orElseThrow(() -> new IllegalArgumentException("chain " + chainId
                 + " carries a gateway plan on network " + network + ", which has no fixed network magic"));
         GenesisDerivations.requireClaimed(all, chainId, sealed);
         List<GenesisDerivationProvider> planned = GenesisDerivations.plannedProviders(all, sealed);

@@ -1,0 +1,23 @@
+baseline: 6 test selections pass on the unmutated tree
+
+D9   KILLED        a step broadcasts before persisting its signed transaction  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
+I75  KILLED        a retry builds a new transaction instead of rebroadcasting the persisted one  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
+D9   KILLED        a step returns before the stability depth  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
+D9   KILLED        expiry compares the tip's slot with the TTL (sparse blocks shorten it)  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
+D9   KILLED        a transaction in the chain up to the block at depth counts as expired  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
+I74  KILLED        coin selection sees the reserved seeds  [:tooling:appchain-gateway:test --tests *VerificationTest]
+T6   KILLED        verify does not name a shard mint for another vault  [:tooling:appchain-gateway:test --tests *VerificationTest]
+T6   KILLED        verify accepts a thread token named for another validator  [:tooling:appchain-gateway:test --tests *VerificationTest]
+T8   KILLED        verify accepts a thread mint that does not spend its seed  [:tooling:appchain-gateway:test --tests *VerificationTest]
+T8   KILLED        deploy does not name the new ceremony for a seed spent by another transaction  [:tooling:appchain-gateway:test --tests *VerificationTest]
+D9   KILLED        a transaction that cannot be built escapes the step's refusal  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
+D5   KILLED        anchor takes a pinned identity's thread policy as an existing thread  [:tooling:appchain-cli:test --tests *DevKitTest]
+D7   KILLED        DevKit's slot clock ignores the genesis slot length  [:tooling:appchain-cli:test --tests *DevKitTest]
+D5   KILLED        the owner starts without the reference-script outpoints  [:capabilities:asset-gateway-cardano:test --tests *AssetSettlementExecutorTest]
+D5   KILLED        a node accepts the reference outpoints of some vaults only  [:capabilities:asset-gateway-cardano:test --tests *AssetSettlementExecutorTest]
+A1   KILLED        seal does not write the executor pins  [:tooling:devtools:integrationTest --tests *GatewayPlanSealIT]
+A1   KILLED        node start does not compare the executor pins  [:tooling:devtools:integrationTest --tests *GatewayPlanSealIT]
+A1   KILLED        join does not compare the sealed executor pins  [:tooling:appchain-cli:test --tests *GatewayPlanCeremonyTest]
+D5   KILLED        new accepts a hand-written seed-tx  [:tooling:appchain-cli:test --tests *GatewayPlanCeremonyTest]
+
+19 of 19 mutations killed by their tests; 0 expected survivors; 0 unexpected

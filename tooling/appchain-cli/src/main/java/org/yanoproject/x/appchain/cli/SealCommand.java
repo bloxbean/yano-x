@@ -108,6 +108,11 @@ final class SealCommand {
             public String genesisId(String chainId, Map<String, String> settings, JsonNode composite) {
                 return chainGenesisId(draft.invite(), chainId, settings, composite);
             }
+
+            @Override
+            public java.util.OptionalLong networkMagic(String network) {
+                return DevKit.networkMagic(network);
+            }
         };
         List<AppChainSealResolver.ResolvedChain> resolved;
         try {
@@ -239,7 +244,13 @@ final class SealCommand {
     private static Map<String, String> overrides(Draft draft, Draft.Chain chain, Map<String, MemberCard> cards,
                                                  String devnetTtl) {
         Map<String, String> values = new TreeMap<>();
-        if (!"devnet".equals(draft.network())) {
+        if (DevKit.is(draft.network())) {
+            // ADR-072 D7: DevKit's L1 genesis id is sealed, as a public network's is known; depth 2 as on a devnet.
+            values.put("l1.stability-depth", Integer.toString(DEVNET_OBSERVER_STABILITY_DEPTH));
+            byte[] shelley = DevKit.genesis("shelley");
+            values.put(DevKit.GENESIS_ID, DevKit.sha256(shelley));
+            if (chain.gateway() != null) values.putAll(DevKit.anchorSlotClock(shelley));
+        } else if (!"devnet".equals(draft.network())) {
             values.put("l1.stability-depth", "36");
         } else if (chain.settings().keySet().stream().anyMatch(key -> key.startsWith("observers."))) {
             // An observer needs a stable L1 reference, which depth 0 turns off; two blocks are enough on a devnet.

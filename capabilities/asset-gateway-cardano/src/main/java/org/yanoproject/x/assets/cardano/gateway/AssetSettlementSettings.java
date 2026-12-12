@@ -48,6 +48,10 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  *                                   shard-backend must be the payout observer's
  * vaults.N.script-ref               txhash#index of the output carrying the vault reference script
  * vaults.N.shard-script-ref         txhash#index of the output carrying the shard reference script
+ *                                   (ADR-072 D5: node-local and optional; they exist only after gateway deploy, and
+ *                                   gateway verify or gateway role writes them. Every vault has both or none; without
+ *                                   them the node co-signs, reconciles and guards the forced inbox, and the owner and
+ *                                   an exit relayer, which build with them, refuse to start)
  * anchor.*                          as for asset-anchor-v1 (the pinned anchor identity, D8b)
  * exit-mode.policy-id, exit-mode.script-hash
  * continuation-floor                the vault profile's continuationFloor (lovelace)
@@ -117,7 +121,8 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * open-vault.exit-delegate-hash     56 hex: the exit delegate e (D14) the open vault takes as its last parameter
  * open-vault.continuation-floor     the genesis open-vault.continuation-floor, the open vault's continuationFloor
  * open-vault.script-ref, open-vault.shard-script-ref, open-vault.exit-delegate-script-ref
- *                                   txhash#index of the outputs carrying the three reference scripts
+ *                                   txhash#index of the outputs carrying the three reference scripts (all or none,
+ *                                   as the dedicated vaults' references)
  * </pre>
  * At startup the selected backend's {@code e} and open vault for these parameters must equal the pins and each be
  * below the 15,500-byte size guard (C3); otherwise startup fails.
@@ -152,7 +157,7 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
      * ADR-065: the open vault this executor serves (one scope for every lane, D12): its pins, from which every lane's
      * are derived at runtime from the committed registry, and its reference scripts.
      */
-    record OpenVault(OpenVaultPins pins, OpenRefs refs) {
+    record OpenVault(OpenVaultPins pins, Optional<OpenRefs> refs) {
     }
 
     /** The reference-script outputs of the open vault: the vault, its shard and its exit delegate {@code e}. */
@@ -354,8 +359,15 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                     exitHash, claimPrefix,
                     depositPrefix, statusKey, floor, maxSettle, maxExit, maxPause, vaults.shardBackend(),
                     programmable));
-            refs.put(vault.vaultId(), new ScriptRefs(outpoint(required(extra, "script-ref"), prefix + "script-ref"),
-                    outpoint(required(extra, "shard-script-ref"), prefix + "shard-script-ref")));
+            if (extra.containsKey("script-ref") || extra.containsKey("shard-script-ref")) {
+                if (!extra.containsKey("script-ref") || !extra.containsKey("shard-script-ref")) {
+                    throw new IllegalArgumentException(prefix + (extra.containsKey("script-ref") ? "shard-script-ref"
+                            : "script-ref") + " is required with " + prefix + (extra.containsKey("script-ref")
+                            ? "script-ref" : "shard-script-ref"));
+                }
+                refs.put(vault.vaultId(), new ScriptRefs(outpoint(extra.get("script-ref"), prefix + "script-ref"),
+                        outpoint(extra.get("shard-script-ref"), prefix + "shard-script-ref")));
+            }
         }
         for (Integer index : extras.keySet()) {
             if (index < 0 || index >= vaults.vaults().size()) throw new IllegalArgumentException("vaults." + index);
@@ -418,6 +430,18 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                 .filter(value -> !value.isEmpty()).map(Path::of);
         Optional<OpenVault> open = openVault(openSettings, vaults, pinnedAnchor, exitPolicy, exitHash, claimPrefix,
                 depositPrefix, exitPrefix, statusKey, maxSettle, maxExit, maxPause, pins);
+        // ADR-072 D5: the reference-script outpoints are node-local and come after deploy, all of them or none.
+        int referencedVaults = refs.size() + (open.isPresent() && open.get().refs().isPresent() ? 1 : 0);
+        int allVaults = vaults.vaults().size() + (open.isPresent() ? 1 : 0);
+        if (referencedVaults != 0 && referencedVaults != allVaults) {
+            throw new IllegalArgumentException("set the reference-script outpoints of every vault or of none"
+                    + " (gateway verify and gateway role write them all)");
+        }
+        boolean referenced = referencedVaults == allVaults;
+        if ((owner || relayer) && !referenced) {
+            throw new IllegalArgumentException("the owner and an exit relayer build with the vaults' reference"
+                    + " scripts: run gateway verify, which writes their outpoints, before taking the role");
+        }
         return new AssetSettlementSettings(vaults, pins, refs, owner,
                 Duration.ofMillis(bounded(optional(config, "round-timeout-ms", "30000"), 100, 600_000,
                         "round-timeout-ms")), seed, slots, window,
@@ -523,9 +547,12 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                 ShardBackend.parseSeed(requiredOpen(settings, "shard-seed"), o + "shard-seed"), anchor, exitPolicy,
                 exitHash, claimPrefix, depositPrefix, exitPrefix, statusKey, floor, maxSettle, maxExit, maxPause,
                 vaults.shardBackend());
-        OpenRefs refs = new OpenRefs(outpoint(requiredOpen(settings, "script-ref"), o + "script-ref"),
+        boolean referenced = settings.containsKey("script-ref") || settings.containsKey("shard-script-ref")
+                || settings.containsKey("exit-delegate-script-ref");
+        Optional<OpenRefs> refs = !referenced ? Optional.empty() : Optional.of(new OpenRefs(
+                outpoint(requiredOpen(settings, "script-ref"), o + "script-ref"),
                 outpoint(requiredOpen(settings, "shard-script-ref"), o + "shard-script-ref"),
-                outpoint(requiredOpen(settings, "exit-delegate-script-ref"), o + "exit-delegate-script-ref"));
+                outpoint(requiredOpen(settings, "exit-delegate-script-ref"), o + "exit-delegate-script-ref")));
         return Optional.of(new OpenVault(pins, refs));
     }
 
@@ -538,7 +565,7 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
 
     /** The reference scripts of a vault: a dedicated vault's own, or the open vault's for any of its lanes. */
     ScriptRefs scriptRefs(VaultPins pins) {
-        if (pins.openVault()) return openVault.orElseThrow().refs().payout();
+        if (pins.openVault()) return openVault.orElseThrow().refs().orElseThrow().payout();
         return scriptRefs.get(pins.vaultId());
     }
 

@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -77,7 +78,7 @@ class GatewayPlanSealIT {
         return draft;
     }
 
-    record Sealed(Map<String, String> settings, Map<String, String> genesisInput, List<String> summary) {
+    record Sealed(Map<String, String> settings, Map<String, String> genesisInput, List<String> summary, Map<String, String> nodeSettings) {
     }
 
     static Sealed seal(Map<String, String> draft) throws Exception {
@@ -104,7 +105,7 @@ class GatewayPlanSealIT {
         };
         var resolved = AppChainSealResolver.resolve(new AppChainSealResolver.Request("app", "preview", "0.1.0-test",
                 "majority", "static", "fixed", MEMBERS, List.of(chain), plugins, plugins.getParent(), hooks));
-        return new Sealed(resolved.getFirst().settings(), input.get(), summary);
+        return new Sealed(resolved.getFirst().settings(), input.get(), summary, resolved.getFirst().nodeSettings());
     }
 
     /** The test's stand-in for {@code SealedApp.genesisId}: a digest of exactly the settings seal hands it. */
@@ -205,7 +206,7 @@ class GatewayPlanSealIT {
     @Test
     void joinRefusesAnyChangeAdditionOrRemovalInADerivedNamespace() throws Exception {
         Map<String, String> sealed = seal(draft("a1")).settings();
-        assertThat(AppChainGenesisDerivations.requireSealed(plugins, CHAIN, "preview", sealed).summaries())
+        assertThat(AppChainGenesisDerivations.requireSealed(plugins, CHAIN, "preview", OptionalLong.of(2), sealed).summaries())
                 .containsKey("asset-gateway");
         try (BindingPluginEnvironment environment = BindingPluginEnvironment.open(plugins)) {
             sweep(AppChainGenesisDerivations.providers(environment.providers()), sealed);
@@ -218,30 +219,35 @@ class GatewayPlanSealIT {
         for (String key : derived) {
             Map<String, String> changed = new TreeMap<>(sealed);
             changed.put(key, sealed.get(key) + "0");
-            assertThatThrownBy(() -> AppChainGenesisDerivations.compare(providers, CHAIN, "preview", changed))
+            assertThatThrownBy(() -> AppChainGenesisDerivations.compare(providers, CHAIN, "preview", OptionalLong.of(2), changed))
                     .as(key).hasMessageContaining(key).hasMessageContaining("I68");
             Map<String, String> removed = new TreeMap<>(sealed);
             removed.remove(key);
-            assertThatThrownBy(() -> AppChainGenesisDerivations.compare(providers, CHAIN, "preview", removed))
+            assertThatThrownBy(() -> AppChainGenesisDerivations.compare(providers, CHAIN, "preview", OptionalLong.of(2), removed))
                     .as(key).hasMessageContaining(key + " is missing");
         }
         for (String extra : List.of("observers.deposits.vaults.2.asset", "machines.asset-payments.forced.extra",
                 "anchor-profile.pinned.extra")) {
             Map<String, String> added = new TreeMap<>(sealed);
             added.put(extra, "1");
-            assertThatThrownBy(() -> AppChainGenesisDerivations.compare(providers, CHAIN, "preview", added))
+            assertThatThrownBy(() -> AppChainGenesisDerivations.compare(providers, CHAIN, "preview", OptionalLong.of(2), added))
                     .as(extra).hasMessageContaining(extra + " is set but is not derived");
         }
         // Another plan (here, its seed transaction) with the old derived values is refused too.
         Map<String, String> reseeded = new TreeMap<>(sealed);
         reseeded.put("gateway.seed-tx", "c3".repeat(32));
-        assertThatThrownBy(() -> AppChainGenesisDerivations.compare(providers, CHAIN, "preview", reseeded))
+        assertThatThrownBy(() -> AppChainGenesisDerivations.compare(providers, CHAIN, "preview", OptionalLong.of(2), reseeded))
                 .hasMessageContaining("I68");
     }
 
     @Test
     void nodeStartRefusesAnOverriddenDerivedKeyAndANonEffectiveIdentity() throws Exception {
-        Map<String, String> sealed = seal(draft("a1")).settings();
+        Sealed seal = seal(draft("a1"));
+        // A1 (r5): seal writes the executor's non-secret pins as node settings; a node runs both.
+        assertThat(seal.nodeSettings()).containsKey("effects.executors.asset-settlement.vaults.0.script-hash")
+                .doesNotContainKey("effects.executors.asset-settlement.owner");
+        Map<String, String> sealed = new TreeMap<>(seal.settings());
+        sealed.putAll(seal.nodeSettings());
         try (BindingPluginEnvironment environment = BindingPluginEnvironment.open(plugins)) {
             List<GenesisDerivationProvider> providers = AppChainGenesisDerivations.providers(environment.providers());
             StateCommitmentIdentity effective = effective(sealed);
@@ -260,6 +266,15 @@ class GatewayPlanSealIT {
             version.put("anchor-profile.version", "1");
             assertThatThrownBy(() -> GenesisDerivations.requireDerived(providers, CHAIN, 2, effective, version,
                     "asset-payments", max)).hasMessageContaining("anchor-profile.version is 1, derived 2");
+            // A1 (r5): a node whose executor pins differ from the derivation, or lack one, does not start.
+            Map<String, String> pinned = new TreeMap<>(running);
+            pinned.put("effects.executors.asset-settlement.vaults.0.shard-seed", "00".repeat(32) + "#9");
+            assertThatThrownBy(() -> GenesisDerivations.requireDerived(providers, CHAIN, 2, effective, pinned,
+                    "asset-payments", max)).hasMessageContaining("vaults.0.shard-seed is " + "00".repeat(32) + "#9");
+            Map<String, String> unpinned = new TreeMap<>(running);
+            unpinned.remove("effects.executors.asset-settlement.exit-mode.script-hash");
+            assertThatThrownBy(() -> GenesisDerivations.requireDerived(providers, CHAIN, 2, effective, unpinned,
+                    "asset-payments", max)).hasMessageContaining("exit-mode.script-hash is missing");
             // A runtime whose identity is not the effective identity of the non-derived settings.
             StateCommitmentIdentity configured = StateCommitmentIdentity.fromSettings(config.pluginSettings());
             assertThatThrownBy(() -> GenesisDerivations.requireDerived(providers, CHAIN, 2, configured, running,
@@ -274,7 +289,9 @@ class GatewayPlanSealIT {
 
     @Test
     void onAConstructedChainEveryGenesisIdIsTheRuntimesEffectiveId() throws Exception {
-        Map<String, String> sealed = seal(draft("a1")).settings();
+        Sealed seal = seal(draft("a1"));
+        Map<String, String> sealed = new TreeMap<>(seal.settings());
+        sealed.putAll(seal.nodeSettings());
         try (BindingPluginEnvironment environment = BindingPluginEnvironment.open(plugins);
              Node node = new Node(config(sealed), temporary.resolve("node"), environment.providers())) {
             String runtime = HEX.formatHex(node.stateCommitmentIdentity().orElseThrow().genesisId());
