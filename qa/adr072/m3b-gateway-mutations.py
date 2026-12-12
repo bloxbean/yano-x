@@ -51,6 +51,7 @@ VERIFY = GATEWAY + "Verification.java"
 CLI = "tooling/appchain-cli/src/main/java/org/yanoproject/x/appchain/cli/"
 GATEWAY_NODE = CLI + "GatewayNode.java"
 STATUS = CLI + "StatusCommand.java"
+FACADE = CARDANO + "EffectExecutorKindBinding.java"
 EFFECTS = "framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/EffectRuntime.java"
 CONTEXT = "framework/api/src/main/java/org/yanoproject/x/framework/api/plugin/domain/DomainApiContext.java"
 DOMAIN_API = ("ledgers/asset-payments/ledger/src/main/java/org/yanoproject/x/assetpayments/ledger/"
@@ -65,6 +66,7 @@ SEAL_IT = ":tooling:devtools:integrationTest --tests *GatewayPlanSealIT"
 DEVKIT_TEST = ":tooling:appchain-cli:test --tests *DevKitTest"
 ROLE_TEST = ":tooling:appchain-cli:test --tests *GatewayRoleTest"
 FX = ":framework:core:test --tests *FxEffectsM2Test"
+FACADE_TEST = ":framework:cardano:test --tests *EffectExecutorKindBindingTest"
 MODEL = ":framework:api:test --tests *DomainApiModelTest"
 DOMAIN_TEST = ":ledgers:asset-payments:ledger:test --tests *AssetPaymentsDomainApiTest"
 EXIT_APP = ":examples:exit-app-builder:test --tests *GatewayManifestTest"
@@ -140,6 +142,9 @@ MUTATIONS = [
     ("D8", "the roles document reads the relayer from the owner flag", MANIFEST,
      "        roles.put(\"exitRelayer\", \"true\".equals(settings.get(\"exit-relayer.enabled\")));",
      "        roles.put(\"exitRelayer\", \"true\".equals(settings.get(\"owner\")));", TASKS),
+    ("D8", "the plugin facade does not forward a product's document", FACADE,
+     "        @Override\n        public java.util.Optional<String> publicDocument(String name) {\n"
+     "            return scope.call(() -> delegate.publicDocument(name));\n        }\n\n", "", FACADE_TEST),
     ("D8", "a failing product's document fails the lookup", EFFECTS,
      "                } catch (RuntimeException failure) {\n                    reportFailure(\"publicDocument\", failure);",
      "                } catch (Error failure) {\n                    reportFailure(\"publicDocument\", failure);", FX),
