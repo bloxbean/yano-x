@@ -145,6 +145,11 @@ final class ScriptAnchorService {
     private static final long RESUBMIT_AFTER_MS = 120_000;
     /** Co-sign round deadline before falling back to the responsive subset. */
     private static final long COSIGN_ROUND_TIMEOUT_MS = 30_000;
+    /** Wait before the next round after a round that ended without a submission. */
+    private static final long ROUND_RETRY_BACKOFF_MS = COSIGN_ROUND_TIMEOUT_MS;
+    /** Yano's ledger-validation rejection, read by name: the runtime is not on this module's API. */
+    private static final String YANO_VALIDATION_EXCEPTION =
+            "org.yanoproject.runtime.blockproducer.TransactionValidationException";
     /** Bounded scan prevents ordinary outputs sent to the script address hiding the thread NFT. */
     private static final int ANCHOR_UTXO_PAGE_SIZE = 200;
     private static final int ANCHOR_UTXO_MAX_PAGES = 50;
@@ -235,6 +240,11 @@ final class ScriptAnchorService {
      */
     private volatile LongFunction<byte[]> canonicalHashAtSlot = slot -> null;
     private volatile long lastAnchorAttemptAt;
+    /**
+     * Round clock time after which the next round is due because the last one ended without a submission; 0 when
+     * none is owed. It adds a retry only; the count and time triggers are unchanged.
+     */
+    private volatile long retryNotBeforeMs;
     private volatile String lastError;
     /** Session-local committed-view observations; never interpreted as cluster state. */
     private volatile long observedAnchorCount;
@@ -825,6 +835,7 @@ final class ScriptAnchorService {
                     log.warn("Script-anchor tx {} not observed on L1 within {}ms — restarting co-sign",
                             submit.txHash(), RESUBMIT_AFTER_MS);
                     pendingSubmit = null;
+                    armRoundRetry(); // cleared if the restarted round submits
                     AnchorPublicationGate submitGate = publication;
                     if (submitGate != null) {
                         // G11: re-plan, so the heartbeat and pin-expiry rules apply to the retry.
@@ -885,9 +896,16 @@ final class ScriptAnchorService {
                                 >= anchorConfig.maxIntervalMinutes() * 60_000
                         : true;
             }
+            long retryAt = retryNotBeforeMs;
+            boolean dueByRetry = retryAt != 0 && roundClock.getAsLong() >= retryAt;
+            if (dueByRetry) {
+                // Re-arm first, so a retry that starts no round is tried again only after the backoff.
+                armRoundRetry();
+            }
+            boolean due = dueByCount || dueByTime || dueByRetry;
             if (gate != null) {
-                startPublishedRound(gate, dueByCount || dueByTime, tip, lastAnchored);
-            } else if (dueByCount || dueByTime) {
+                startPublishedRound(gate, due, tip, lastAnchored);
+            } else if (due) {
                 startCosignRound(null);
             }
             return null;
@@ -1075,6 +1093,7 @@ final class ScriptAnchorService {
         }
         Set<String> responsive = new TreeSet<>(cosign.signatures().keySet());
         pendingCosign = null;
+        armRoundRetry(); // cleared if the subset round below submits
         int threshold = signerProfile().threshold();
         if (responsive.size() >= threshold) {
             log.warn("Script-anchor co-sign round timed out with {}/{} signatures — retrying with "
@@ -1082,7 +1101,7 @@ final class ScriptAnchorService {
             startCosignRound(responsive);
         } else {
             lastError = "Co-sign round timed out below threshold (" + responsive.size()
-                    + "/" + threshold + ") — will retry next tick";
+                    + "/" + threshold + ") — will retry next round";
             log.warn("Script-anchor: {}", lastError);
             AnchorPublicationGate gate = publication;
             RoundPlan plan = roundPlan;
@@ -1116,6 +1135,7 @@ final class ScriptAnchorService {
             String assembledHash = TransactionUtil.getTxHash(tx);
             if (!assembledHash.equals(HexUtil.encodeHexString(cosign.bodyHash()))) {
                 pendingCosign = null;
+                armRoundRetry();
                 lastError = "Assembled tx hash differs from co-signed body hash — round aborted";
                 log.error("Script-anchor: {} (assembled={}, signed={})", lastError,
                         assembledHash, HexUtil.encodeHexString(cosign.bodyHash()));
@@ -1125,14 +1145,77 @@ final class ScriptAnchorService {
             pendingCosign = null;
             pendingSubmit = new PendingSubmit(cosign.fromHeight(), cosign.toHeight(), txHash,
                     roundClock.getAsLong());
+            retryNotBeforeMs = 0L;
             lastError = null;
             lastCosignRefusal = null;
             log.info("Script-anchor tx submitted: {} (app blocks {}..{}, {} member witnesses)",
                     txHash, cosign.fromHeight(), cosign.toHeight(), cosign.signatures().size());
         } catch (Throwable failure) {
             pendingCosign = null;
+            armRoundRetry();
             recordFailure("assemble/submit", failure);
+            String rejection = validationRejection(failure);
+            if (rejection != null) {
+                logWarnSafely("Script-anchor submit rejected by ledger validation: {}", rejection);
+            }
         }
+    }
+
+    /**
+     * After a round that ended without a submission, the next tick may start a fresh round against the current tip
+     * and UTxO view once the backoff has passed, instead of waiting for every-blocks or the time trigger.
+     */
+    private void armRoundRetry() {
+        retryNotBeforeMs = roundClock.getAsLong() + ROUND_RETRY_BACKOFF_MS;
+    }
+
+    /**
+     * The rules and reasons of a Yano ledger-validation rejection, short and bounded, or null for any other failure.
+     * Read by class name so this module needs no runtime dependency.
+     */
+    static String validationRejection(Throwable failure) {
+        Throwable current = failure;
+        for (int depth = 0; current != null && depth < 4; depth++, current = current.getCause()) {
+            if (!YANO_VALIDATION_EXCEPTION.equals(current.getClass().getName()))
+                continue;
+            try {
+                if (!(current.getClass().getMethod("getErrors").invoke(current) instanceof List<?> errors)
+                        || errors.isEmpty())
+                    return null;
+                StringBuilder out = new StringBuilder();
+                int shown = 0;
+                for (Object error : errors) {
+                    if (shown == 3) {
+                        out.append("; +").append(errors.size() - shown).append(" more");
+                        break;
+                    }
+                    if (error == null)
+                        continue;
+                    Object rule = error.getClass().getMethod("rule").invoke(error);
+                    Object message = error.getClass().getMethod("message").invoke(error);
+                    if (shown > 0)
+                        out.append("; ");
+                    out.append(bounded(rule, 64)).append(": ").append(bounded(message, 160));
+                    shown++;
+                }
+                return shown == 0 ? null : out.toString();
+            } catch (ReflectiveOperationException | RuntimeException unreadable) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static String bounded(Object value, int max) {
+        String text = String.valueOf(value);
+        StringBuilder out = new StringBuilder(Math.min(text.length(), max + 3));
+        for (int i = 0; i < text.length() && out.length() < max; i++) {
+            char c = text.charAt(i);
+            out.append(Character.isISOControl(c) ? ' ' : c);
+        }
+        if (text.length() > max)
+            out.append("...");
+        return out.toString();
     }
 
     private record BuiltAdvance(Transaction tx, byte[] bodyBytes, byte[] bodyHash, byte[] requestBody,
