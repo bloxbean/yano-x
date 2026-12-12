@@ -126,7 +126,8 @@ public final class StepRunner {
             Optional<GatewayL1.Transaction> onChain = l1.transaction(entry.txHash());
             if (onChain.isPresent() && !onChain.get().valid()) {
                 // Included with failed scripts (phase 2): L1 took only the collateral, so the step's inputs, a seed
-                // included, are unspent. The step is built again; its conflict check and evaluation decide.
+                // included, are unspent. The journal keeps the failed hash as replaced and no bytes, so the next run
+                // builds a replacement; its conflict check and evaluation decide.
                 listener.on(step.name(), FAILED, entry.txHash());
                 replaced.add(entry.txHash());
                 done = step.done().get();
@@ -134,8 +135,9 @@ public final class StepRunner {
                     journal.put(recovered(step.name(), done.get(), replaced));
                     return awaitStable(step.name(), done.get());
                 }
-                entry = null;
-                continue;
+                journal.put(new Journal.Entry(step.name(), entry.txHash(), null, -1, entry.inputs(), FAILED,
+                        List.copyOf(replaced)));
+                throw new StepRefused(phaseTwo(step.name(), entry.txHash()));
             }
             if (onChain.isPresent()) {
                 if (!CONFIRMED.equals(entry.state())) journal.put(entry.withState(BROADCAST));
@@ -193,10 +195,7 @@ public final class StepRunner {
         long deadline = System.currentTimeMillis() + timeoutMillis;
         while (true) {
             Optional<GatewayL1.Transaction> tx = l1.transaction(hash);
-            if (tx.isPresent() && !tx.get().valid()) {
-                throw new StepRefused(step + ": transaction " + hash + " failed its scripts on L1 (phase 2); only its"
-                        + " collateral was taken. Run the command again to build a replacement");
-            }
+            if (tx.isPresent() && !tx.get().valid()) throw new StepRefused(phaseTwo(step, hash));
             if (tx.isPresent() && l1.tip().height() - tx.get().blockHeight() >= depth) {
                 Journal.Entry entry = journal.get(step).orElse(null);
                 if (entry != null && !CONFIRMED.equals(entry.state())) journal.put(entry.withState(CONFIRMED));
@@ -218,6 +217,11 @@ public final class StepRunner {
     private Journal.Entry recovered(String step, String hash, List<String> replaced) {
         List<String> inputs = l1.transaction(hash).map(GatewayL1.Transaction::inputs).orElse(List.of());
         return new Journal.Entry(step, hash, null, -1, inputs, CONFIRMED, List.copyOf(replaced));
+    }
+
+    private static String phaseTwo(String step, String hash) {
+        return step + ": transaction " + hash + " failed its scripts on L1 (phase 2); only its collateral was taken."
+                + " Run the command again to build a replacement";
     }
 
     /** Whether L1 applied the transaction: included, with its scripts passing. */

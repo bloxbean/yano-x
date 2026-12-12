@@ -283,11 +283,18 @@ class StepRunnerTest {
         AtomicInteger builds = new AtomicInteger();
         List<String> events = new ArrayList<>();
         l1.autoMine = true;
-        String hash = runner(l1, journal, (step, event, h) -> events.add(event + " " + h))
-                .run(mint(l1, "seed#1", builds, 100));
+        StepRunner.Step step = mint(l1, "seed#1", builds, 100);
+        // The run that finds the failure refuses with the replacement instruction and builds nothing more.
+        assertThatThrownBy(() -> runner(l1, journal, (s, event, h) -> events.add(event + " " + h)).run(step))
+                .isInstanceOf(StepRunner.StepRefused.class).hasMessageContaining("failed its scripts on L1 (phase 2)")
+                .hasMessageContaining("Run the command again to build a replacement");
+        assertThat(builds).hasValue(1);
+        assertThat(events).contains(StepRunner.FAILED + " mint-1");
+        assertThat(journal.get("mint").orElseThrow().cbor()).isNull();
+        // The next run builds the replacement from the same seed.
+        String hash = runner(l1, journal, (s, event, h) -> events.add(event + " " + h)).run(step);
         assertThat(hash).isEqualTo("mint-2");
         assertThat(builds).hasValue(2);
-        assertThat(events).contains(StepRunner.FAILED + " mint-1");
         Journal.Entry entry = journal.get("mint").orElseThrow();
         assertThat(entry.state()).isEqualTo(StepRunner.CONFIRMED);
         assertThat(entry.replaced()).containsExactly("mint-1");
