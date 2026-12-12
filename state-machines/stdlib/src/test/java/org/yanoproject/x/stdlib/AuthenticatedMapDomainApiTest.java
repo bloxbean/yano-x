@@ -125,6 +125,34 @@ class AuthenticatedMapDomainApiTest {
                         false, 64, 1024)), List.of(), List.of());
     }
 
+    /** The outcome routes apply the same machine-identity gate as the other map routes before any lookup. */
+    @Test
+    void outcomeRoutesServeOnlyAChainRunningTheAuthenticatedMap() {
+        java.util.concurrent.atomic.AtomicInteger lookups = new java.util.concurrent.atomic.AtomicInteger();
+        DomainQueryService otherMachine = new DomainQueryService() {
+            @Override public List<String> chainIds() { return List.of(CHAIN); }
+            @Override public AppQueryResult query(String chainId, String path, byte[] params) {
+                return new AppQueryResult(CHAIN, "other-machine", 42, ROOT, new byte[0]);
+            }
+            @Override public org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
+                    String chainId, String source, byte[] lookupKey, java.util.OptionalLong recordHeight,
+                    java.util.OptionalInt ordinal, java.util.OptionalLong rootHeight) {
+                lookups.incrementAndGet();
+                return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                        org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_INDEXED);
+            }
+        };
+        AuthenticatedMapDomainApi api = new AuthenticatedMapDomainApi(new DomainApiContext(Map.of(), otherMachine));
+
+        assertThatThrownBy(() -> api.handle(request("authenticated-map-receipt",
+                Map.of("message_id", "11".repeat(32)), Map.of())))
+                .isInstanceOf(DomainApiException.class);
+        assertThatThrownBy(() -> api.handle(request("authenticated-map-direct-consumption",
+                Map.of("statement_digest", "12".repeat(32)), Map.of())))
+                .isInstanceOf(DomainApiException.class);
+        assertThat(lookups).hasValue(0);
+    }
+
     private static AuthenticatedMapDomainApi api(Query query) {
         return apiWithResult((path, params) -> new AppQueryResult(
                 CHAIN, AuthenticatedMapContract.STATE_MACHINE_ID, 42, ROOT,

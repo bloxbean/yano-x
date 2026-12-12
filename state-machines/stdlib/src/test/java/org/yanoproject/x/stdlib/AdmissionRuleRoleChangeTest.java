@@ -160,9 +160,12 @@ class AdmissionRuleRoleChangeTest {
 
     private static void apply(AppStateMachine machine, MemoryState state, long height, List<AppMessage> messages) {
         byte[] proposer = HexFormat.of().parseHex(BindingProductFixtures.members().getFirst());
+        // Map receipts are outcome records (ADR-071), so blocks run with an outcome buffer as in the runtime.
         machine.apply(AppBlockExecutionContext.fromValidatedBlock(new AppBlock(AppBlock.BLOCK_VERSION,
                 "binding-dpp-demo", height, new byte[32], 0, new byte[0], 1_000 * height, new byte[32], new byte[32],
-                messages, proposer, FinalityCert.empty())), state, NO_EFFECTS);
+                messages, proposer, FinalityCert.empty())).withOutcomes(
+                new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(height), machine.id()),
+                state, NO_EFFECTS);
         state.height = height;
     }
 

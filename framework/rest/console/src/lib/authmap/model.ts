@@ -8,6 +8,7 @@ export const ROLE_COMMAND_TOPIC = 'role-approvals.command.v1';
 export const ACTOR_COMMAND_TOPIC = 'actors.command.v1';
 export const AUTHENTICATED_RECORD = 'authenticated-record';
 export const DERIVED_FROM_PENDING_INDEX = 'DERIVED_FROM_PENDING_INDEX';
+export const OUTCOME_RECORD = 'outcome-record';
 
 export const AUTH_OPEN = 0;
 export const AUTH_OWNER = 1;
@@ -63,7 +64,7 @@ const RECEIPT_ERRORS = [
   'policy-inactive', 'actor-ineligible', 'actor-signature', 'authorization-deadline',
   'direct-authorization-replay', 'approval-not-approved', 'approval-mismatch',
   'approval-replay', 'capacity-exceeded', 'crypto-work-exceeded',
-  'governed-route-unsupported', 'wrong-genesis', 'wrong-revision'
+  'governed-route-unsupported', 'wrong-genesis', 'wrong-revision', 'receipt-capacity-exceeded'
 ];
 export function receiptErrorLabel(code: number | undefined): string {
   if (code === undefined) return '-';
@@ -89,6 +90,36 @@ export function assertAuthMapEnvelope(
   if (!identity || !level) {
     throw new Error('Authenticated-map response identity does not match the selected chain');
   }
+}
+
+/**
+ * Identity gate for outcome-record routes (ADR-071): receipts and direct
+ * consumptions are outcome records of the map, served with their composed
+ * proof rather than a state proof key.
+ */
+export function assertOutcomeEnvelope(
+  envelope: AuthMapEnvelope<unknown>, chainId: string, lookupKey: string
+): void {
+  if (envelope.chainId !== chainId
+    || envelope.stateMachineId !== AUTHMAP_STATE_MACHINE_ID
+    || envelope.apiVersion !== AUTHMAP_API_VERSION
+    || envelope.verificationLevel !== OUTCOME_RECORD
+    || envelope.source !== AUTHMAP_STATE_MACHINE_ID
+    || !isHex(envelope.lookupKey) || envelope.lookupKey !== lookupKey.toLowerCase()
+    || !envelope.outcomeProof
+    || envelope.proofKey !== undefined) {
+    throw new Error('Outcome-record response identity does not match the selected chain and lookup key');
+  }
+}
+
+/** ADR-071 D2: a receipt's outcome lookup key is its 32-byte message id. */
+export function receiptLookupKey(messageIdHex: string): string {
+  return messageIdHex.toLowerCase();
+}
+
+/** ADR-071 D6: a direct consumption's outcome lookup key is {@code "direct/"} followed by the statement digest. */
+export function directConsumptionLookupKey(statementDigestHex: string): string {
+  return utf8ToHex('direct/') + statementDigestHex.toLowerCase();
 }
 
 /** Identity gate for bounded pending pages, which are derived projections. */
