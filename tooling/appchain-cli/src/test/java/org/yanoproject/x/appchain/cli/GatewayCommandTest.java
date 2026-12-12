@@ -190,6 +190,48 @@ class GatewayCommandTest {
                 .extracting(org.yanoproject.x.appchain.gateway.GatewayL1.Transaction::hash).isEqualTo(applied);
     }
 
+    @Test
+    void anchorWaitsOnAnUndecidedForcedInboxScanAndStopsAtAnUnrecordedRequest() throws IOException {
+        // ADR-072 T9: the node's bootstrap endpoint refuses while its fresh scan is undecided (the CLI waits and asks
+        // again) and refuses for good on an unrecorded request (the CLI stops at once, whatever the deadline).
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicReference<String> mode = new java.util.concurrent.atomic.AtomicReference<>(
+                "undecided-once");
+        HttpServer node = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        node.createContext("/chain/admin/anchor/bootstrap", exchange -> {
+            int call = calls.incrementAndGet();
+            boolean orphan = "orphan".equals(mode.get());
+            boolean refuse = orphan || call == 1;
+            String body = !refuse ? "{\"txHash\":\"" + "ab".repeat(32) + "\"}"
+                    : "{\"error\":\"Script-anchor bootstrap refused (reason=" + (orphan
+                    ? "forced-inbox-orphan): forced inbox holds 1 request(s) the ledger never recorded\"}"
+                    : "forced-inbox-undecided) [retryable]: the anchor bootstrap waits\"}");
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(refuse ? 409 : 202, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        node.start();
+        try {
+            NodeClient client = new NodeClient("http://127.0.0.1:" + node.getAddress().getPort(), null);
+            long far = System.currentTimeMillis() + 600_000;
+            assertThat(AnchorCommand.bootstrapResult(client, "/chain", far,
+                    AnchorCommand.confirmBootstrap(new Terminal(null, System.out, false), "devkit")).path("txHash").asText())
+                    .isEqualTo("ab".repeat(32));
+            assertThat(calls).hasValue(2);
+            mode.set("orphan");
+            calls.set(0);
+            long started = System.currentTimeMillis();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> AnchorCommand.bootstrapResult(client, "/chain",
+                    far, AnchorCommand.confirmBootstrap(new Terminal(null, System.out, false), "devkit")))
+                    .hasMessageContaining("reason=forced-inbox-orphan");
+            assertThat(calls).hasValue(1);
+            assertThat(System.currentTimeMillis() - started).isLessThan(5_000);
+        } finally {
+            node.stop(0);
+        }
+    }
+
     // ------------------------------------------------------------------ fixture
 
     private Path draft(String app, String network) throws IOException {

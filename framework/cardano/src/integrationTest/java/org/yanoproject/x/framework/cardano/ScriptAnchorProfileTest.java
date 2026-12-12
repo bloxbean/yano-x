@@ -644,6 +644,52 @@ class ScriptAnchorProfileTest {
     }
 
     @Test
+    void theRegisteredBootstrapCheckRunsJustBeforeTheBootstrapAndNotOnceTheThreadExists() throws Exception {
+        // ADR-072 T9: an undecided check waits (retryable), a found request refuses, and neither submits anything.
+        Pair pair = pinnedPair("cc".repeat(32), 0);
+        AtomicInteger calls = new AtomicInteger();
+        java.util.concurrent.atomic.AtomicReference<Optional<
+                org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck.Refusal>> answer =
+                new java.util.concurrent.atomic.AtomicReference<>(Optional.of(
+                        new org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck.Refusal(
+                                "forced-inbox-undecided", "the inbox could not be checked", true)));
+        pair.leader().useBootstrapCheck(() -> () -> {
+            calls.incrementAndGet();
+            return answer.get();
+        });
+        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000),
+                walletUtxo("fe".repeat(32), 0, 20_000_000)));
+
+        assertThatThrownBy(() -> pair.leader().bootstrap()).hasMessageContaining("reason=forced-inbox-undecided")
+                .hasMessageContaining("[retryable]").hasMessageContaining("the inbox could not be checked");
+        answer.set(Optional.of(new org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck.Refusal(
+                "forced-inbox-orphan", "redo the launch ceremony", false)));
+        assertThatThrownBy(() -> pair.leader().bootstrap()).hasMessageContaining("reason=forced-inbox-orphan")
+                .hasMessageNotContaining("[retryable]").hasMessageContaining("redo the launch ceremony");
+        assertThat(pair.leader().status().get("lastError")).asString().contains("reason=forced-inbox-orphan");
+        pair.leader().useBootstrapCheck(() -> () -> {
+            throw new IllegalStateException("view closed");
+        });
+        assertThatThrownBy(() -> pair.leader().bootstrap()).hasMessageContaining("reason=bootstrap-check-failed")
+                .hasMessageContaining("[retryable]");
+        assertThat(submitted).isEmpty();
+
+        pair.leader().useBootstrapCheck(() -> () -> {
+            calls.incrementAndGet();
+            return answer.get();
+        });
+        answer.set(Optional.empty());
+        Fixture fixture = bootstrap(pair, walletUtxo("fe".repeat(32), 0, 20_000_000));
+        assertThat(submitted).hasSize(1);
+        assertThat(fixture.policy()).isEqualTo(HexUtil.encodeHexString(pinnedPolicy("cc".repeat(32), 0)));
+        int before = calls.get();
+        answer.set(Optional.of(new org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck.Refusal(
+                "forced-inbox-orphan", "redo the launch ceremony", false)));
+        assertThat(pair.leader().bootstrap()).containsEntry("alreadyBootstrapped", true);
+        assertThat(calls).hasValue(before);
+    }
+
+    @Test
     void aWalletHoldingOnlyThePinnedSeedIsAskedForFundsAndSubmitsNothing() {
         Pair pair = pinnedPair("cc".repeat(32), 0);
         utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));

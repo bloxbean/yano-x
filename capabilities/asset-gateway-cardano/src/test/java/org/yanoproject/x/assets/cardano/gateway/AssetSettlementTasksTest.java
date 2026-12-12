@@ -665,6 +665,15 @@ class AssetSettlementTasksTest {
             this.handler = handler;
         }
 
+        /** The check the executors registered for the anchor bootstrap (ADR-072 T9). */
+        org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck bootstrapCheck;
+
+        @Override
+        public void registerAnchorBootstrapCheck(
+                org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck check) {
+            this.bootstrapCheck = check;
+        }
+
         /**
          * The retained proof at the live anchor's height only, as a node with the L1-stable anchor floor serves it: the
          * floor keeps every height from the L1-stable anchor's on, so a live anchor newer than that one is proved too.
@@ -1453,7 +1462,7 @@ class AssetSettlementTasksTest {
                 node.query(settings.layout().queryPath(path), request).payload());
         Map<String, String> withInbox = new LinkedHashMap<>(config);
         withInbox.put(AssetSettlementSettings.FORCED_INBOX, HexFormat.of().formatHex(INBOX_HASH));
-        return AssetSettlementExecutorFactory.inboxGuard(withInbox, settings, node, l1, committed, waitMs);
+        return AssetSettlementExecutorFactory.inboxGuard(withInbox, settings, node, l1, committed, waitMs, () -> now);
     }
 
     /**
@@ -1530,6 +1539,52 @@ class AssetSettlementTasksTest {
         java.util.concurrent.Executors.newSingleThreadScheduledExecutor().schedule(() -> storeDisabled = false, 500,
                 java.util.concurrent.TimeUnit.MILLISECONDS);
         assertThat(guard(node, 30_000)).isPresent();
+    }
+
+    /**
+     * ADR-072 T9, the transition: the node starts while its scan is still unknown (it decides within the start wait),
+     * a forced request is minted afterwards, and the anchor bootstrap's fresh scan finds it and refuses. A scan from an
+     * unreadable or stale L1 view waits (retryable) and submits nothing.
+     */
+    @Test
+    void theAnchorBootstrapRunsAFreshScanThatWaitsWhenUndecidedAndRefusesARequestMintedAfterStart()
+            throws Exception {
+        seed();
+        Node node = new Node(MEMBER_SEED);
+        Hash32 recorded = Hash32.of(filled(32, 0x78));
+        node.ledger.forcedRecords.add(recorded);
+        inboxRequest(0, recorded, NOW - 2 * HOUR);
+        storeDisabled = true;
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor().schedule(() -> storeDisabled = false, 500,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertThat(guard(node, 30_000)).isPresent();
+        var check = node.bootstrapCheck;
+        assertThat(check).isNotNull();
+        assertThat(check.check()).isEmpty();
+
+        storeDisabled = true;
+        assertThat(check.check()).hasValueSatisfying(refusal -> {
+            assertThat(refusal.reason()).isEqualTo("forced-inbox-undecided");
+            assertThat(refusal.retryable()).isTrue();
+            assertThat(refusal.message()).contains("submits nothing");
+        });
+        storeDisabled = false;
+        frozenTipSlot = (now - 2 * HOUR) / 1_000;
+        assertThat(check.check()).hasValueSatisfying(refusal -> {
+            assertThat(refusal.reason()).isEqualTo("forced-inbox-undecided");
+            assertThat(refusal.message()).contains("stale");
+        });
+        frozenTipSlot = null;
+
+        Hash32 minted = Hash32.of(filled(32, 0x79));
+        inboxRequest(1, minted, now - 5_000);
+        assertThat(check.check()).hasValueSatisfying(refusal -> {
+            assertThat(refusal.reason()).isEqualTo("forced-inbox-orphan");
+            assertThat(refusal.retryable()).isFalse();
+            assertThat(refusal.message()).contains(minted.hex()).contains("redo the launch ceremony");
+        });
+        node.ledger.forcedRecords.add(minted);
+        assertThat(check.check()).isEmpty();
     }
 
     /**

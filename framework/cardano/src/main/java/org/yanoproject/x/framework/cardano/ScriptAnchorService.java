@@ -598,6 +598,7 @@ final class ScriptAnchorService {
                         throw new PinnedBootstrapRefusal("pinned-thread-state-unknown", PINNED_THREAD_UNKNOWN);
                     }
                 }
+                runBootstrapCheck();
                 BuiltBootstrap built = buildBootstrapTx();
                 requirePinned(built);
                 String txHash = txSubmitter.apply(built.txCbor());
@@ -613,6 +614,13 @@ final class ScriptAnchorService {
                 result.put("scriptHash", HexUtil.encodeHexString(built.scriptHash()));
                 result.put("scriptAddress", built.scriptAddress());
                 return result;
+            } catch (BootstrapCheckRefusal refusal) {
+                // ADR-072 T9: the registered check refused; its message names what to do and holds no secret.
+                lastError = "Script-anchor bootstrap refused (reason=" + refusal.refusal.reason() + ")";
+                log.warn("Script-anchor bootstrap refused (reason={}): {}", refusal.refusal.reason(),
+                        refusal.refusal.message());
+                throw new IllegalStateException(lastError + (refusal.refusal.retryable() ? " [retryable]" : "")
+                        + ": " + refusal.refusal.message(), refusal);
             } catch (PinnedBootstrapRefusal refusal) {
                 // A known refusal: the fixed reason code tells a spent seed from a retryable read.
                 String reason = "Script-anchor bootstrap refused (reason=" + refusal.reason() + ")";
@@ -622,6 +630,39 @@ final class ScriptAnchorService {
             } catch (Throwable failure) {
                 throw new IllegalStateException(recordFailure("bootstrap", failure), failure);
             }
+        }
+    }
+
+    private volatile java.util.function.Supplier<
+            org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck> bootstrapCheck = () -> null;
+
+    /** ADR-072 T9: the check {@link #bootstrap} runs just before it builds the bootstrap transaction. */
+    void useBootstrapCheck(java.util.function.Supplier<
+            org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck> check) {
+        this.bootstrapCheck = java.util.Objects.requireNonNull(check, "check");
+    }
+
+    private void runBootstrapCheck() {
+        org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck check = bootstrapCheck.get();
+        if (check == null) return;
+        Optional<org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck.Refusal> refusal;
+        try {
+            refusal = check.check();
+        } catch (RuntimeException failure) {
+            refusal = Optional.of(new org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck.Refusal(
+                    "bootstrap-check-failed", "the bootstrap check could not run (errorType="
+                    + failure.getClass().getName() + ")", true));
+        }
+        if (refusal.isPresent()) throw new BootstrapCheckRefusal(refusal.get());
+    }
+
+    /** A refusal of the registered bootstrap check (ADR-072 T9). */
+    static final class BootstrapCheckRefusal extends IllegalStateException {
+        private final org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck.Refusal refusal;
+
+        BootstrapCheckRefusal(org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck.Refusal refusal) {
+            super(refusal.reason());
+            this.refusal = refusal;
         }
     }
 

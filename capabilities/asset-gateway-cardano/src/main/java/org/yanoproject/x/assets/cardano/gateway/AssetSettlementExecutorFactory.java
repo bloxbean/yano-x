@@ -113,7 +113,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         NodeServices node = new NodeServices(settings, l1, committed, context.protocolParams(), evaluator,
                 context::submitTx, clock, NodeServices.proofsOf(context));
         int network = settings.vaults().domain().addressNetworkId();
-        Optional<ForcedInboxGuard> inboxGuard = inboxGuard(config, settings, context, l1, committed);
+        Optional<ForcedInboxGuard> inboxGuard = inboxGuard(config, settings, context, l1, committed, clock);
         AssetSettlementSettings.Tasks taskSettings = settings.tasks();
         // D15: every node may reconcile; it only reads its own L1 view and committed state.
         ReconciliationTask reconciliation = taskSettings.reconciliationIntervalMs() > 0
@@ -190,11 +190,14 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
      * ({@link ForcedInboxGuard}). Before launch a scan that cannot decide (the L1 view or committed state cannot be
      * read) refuses the start too, so the anchor bootstrap never follows an unchecked inbox. The chain is launched when
      * L1 shows a live anchor or committed state has recorded the anchor bootstrap.
+     *
+     * <p>ADR-072 T9: the guard also becomes the check the anchor leader runs inside its bootstrap, just before it
+     * submits: a fresh scan from an L1 view at most the stability window old ({@link ForcedInboxGuard#bootstrapCheck}).
      */
     static Optional<ForcedInboxGuard> inboxGuard(Map<String, String> config, AssetSettlementSettings settings,
                                                  AppChainEffectContext context, NodeL1View l1,
-                                                 CommittedClaims committed) {
-        return inboxGuard(config, settings, context, l1, committed, INBOX_CHECK_WAIT_MS);
+                                                 CommittedClaims committed, LongSupplier clock) {
+        return inboxGuard(config, settings, context, l1, committed, INBOX_CHECK_WAIT_MS, clock);
     }
 
     /**
@@ -206,7 +209,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
 
     static Optional<ForcedInboxGuard> inboxGuard(Map<String, String> config, AssetSettlementSettings settings,
                                                  AppChainEffectContext context, NodeL1View l1,
-                                                 CommittedClaims committed, long waitMs) {
+                                                 CommittedClaims committed, long waitMs, LongSupplier clock) {
         String inbox = config.get(AssetSettlementSettings.FORCED_INBOX);
         if (inbox == null || inbox.isBlank()) return Optional.empty();
         ForcedInboxGuard guard = new ForcedInboxGuard(HexFormat.of().parseHex(inbox.trim()),
@@ -241,6 +244,8 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             if (!launched) throw new IllegalStateException(guard.refusal(scan.orphans()));
             LOG.error("{}; the chain is past launch, so this node runs: alert only", guard.describe(scan.orphans()));
         }
+        context.registerAnchorBootstrapCheck(() -> guard.bootstrapCheck(clock.getAsLong(),
+                settings.stabilityWindow().toMillis()));
         return Optional.of(guard);
     }
 

@@ -226,13 +226,16 @@ final class AnchorCommand {
         return result.path("txHash").asText(result.path("tx").asText("submitted"));
     }
 
-    private static JsonNode bootstrapResult(NodeClient local, String path, long deadline,
+    static JsonNode bootstrapResult(NodeClient local, String path, long deadline,
                                             BootstrapConfirmed confirmed) {
         java.util.Objects.requireNonNull(confirmed, "the bootstrap's confirmation");
         while (true) {
             try {
                 return local.post(path + "/admin/anchor/bootstrap", Map.of());
             } catch (CliException notYet) {
+                // ADR-072 T9: a forced request the ledger never recorded refuses the bootstrap for good; an
+                // undecided or stale scan waits here and nothing is submitted meanwhile.
+                if (String.valueOf(notYet.getMessage()).contains("reason=" + FORCED_INBOX_ORPHAN)) throw notYet;
                 if (System.currentTimeMillis() > deadline) throw notYet;
                 Devnet.sleep(5000);
             }
@@ -255,6 +258,9 @@ final class AnchorCommand {
     }
 
     /** Whether a member observed or wrote an anchor of this chain: its thread exists on L1. */
+    /** The node's bootstrap refusal for an unrecorded forced request (ADR-072 T9); it needs a new ceremony. */
+    static final String FORCED_INBOX_ORPHAN = "forced-inbox-orphan";
+
     /** Proof that I76's confirmation ran: only {@link #confirmBootstrap} makes one, and the bootstrap request needs it. */
     static final class BootstrapConfirmed {
         private BootstrapConfirmed() {
