@@ -599,29 +599,32 @@ public final class BindingCli {
         rehearsal.put("assurance", executed.assurance());
         rehearsal.put("postStateSha256", BindingReport.postStateDigest(executed.postState()));
         rehearsal.put("stateChangeCount", executed.stateChanges().size());
+        Map<String, Map<String, Object>> byKey = new LinkedHashMap<>();
+        executed.receipts().forEach(receipt -> byKey.put((String) receipt.get("messageIdHex"), receipt));
         List<Map<String, Object>> messages = new ArrayList<>();
-        var receipts = executed.receipts().iterator();
         for (int index = 0; index < fixture.messages().size(); index++) {
             var message = fixture.messages().get(index);
-            String disposition = executed.dispositions().get(index);
+            String id = message.messageIdHex().toLowerCase();
+            // A message on a component's owned topic has no binding receipt (disposition not-routed).
+            var receipt = byKey.remove(id);
             Map<String, Object> value = new LinkedHashMap<>();
             value.put("messageIndex", index);
-            value.put("messageIdHex", message.messageIdHex().toLowerCase());
+            value.put("messageIdHex", id);
             value.put("topic", message.topic());
-            value.put("disposition", disposition);
-            if (disposition.equals(BindingDryRun.NOT_ROUTED)) {
-                // A message on a component's owned topic has no binding receipt.
-                value.put("receiptHex", null);
-                value.put("receipt", null);
-            } else {
-                var receipt = receipts.next();
-                value.put("receiptHex", receipt.get("receiptHex"));
-                value.put("receipt", BindingReport.receiptView(
-                        HexFormat.of().parseHex((String) receipt.get("receiptHex"))));
-            }
+            value.put("disposition", executed.dispositions().get(index));
+            value.put("receiptHex", receipt == null ? null : receipt.get("receiptHex"));
+            value.put("receipt", receipt == null ? null : receiptView(receipt));
             messages.add(value);
         }
         rehearsal.put("messages", messages);
+        // Receipts of after-commit events the block drained, keyed by their derived source ids, in emission order.
+        rehearsal.put("afterCommitReceipts", byKey.values().stream().map(receipt -> {
+            Map<String, Object> value = new LinkedHashMap<>();
+            value.put("lookupKeyHex", receipt.get("messageIdHex"));
+            value.put("receiptHex", receipt.get("receiptHex"));
+            value.put("receipt", receiptView(receipt));
+            return value;
+        }).toList());
         rehearsal.put("effects", executed.effects().stream().map(effect -> {
             // Explicit field order: the dry-run effect maps are unordered.
             Map<String, Object> value = new LinkedHashMap<>();
@@ -632,6 +635,10 @@ public final class BindingCli {
             return value;
         }).toList());
         return rehearsal;
+    }
+
+    private static Object receiptView(Map<String, Object> receipt) {
+        return BindingReport.receiptView(HexFormat.of().parseHex((String) receipt.get("receiptHex")));
     }
 
     private static BindingIrV1 decode(String source) {

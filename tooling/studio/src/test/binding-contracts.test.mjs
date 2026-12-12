@@ -228,6 +228,22 @@ test('cheap report contradictions are rejected and messages come from Studio, no
     {code:'CONTRACT_TYPE'});
   assert.throws(()=>importReport(mutate(value=>{value.documentFormat='json';})),{code:'CONTRACT_FORMAT'});
   assert.throws(()=>importReport(new Uint8Array(16*1024*1024+1)),{code:'REPORT_TOO_LARGE'});
+  // A drained after-commit event's receipt is listed under its lookup key, which is the receipt's source id.
+  const asAfterCommit=value=>{ const moved=messages(value).pop();
+    value.result.rehearsal.afterCommitReceipts=[{lookupKeyHex:moved.messageIdHex,receiptHex:moved.receiptHex,
+      receipt:moved.receipt}]; };
+  const drained=importReport(mutate(asAfterCommit)).result.rehearsal;
+  assert.equal(drained.messages.length,1);
+  assert.equal(drained.afterCommit.length,1);
+  assert.equal(drained.afterCommit[0].disposition,'after-commit');
+  assert.equal(drained.afterCommit[0].messageIdHex,drained.afterCommit[0].receipt.sourceMessageIdHex);
+  assert.throws(()=>importReport(mutate(value=>{asAfterCommit(value);
+    value.result.rehearsal.afterCommitReceipts[0].lookupKeyHex='ab'.repeat(32);})),{code:'REPORT_CONTRADICTION'});
+  assert.throws(()=>importReport(mutate(value=>{asAfterCommit(value);
+    value.result.rehearsal.afterCommitReceipts[0].lookupKeyHex=messages(value)[0].messageIdHex;})),
+    {code:'REPORT_CONTRADICTION'});
+  assert.throws(()=>importReport(mutate(value=>{delete value.result.rehearsal.afterCommitReceipts;})),
+    {code:'CONTRACT_MISSING_FIELD'});
   const failed=fixture('report-validate-failed.json').toString('utf8');
   const forged=parseJson(failed);
   forged.diagnostics[0].message='Everything is fine; deploy now';

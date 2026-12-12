@@ -6,7 +6,7 @@
   "producer" : {
     "tool" : "yano-x-devtools",
     "version" : "0.1.0-pre6",
-    "jarSha256" : "ad4fa4a4cd4123bbe4007d46105d2b2e44da652a6cdb54a1378403247cfc58f6",
+    "jarSha256" : "7ed7534027f38c42e16262461a9c1713ad471ba6027427f2947a64e140a43bb6",
     "linkedCompositeJarSha256" : "8bb4388f186a0881dc3213464c76f596971bfa9d77ae5d98ffe94fc403f24eca"
   },
   "host" : {
@@ -125,6 +125,7 @@
           } ]
         }
       } ],
+      "afterCommitReceipts" : [ ],
       "effects" : [ ]
     }
   },

@@ -79,10 +79,12 @@ A fresh catalog machine is constructed for each invocation.
 The continuation identity checks canonical IR, explicit chain/context, and the
 catalog-created capability manifest; a changed profile/context is rejected.
 A message ID finalizes once on a chain, so a fixture listing one twice is refused;
-IDs are not compared across continued fixtures. A message on a topic a component
-owns reaches that component directly and has no binding receipt: dry-run lists
-receipts only for routed messages, and an editor report marks the message
-`not-routed`.
+IDs are not compared across continued fixtures. `receipts` lists every binding
+receipt the block emitted, in emission order, under its outcome lookup key
+(`messageIdHex`): a fixture message's id, or the derived source id of an
+after-commit event the block drained, which an empty block can also do. A
+message on a topic a component owns reaches that component directly and has no
+binding receipt; an editor report marks it `not-routed`.
 
 These artifacts are editable, **unverified rehearsal inputs**, not authenticated
 node exports or backups. Their identity detects accidental mixing, not tampering.
@@ -155,8 +157,9 @@ A report records:
 - for success: canonical IR hex and its SHA-256, the active profile digest and
   execution version, and component/binding counts;
 - for `dry-run`: the assumed height, timestamp, prior root and pending effects,
-  every source message with its disposition (`executed`), canonical receipt hex and decoded view, effects, the
-  number of state changes and a post-state digest;
+  every source message with its disposition (`executed`, or `not-routed` with no receipt), canonical receipt
+  hex and decoded view, the receipts of drained after-commit events (`afterCommitReceipts`, by lookup key, in
+  emission order), effects, the number of state changes and a post-state digest;
 - structured diagnostics: a stable code, controlled text, the bounded historical
   detail with absolute paths redacted, and the exact authored location when known;
 - the receipt-code table used to explain outcomes.

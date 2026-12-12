@@ -194,6 +194,9 @@ message says what happened:
 - **Not routed**: the message is on a topic its component owns, so it went to
   that component directly. No binding ran and there is no binding receipt.
 
+A block that drains after-commit events, an empty block included, also lists each
+event's cascade under **After-commit event**, in the order the block ran them.
+
 A message ID finalizes once, so every message of a rehearsal block runs in that
 block and a report that repeats an ID is refused. Only repeats within one block
 are refused: IDs are not compared across continued blocks.

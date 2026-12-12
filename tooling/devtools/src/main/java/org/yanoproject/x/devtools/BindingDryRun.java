@@ -69,8 +69,10 @@ final class BindingDryRun {
 
     /**
      * JSON-ready rehearsal output, with canonical receipt bytes and decoded diagnostic fields. {@code receipts}
-     * holds one entry, with its {@code messageIdHex}, per fixture message the bindings workflow routed.
-     * {@code dispositions} is report-only metadata aligned with fixture message order: {@code executed} for a
+     * holds every binding receipt the block emitted, in emission order; each entry's {@code messageIdHex} is the
+     * receipt's source id and outcome lookup key (ADR-071 D2): a fixture message's id, or
+     * {@code EventBindingWorkflow.afterSourceId(component, eventId)} for an after-commit event the block drained,
+     * which an empty block can do too. {@code dispositions} is report-only metadata aligned with fixture message order: {@code executed} for a
      * message with a binding receipt, or {@code not-routed} for a message on a topic a component owns directly
      * (ADR-066 D8), which reaches that component without a cascade and has no binding receipt. Message ids are
      * unique in a block and finalize once (ADR-071 D5), so a fixture repeating one is refused. Dispositions are
@@ -143,26 +145,19 @@ final class BindingDryRun {
         OutcomeBuffer outcomes = new OutcomeBuffer(fixture.height());
         machine.apply(AppBlockExecutionContext.fromValidatedBlock(block).withOutcomes(outcomes, machine.id()), state,
                 emitter);
-        Map<String, byte[]> emitted = new LinkedHashMap<>();
-        for (OutcomeRecordV1 record : outcomes.records()) {
-            if (record.source().equals(BindingReceiptV1.OUTCOME_SOURCE)) {
-                emitted.put(HexFormat.of().formatHex(record.lookupKey()), record.body());
-            }
-        }
+        // Every binding receipt the block emitted, in emission order, under its outcome lookup key: a fixture
+        // message's id, or the derived source id of an after-commit event the block drained.
         List<Map<String, Object>> receipts = new ArrayList<>();
-        List<String> dispositions = new ArrayList<>();
-        for (AppMessage message : messages) {
-            byte[] encoded = emitted.get(HexFormat.of().formatHex(message.getMessageId()));
-            if (encoded == null) {
-                // An owned-topic message reaches its component directly: no cascade, so no binding receipt.
-                dispositions.add(NOT_ROUTED);
-                continue;
-            }
-            dispositions.add(EXECUTED);
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        for (OutcomeRecordV1 record : outcomes.records()) {
+            if (!record.source().equals(BindingReceiptV1.OUTCOME_SOURCE)) continue;
+            byte[] encoded = record.body();
+            String key = HexFormat.of().formatHex(record.lookupKey());
+            keys.add(key);
             // Refuse to present malformed plugin output as a binding receipt.
             BindingReceiptV1 decoded = BindingReceiptV1.decode(encoded);
             Map<String, Object> entry = new LinkedHashMap<>();
-            entry.put("messageIdHex", HexFormat.of().formatHex(message.getMessageId()));
+            entry.put("messageIdHex", key);
             entry.put("receiptHex", HexFormat.of().formatHex(encoded));
             entry.put("receipt", jsonValue(BindingCbor.decode(encoded, BindingReceiptV1.MAX_BYTES)));
             List<Map<String, Object>> trace = ruleTrace(decoded);
@@ -171,6 +166,10 @@ final class BindingDryRun {
             if (refusal != null) entry.put("refusal", refusal);
             receipts.add(entry);
         }
+        // A message on a topic its component owns (ADR-066 D8) reaches that component directly and has no receipt.
+        List<String> dispositions = messages.stream()
+                .map(message -> keys.contains(HexFormat.of().formatHex(message.getMessageId())) ? EXECUTED : NOT_ROUTED)
+                .toList();
         return new Result("execution-only; fixture inputs are not authenticated; no post-state root or finality claim",
                 List.copyOf(receipts), List.copyOf(effects), state.changes(), state.snapshot(),
                 List.copyOf(dispositions));

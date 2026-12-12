@@ -259,7 +259,7 @@ export function rehearsalSequences(reports) {
         height: run.assumptions.height, timestamp: run.assumptions.timestamp,
         stateRootHex: run.assumptions.stateRootHex, pendingEffects: run.assumptions.pendingEffects,
         continuationOnly: run.continuationOnly, empty: run.messages.length === 0, chain,
-        messages: run.messages});
+        messages: run.messages, afterCommit: run.afterCommit});
     });
     return Object.freeze({executionIdentity, blocks: Object.freeze(blocks), complete: completeReports.size === runs.length});
   }));
