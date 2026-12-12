@@ -3,13 +3,13 @@
 # (node a) stopped for an hour. Records blocks per minute before, during and after the outage, the view of every
 # height, the hand-back after F returns, and a lagging member restarted during the outage.
 #
-#   JAR=<extracted yano-x-jvm>/yano.jar RUN=<dir> qa/adr073/drill/v1-fixed-proposer-outage.sh
+#   JAR=<extracted yano-x-jvm>/yano.jar RUN=<new empty dir> qa/adr073/drill/v1-fixed-proposer-outage.sh
 #
 # DevKit must already be running (its container is only read: the genesis files are copied out). The nodes use their
 # own ports (HTTP 7600-7603, N2N 13900-13903 by default) and stop only the processes this script started.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-export SP=${RUN:?set RUN to an empty working directory}
+source "$HERE/drill-run.sh"
 source "$HERE/../../harness/common.sh"
 CHAIN=${CHAIN:-adr073-v1}
 source "$HERE/drill-lib.sh"
@@ -50,8 +50,8 @@ sample_loop() { # every 10 s: each live member's tip, view, leader, sticky leade
 }
 
 
-trap 'rm -f "$OUT/load.on"; kill_tracked' EXIT
 assert_ports_free $(for n in "${NODES[@]}"; do echo "$(http "$n") $(n2n "$n")"; done) || exit 2
+trap 'rm -f "$OUT/load.on"; kill_tracked' EXIT
 genesis
 for n in "${NODES[@]}"; do start_member "$n"; done
 for n in "${NODES[@]}"; do wait_ready "$(http "$n")" 180 || exit 1; done
@@ -70,14 +70,17 @@ back=$(max_tip); phase "restart-F tip=$back"; start_member "$F"; wait_ready "$(h
 target=$(( (back / K + 1) * K + 20 ))
 phase "awaiting hand-back past $target"
 for _ in $(seq 1 $(( HANDBACK_WAIT_S / 10 ))); do [ "$(max_tip)" -ge "$target" ] && break; sleep 10; done
+if [ "$(max_tip)" -lt "$target" ]; then phase "hand-back wait expired tip=$(max_tip)"; exit 1; fi
 phase "after tip=$(max_tip)"; sleep "$AFTER_S"
 phase "end tip=$(max_tip)"
 rm -f "$OUT/load.on"; sleep 5
 
 last=$(tip b)
 for h in $(seq 1 "$last"); do
-  curl -s "$(api b)/app-chain/blocks/$h" | jq -r '"\(.height) \(.timestamp) \(.certifiedView // 0) \(.proposer[0:8]) \(.messages | length)"'
+  curl -s "$(api b)/app-chain/blocks/$h" | jq -r '"\(.height) \(.timestamp) \(.certifiedView) \(.proposer[0:8]) \(.messages | length)"'
 done > "$OUT/blocks.txt"
 for n in "${NODES[@]}"; do echo "$n $(tip "$n") $(curl -s "$(api "$n")/app-chain/tip" | jq -r .stateRoot)"; done > "$OUT/final-tips.txt"
-python3 "$HERE/v1-report.py" "$OUT" "$(pub a | cut -c1-8)" > "$OUT/report.md"
+python3 "$HERE/v1-report.py" "$OUT" "$(pub "$F")" > "$OUT/report.md"
+status=$?
 cat "$OUT/report.md"
+exit "$status"

@@ -13,6 +13,12 @@ From `186b880a1` to the #204 head `2f97afd33` the commits change tests, test fix
 one main-source change is `StateMachineConformance`, the conformance test harness, which no node runs. V1
 (`m2-v1-outage.md`) ran on the head build.
 
+The drill scripts were hardened after this run (review of #207): an empty run directory with its own PID file,
+reaped node processes, refusal checks that require the base tips (>= 1, and 0 on both members) and the specific
+refusal (`at tip N` with `marker does not match`; `at tip 0` with `vote_lock_env_1`), and a catch-up check that waits
+for a new block after the late member is up and compares 64-hex state roots at that height. The first run below used
+the earlier script; the rerun used the hardened one.
+
 ## Result: PASS (4 of 4)
 
 | Check | Result |
@@ -25,3 +31,17 @@ one main-source change is `StateMachineConformance`, the conformance test harnes
 Both refusals stop the node at startup with the operator instruction "Start with a fresh app-chain ledger."
 
 Raw output: `m2-evidence/v2/` (`verdicts.txt`, `summary.txt`).
+
+## Rerun with the hardened script: PASS (4 of 4)
+
+Run 2026-12-12 13:20-13:24 on the same DevKit and ports, with the new build at #204 head `2f97afd33` (ZIP sha256
+prefix `1f8b20791261dbb9`, the build of V1) and the same base build.
+
+| Check | Result |
+|---|---|
+| The new build refuses a base-build store at tip >= 1 | PASS. Base tip 9; `incompatible at tip 9: marker does not match effective local profile (expected=bc284e19…, observed=malformed(65 bytes))` |
+| The new build refuses a base-build store at tip 0 with height-1 records | PASS. Base tips a = 0 and b = 0; `incompatible at tip 0: retained height-1 consensus records were written under another consensus context [vote_lock_env_1, consensus_locked_value_1, consensus_timeout_1_1_8139…]` |
+| The chain redeployed fresh on the new build commits | PASS. Tip 19, every block proposed by F (`8a88e3dd`) |
+| A new member catches up from genesis | PASS. After d was up, a committed a new block (20 past 19); d reached 20, state root at 20 `68a90bc6…` on both |
+
+Raw output: `m2-evidence/v2-rerun/` (`verdicts.txt`, `summary.txt`).

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Shared helpers of the ADR-073 DevKit drills: members a-d on Yaci DevKit's L1 (fixed public test keys), their
-# ports, start and stop. Source after setting RUN (and SP) and sourcing qa/harness/common.sh.
+# ports, start and stop. Source after drill-run.sh and qa/harness/common.sh.
 HTTP_BASE=${HTTP_BASE:-7600}
 N2N_BASE=${N2N_BASE:-13900}
 DEVKIT_CONTAINER=${DEVKIT_CONTAINER:-node1-yaci-cli-1}
@@ -51,11 +51,15 @@ start_member() { # <node> [extra -D args]: a member of CHAIN on DevKit's L1, sto
   echo "$YANO_PID" > "$RUN/node-$n.pid"
 }
 
-stop_member() { # <node>
+stop_member() { # <node>: stop the node this drill started, reap it and drop it from the PID file
   local pid; pid=$(cat "$RUN/node-$1.pid" 2>/dev/null) || return 0
   kill "$pid" 2>/dev/null
   for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
   kill -9 "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  if [ -f "$PIDFILE" ]; then
+    grep -v "^$pid " "$PIDFILE" > "$PIDFILE.tmp"; mv "$PIDFILE.tmp" "$PIDFILE"
+  fi
   rm -f "$RUN/node-$1.pid"
 }
 

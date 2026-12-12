@@ -11,7 +11,7 @@ Evidence for ADR-073 (sticky view for the fixed leader-selection mode), kept wit
 | `m2-v1-outage.md` | M2 V1: a four-member chain on DevKit with F down for 65 minutes under load, a member restart, and the hand-back |
 | `m2-v2-redeploy.md` | M2 V2: the new build refuses base-build stores (tip >= 1 and tip 0), a fresh redeploy, catch-up from genesis |
 | `m2-evidence/` | The drills' raw text output |
-| `drill/` | The DevKit drill scripts (`v1-fixed-proposer-outage.sh`, `v2-redeploy-rehearsal.sh`, shared `drill-lib.sh`) |
+| `drill/` | The DevKit drill scripts (`v1-fixed-proposer-outage.sh` with its reporter `v1-report.py`, `v2-redeploy-rehearsal.sh`; shared `drill-run.sh` and `drill-lib.sh`). `RUN` must be a new empty directory |
 
 Tests (all in `framework/core/src/test/java/.../runtime/appchain/`):
 
