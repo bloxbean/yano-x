@@ -32,6 +32,7 @@ A4   KILLED        deploy pays for a gateway whose anchor seed is gone  [:toolin
 A5   KILLED        fund takes --yes as the mainnet confirmation  [:tooling:appchain-cli:test --tests *GatewayCommandTest]
 A5   KILLED        the mainnet confirmation accepts any answer  [:tooling:appchain-cli:test --tests *GatewayCommandTest]
 A5   KILLED        the pinned anchor bootstrap pays on mainnet unconfirmed  [:tooling:appchain-cli:test --tests *GatewayCommandTest]
+A5   SURVIVED      anchor skips the pinned bootstrap's mainnet confirmation (call site)  [:tooling:appchain-cli:test --tests *GatewayCommandTest]
 A6   KILLED        a later holder of the outputs replaces the confirmed journal entry  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
 A7   KILLED        a floor output below the continuation floor counts as the top-up  [:tooling:appchain-gateway:test --tests *VerificationTest]
 A7   KILLED        verify reports a floor transaction without a floor output as ok  [:tooling:appchain-gateway:test --tests *VerificationTest]
@@ -41,4 +42,4 @@ A9   KILLED        verify ignores the anchor datum's threshold  [:tooling:appcha
 A9   KILLED        verify ignores the anchor datum's members  [:tooling:appchain-gateway:test --tests *VerificationTest]
 #4   KILLED        an L1 API on another network is used  [:tooling:appchain-cli:test --tests *GatewayCommandTest]
 
-40 of 40 mutations killed by their tests; 0 expected survivors; 0 unexpected
+40 of 41 mutations killed by their tests; 1 expected survivors; 0 unexpected

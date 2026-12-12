@@ -24,6 +24,11 @@ output check serves deploy and verify (A7); verify refuses an open-vault plan an
 checked (A8); verify compares the anchor bootstrap datum with the sealed chain, members and threshold (A9); the L1 API
 must serve the application's network (#4).
 
+Expected survivor: "anchor skips the pinned bootstrap's mainnet confirmation (call site)". The pinned bootstrap runs only
+after anchor has restarted the node into its anchoring role, so no in-process test reaches that call; the confirmation
+itself is covered by "the pinned anchor bootstrap pays on mainnet unconfirmed". M3b closes it by construction: the
+bootstrap request takes the confirmation's result as an argument, so a removed call no longer compiles.
+
 The shared runner (qa/adr071/mutation_runner.py) first runs every test selection unmutated, then applies each edit,
 runs its tests and restores the file. Only a failing-test result counts as KILLED; it exits nonzero unless every
 mutation is killed. Run from the repository root:
@@ -166,6 +171,8 @@ MUTATIONS = [
     ("A5", "the pinned anchor bootstrap pays on mainnet unconfirmed", ANCHOR,
      "        GatewayCommand.requireTypedMainnet(terminal, network,",
      "        if (false) GatewayCommand.requireTypedMainnet(terminal, network,", GATEWAY_CLI),
+    ("A5", "anchor skips the pinned bootstrap's mainnet confirmation (call site)", ANCHOR,
+     "            confirmBootstrap(terminal, genesis.network());\n", "", GATEWAY_CLI),
     ("A6", "a later holder of the outputs replaces the confirmed journal entry", RUNNER,
      "        if (recorded.isPresent() && CONFIRMED.equals(recorded.get().state())\n"
      "                && l1.transaction(recorded.get().txHash()).isPresent()) {\n"
@@ -190,4 +197,6 @@ MUTATIONS = [
      "        if (reported != expected) {", "        if (false) {", GATEWAY_CLI),
 ]
 
-run(MUTATIONS)
+EXPECTED_SURVIVORS = ("anchor skips the pinned bootstrap's mainnet confirmation (call site)",)
+
+run(MUTATIONS, EXPECTED_SURVIVORS)
