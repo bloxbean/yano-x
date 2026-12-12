@@ -603,9 +603,13 @@ the removed settings (`docs/appchain/PROOF_LAB.md`, `docs/appchain/state-machine
   `BlockMessageRootAnchorValidator`; `BindingReceiptV1.MAX_BYTES`.
 - **Unchanged:** block header and hash, `messagesRoot`, state-root algorithm, votes, certificates, anchor datum,
   genesis identity rules, asset-gateway validators, the `OutcomeRecordV1` and `ListCommitment` formats.
-- **Chain identity.** The format fingerprint changes with the new formats, as any format change does; no version
-  number is added. A node of the new build therefore refuses a database written by an old build
-  (`AppLedgerStore.verifyRetainedStateIdentity`, `:586`): a stale chain fails at start, not mid-run.
+- **Chain identity (r4.5).** The state-commitment format fingerprint is unchanged by this ADR. The refusal comes
+  from a node-local ledger format id instead: the store meta key `ledger_format`, value `yano-x-app-ledger/adr-071`,
+  checked when a store opens, before `AppLedgerStore.verifyRetainedStateIdentity`. A store with blocks whose id is
+  missing or different is refused, with a message to wipe it and redeploy; there is no upgrade path. A store with no
+  block is treated as new and is stamped. The offline cutover tools refuse such a source store the same way.
+  Snapshots are checkpoints of a store and carry the id. The id is not part of the state root, the genesis identity
+  or any on-chain digest. A stale chain therefore fails at start, not mid-run.
 - **Settings removed:** `machines.finalized-block-message-root.*`, `machines.finalized-message-index.*`,
   `receipts.retention` (genesis); the `max-ttl-seconds <= 0` fallback. **Added:** `yano.app-chain.storage.tier`
   (node-local), `max-ttl-seconds` in the consensus profile.
@@ -912,3 +916,7 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
 - **r4.4** (2026-12-12; text alignment with the M4a review, after acceptance): D6 describes plan-carried windows. Such
   a window closes per committing command, the budget is per close, idle blocks do not sweep, and the residue is
   bounded by I7.
+- **r4.5** (2026-12-12; text alignment with the store-format check, after acceptance): §7 "Chain identity" says the
+  format fingerprint is unchanged and that stores written before the ADR-071 formats are refused through the
+  node-local `ledger_format` meta id (`yano-x-app-ledger/adr-071`), checked at open before
+  `verifyRetainedStateIdentity`; a store with no block is treated as new.
