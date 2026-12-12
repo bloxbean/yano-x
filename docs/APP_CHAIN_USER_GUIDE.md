@@ -1211,9 +1211,11 @@ exactly as before. Under the executor each run of consecutive intents is one
 executor run, and every other message of the ledger (L1 observations,
 governance, issuer and KYC commands) is applied serially between runs, since
 it writes what every intent reads. An intent's decision runs as a task and its
-merge, in block order, appends its used-intent queue entry, commits its writes
-and emits its receipt; the serial path runs the same two steps, so the bytes
-are the same either way. Only the used-intent queue keys are commit-only. The
+merge, in block order, commits its writes, records the intent in the block's
+replay window (ADR-071 D6) and emits its receipt; the serial path runs the same
+steps, so the bytes are the same either way. The window closes once per block,
+after every message. Only the window's bucket and meta keys are commit-only;
+its markers are ordinary keys that tasks read. The
 ledger's node-local diagnostics (`operationalStatus`) count only the attempt
 the node keeps: an attempt that aborts, and the parallel attempt of `shadow`,
 are not counted, and their WARN lines are not logged.

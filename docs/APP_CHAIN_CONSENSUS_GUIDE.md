@@ -856,7 +856,11 @@ built into the framework.
    state size: live markers are the ids of one span plus a swept-behind backlog
    that the budget drains, at most about two spans of ids after the insert rate
    drops. `check(...)` answers the same question read-only, for admission
-   against committed state.
+   against committed state. The `asset-payments` ledger is the reference user:
+   its intents' window is `ap/rw/intents/`, keyed by `IntentId`, with
+   `maxSpan = max-intent-ttl-ms`; a standalone chain closes it once per block, a
+   composite's payments component once per committing intent (the window is
+   carried in the intent's plan).
 
 ## 12. Where to go deeper
 
