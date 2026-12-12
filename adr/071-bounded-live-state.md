@@ -449,21 +449,23 @@ signed by end users is D6 with `TIME_MS` expiry.
   versions are pinned, not every version since the stable anchor, so a stalled anchor does not grow disk without
   bound. Machine retention floors stay as they are.
 
-**Tiers** (a node-local profile, `yano.app-chain.storage.tier`, default `full`; it never enters consensus identity,
-like `state.proof-pruning.*`, `core/StateProofPruningSettings.java:23-27`):
+**Tiers** (a node-local profile, `yano.app-chain.storage.tier`, default `archive` (r4.6); it never enters consensus
+identity, like `state.proof-pruning.*`, `core/StateProofPruningSettings.java:23-27`):
 
 | Tier | Trie versions | Block bodies | Message ids per block | Outcome records and lookup index |
 |---|---|---|---|---|
-| `archive` | all | all | all | all |
-| `full` (default) | window (`state.proof-pruning.retain-heights`, default 10,000) plus every anchored version from the latest L1-stable anchor onward | window (`retention.keep-blocks`) | all | **all** |
+| `archive` (default) | all | all | all | all |
+| `full` | window (`state.proof-pruning.retain-heights`, default 10,000) plus every anchored version from the latest L1-stable anchor onward | window (`retention.keep-blocks`) | all | **all** |
 | `pruned` | window plus every anchored version from the latest L1-stable anchor onward | window | window | window |
 
+- **Archive is the default; the pruning tiers are opt-in (r4.6).** A node keeps all history until its operator sets
+  `full` or `pruned`. Nothing is pruned without that choice.
 - `full` prunes only trie versions and block bodies (r2). It keeps message ids, outcome records and the outcome
   lookup index forever, so it answers Q-B and Q-C for any height (Q5, resolved). Ids are about 32 bytes plus framing
   (estimate: about 100 GB a year at 3 B messages); receipts are a few hundred bytes each.
 - An archive is what makes "nothing is lost" hold for bodies and old trie versions (I10). Running one is operator
-  policy; a node reports a status warning when it cannot find an archive peer configured for the chain (Q8,
-  resolved).
+  policy; a node in a pruning tier reports a status warning when it cannot find an archive peer configured for the
+  chain (Q8, resolved).
 - A pruned node rebuilds older state by replaying from a snapshot (`AppLedgerStore.createSnapshot`) with bodies
   from an archive. Replay is deterministic, so it reproduces the same roots and outcome records.
 - Body pruning (`AppLedgerStore.pruneBodiesBelow`, `:955`) already keeps ids, header fields and certificates; it is
@@ -817,12 +819,13 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   count binding covers it.
 - **Q4. Historical absence of a message.** **Resolved in r2: accepted as lost.** A machine that needs absence keeps
   an entity or a D6 marker for it.
-- **Q5. Default tier.** **Resolved in r2: `full`,** which keeps ids, outcome records and the lookup index forever
-  (D9).
+- **Q5. Default tier.** **Resolved in r4.6: `archive`; pruning tiers are opt-in** (D9). r2 had chosen `full`.
+  `full` remains the tier that keeps ids, outcome records and the lookup index forever.
 - **Q6. Lifecycle pruning of withdrawal and deposit records** (payments `claim/`, `deposit/`, `payout/`, `escape/`,
   `intent-claim/`). **Resolved in r2: a later ADR.**
 - **Q7. Evidence registry versions.** **Resolved in r2: they stay as entities.**
-- **Q8. Archive requirement.** **Resolved in r2: operator policy plus a status warning** (D9).
+- **Q8. Archive requirement.** **Resolved in r2: operator policy plus a status warning** (D9). Since r4.6 every
+  node is an archive unless its operator opts into pruning, and only a pruning node reports the warning.
 - **Q9. D6 HEIGHT windows and governed authorization lifetimes.** **Resolved in r2:** the genesis cap on
   `maximumAuthorizationLifetimeBlocks` is a size limit only, and governance moves the lifetime freely below it. It is
   not a safety input (D6).
@@ -920,3 +923,6 @@ showcase contracts and `integrationTest`; M1, M1b and M3a run `cryptoTest`.
   format fingerprint is unchanged and that stores written before the ADR-071 formats are refused through the
   node-local `ledger_format` meta id (`yano-x-app-ledger/adr-071`), checked at open before
   `verifyRetainedStateIdentity`; a store with no block is treated as new.
+- **r4.6** (2026-12-12; maintainer decision during the M6 review, after acceptance): `archive` is the default storage
+  tier, and `full` and `pruned` are opt-in (D9, Q5, Q8). A node keeps all history unless its operator chooses to
+  prune; the archive-peer warning applies to pruning nodes.
