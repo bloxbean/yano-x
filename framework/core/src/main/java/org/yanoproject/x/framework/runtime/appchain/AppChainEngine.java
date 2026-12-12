@@ -4254,7 +4254,7 @@ public final class AppChainEngine implements AutoCloseable {
         if (pendingRound == null || notice.height() != pendingRound.block.height()
                 || !Arrays.equals(notice.blockHash(), pendingRound.blockHash)) {
             // At the next height: this member missed the proposal, or holds a value from an earlier view that the
-            // group did not commit. At most one notice per height; certified catch-up fetches the committed block.
+            // group did not commit. One notice per peer that commits the height; certified catch-up fetches the block.
             log.info("Cert notice for next height {} does not match this member's pending round; "
                     + "certified catch-up applies it", notice.height());
             return;
