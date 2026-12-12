@@ -889,7 +889,8 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
         await("B commits X in view 0", () -> topics(B).contains(ConsensusCodec.TOPIC_COMMIT));
         deliverLast(B, A, ConsensusCodec.TOPIC_COMMIT);
         await("A finalizes X", () -> engines[A].tipHeight() == 1);
-        assertThat(topics(A)).as("A's certificate notice never leaves A").contains(ConsensusCodec.TOPIC_CERT);
+        // A enqueues its certificate notice just after its tip moves; the harness never delivers it.
+        await("A's certificate notice never leaves A", () -> topics(A).contains(ConsensusCodec.TOPIC_CERT));
         return x;
     }
 
