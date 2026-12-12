@@ -40,9 +40,15 @@ import java.util.Set;
 final class GatewayCommand {
     static final String USAGE = "yano.sh appchain gateway prepare <app>.draft.yaml [--chain <id>] [--l1 <url>] [--yes]"
             + " | deploy [<app>] [--chain <id>] [--l1 <url>] [--output <dir>] [--anchor-bootstrap <tx>] [--yes]"
-            + " | verify <app>.<chain>.gateway.json [--l1 <url>] [--timeout <seconds>]  [--node-dir <dir>]";
+            + " | verify <app>.<chain>.gateway.json [--l1 <url>] [--timeout <seconds>]"
+            + " | role owner|relayer [<app>] [--chain <id>] [--l1 <url>]"
+            + " | manifest [<app>] [--chain <id>] [--output <dir>]  [--node-dir <dir>]";
     static final String DEPLOYER_KEY = "gateway.key";
     static final String ANCHOR_KEY = "anchor.key";
+    /** The settlement fee wallet {@code gateway role} creates (ADR-072 D5 step 10). */
+    static final String FEE_KEY = "settlement-fee.key";
+    /** What {@code gateway role} funds the fee wallet with on DevKit, and asks for elsewhere, in ADA. */
+    static final long FEE_WALLET_ADA = 50;
     /** Faucet headroom for fees on DevKit, in ADA. */
     static final long FEE_HEADROOM_ADA = 20;
 
@@ -75,6 +81,8 @@ final class GatewayCommand {
             case "prepare" -> prepare(node, args);
             case "deploy" -> deploy(node, args);
             case "verify" -> verify(node, args);
+            case "role" -> role(node, args);
+            case "manifest" -> manifest(node, args);
             default -> throw CliException.usage(USAGE);
         };
     }
@@ -328,6 +336,104 @@ final class GatewayCommand {
         return 0;
     }
 
+    // ------------------------------------------------------------------ role
+
+    /**
+     * D5 step 10: makes this node the gateway's owner or an exit relayer. It needs the reference-script outpoints
+     * {@code gateway verify} wrote; it creates the fee wallet in {@code secrets/} (never printed), funds it on DevKit
+     * or waits for the operator to, and records the role in this node's executor settings. The executor takes the
+     * role at its next start.
+     */
+    private int role(NodeDir node, Args args) throws IOException {
+        args.maxPositionals(2, USAGE);
+        GatewayNode.Role role = GatewayNode.Role.of(args.positional(0));
+        SealedApp app = args.positional(1) == null ? node.onlyApp() : node.app(args.positional(1));
+        SealedApp.Genesis genesis = app.genesis();
+        SealedApp.ChainGenesis chain = plannedChain(genesis, args.value("chain"));
+        List<String> missing = org.yanoproject.x.assets.contracts.ExitManifestV1.missing(
+                GatewayNode.executorSettings(node, genesis.network(), genesis.name(), chain));
+        if (!missing.isEmpty()) {
+            throw CliException.failure("This node has not verified the gateway's reference scripts (" + String.join(
+                    ", ", missing) + "); run  yano.sh appchain gateway verify " + genesis.name() + "." + chain.id()
+                    + ".gateway.json  first");
+        }
+        long magic = magic(genesis.network());
+        Network network = network(genesis.network(), magic);
+        Wallets.Wallet fee = wallet(node, FEE_KEY, network, "settlement fee");
+        BlockfrostL1 l1;
+        if (args.value("l1") != null || DevKit.is(genesis.network())) {
+            l1 = l1(genesis.network(), args.value("l1"));
+        } else {
+            l1 = new BlockfrostL1(NodeClient.local(node).base() + "/api/v1/");
+            requireNetwork(l1, genesis.network());
+        }
+        BigInteger wanted = BigInteger.valueOf(FEE_WALLET_ADA * 1_000_000);
+        BigInteger have = l1.unspent(fee.address()).stream().map(GatewayL1.Output::lovelace)
+                .reduce(BigInteger.ZERO, BigInteger::add);
+        if (have.compareTo(wanted) < 0) {
+            if (DevKit.is(genesis.network())) {
+                DevKit.fund(fee.address(), FEE_WALLET_ADA);
+                terminal.ok("Funded the settlement fee wallet with " + FEE_WALLET_ADA + " test ADA from DevKit's"
+                        + " faucet");
+            } else {
+                terminal.say("Send " + ada(wanted.subtract(have)) + " ADA to the settlement fee wallet "
+                        + fee.address() + " (it pays " + (role == GatewayNode.Role.OWNER ? "Settle and Accept"
+                        : "relayed exit") + " fees and collateral); this command continues once it arrives.");
+            }
+            awaitBalance(l1, fee, wanted, Set.of(), timeout(args));
+        }
+        GatewayNode.role(node, genesis.name(), chain.id(), role, node.path("secrets", FEE_KEY).toAbsolutePath()
+                .toString(), node.path("data", "settlement-pending-ttl").toAbsolutePath().toString());
+        NodeConfig.write(node, node.joined());
+        terminal.ok("This node is " + (role == GatewayNode.Role.OWNER ? "the gateway's owner: it builds and submits"
+                + " Settle and Accept" : "an exit relayer: it relays eligible exits") + ", paying from "
+                + fee.address() + "; every member still co-signs");
+        terminal.next("restart this node for its settlement executor to take the role:  yano.sh appchain stop  then"
+                + "  yano.sh appchain start", "then  yano.sh appchain status  shows the role as active");
+        return 0;
+    }
+
+    // ------------------------------------------------------------------ manifest
+
+    /**
+     * D5 step 12, D8: writes this node's {@code yano-x-exit-manifest/v1} for the exit app and prints its digest. It is
+     * built with the function the node's payments/deployment route uses; a running node serving a different one
+     * refuses.
+     */
+    private int manifest(NodeDir node, Args args) throws IOException {
+        args.maxPositionals(1, USAGE);
+        SealedApp app = args.positional(0) == null ? node.onlyApp() : node.app(args.positional(0));
+        SealedApp.Genesis genesis = app.genesis();
+        SealedApp.ChainGenesis chain = plannedChain(genesis, args.value("chain"));
+        String manifest;
+        try {
+            manifest = org.yanoproject.x.assets.contracts.ExitManifestV1.json(GatewayNode.executorSettings(node,
+                    genesis.network(), genesis.name(), chain), GatewayNode.dataAvailability(chain));
+        } catch (IllegalArgumentException incomplete) {
+            throw CliException.failure("No manifest yet: " + incomplete.getMessage());
+        }
+        String digest = org.yanoproject.x.assets.contracts.ExitManifestV1.digest(manifest);
+        NodeClient client = NodeClient.local(node);
+        if (client.ready()) {
+            JsonNode served = client.get("/api/v1/plugins/org.yanoproject.x.asset-payments/chains/" + chain.id()
+                    + "/payments/info").map(info -> info.path("gateway").path("manifest")).orElse(null);
+            String servedDigest = served == null || served.isNull() ? null : served.path("digest").asText(null);
+            if (servedDigest == null) {
+                terminal.warn("This node does not serve a manifest yet; restart it after gateway verify so its"
+                        + " payments/deployment serves this one");
+            } else if (!servedDigest.equals(digest)) {
+                throw CliException.failure("This node serves a different manifest (digest " + servedDigest + ") than"
+                        + " its configuration gives (" + digest + "); restart it so it runs its current configuration");
+            }
+        }
+        Path output = args.path("output", Path.of(".")).resolve(genesis.name() + "." + chain.id()
+                + ".exit-manifest.json");
+        NodeDir.write(output, manifest);
+        terminal.ok("Wrote " + output + "  digest " + digest);
+        terminal.next("compare the digest with every operator's  yano.sh appchain status ; the exit app pins it");
+        return 0;
+    }
+
     /** D6: waits until this node's ledger lists every vault's address in payments/info (the readiness gate). */
     private void waitReady(NodeDir node, SealedApp.ChainGenesis chain, GatewayDerivation.Derived derived,
                            long timeoutMillis) {
@@ -547,7 +653,7 @@ final class GatewayCommand {
                     .map(GatewayL1.Output::lovelace).reduce(BigInteger.ZERO, BigInteger::add);
             if (have.compareTo(needed) >= 0) return;
             if (System.currentTimeMillis() > deadline) {
-                throw CliException.notReady("The deployer wallet " + deployer.address() + " holds " + ada(have)
+                throw CliException.notReady("The wallet " + deployer.address() + " holds " + ada(have)
                         + " ADA, not the " + ada(needed) + " ADA needed; run the command again once it arrives");
             }
             Devnet.sleep(3000);

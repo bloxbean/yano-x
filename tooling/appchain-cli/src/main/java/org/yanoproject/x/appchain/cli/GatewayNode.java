@@ -63,10 +63,82 @@ final class GatewayNode {
     static void store(NodeDir node, String app, String chain, Map<String, String> values) {
         Map<String, String> merged = new TreeMap<>(stored(node, app, chain));
         merged.putAll(values);
+        replace(node, app, chain, merged);
+    }
+
+    private static void replace(NodeDir node, String app, String chain, Map<String, String> values) {
         try {
-            NodeDir.write(file(node, app, chain), JSON.writeValueAsString(merged) + "\n");
+            NodeDir.write(file(node, app, chain), JSON.writeValueAsString(new TreeMap<>(values)) + "\n");
         } catch (IOException error) {
             throw CliException.failure("Cannot write " + file(node, app, chain) + ": " + error.getMessage());
+        }
+    }
+
+    /** The settlement roles {@code gateway role} sets (ADR-072 D5 step 10); every member co-signs without one. */
+    enum Role {
+        OWNER, RELAYER;
+
+        static Role of(String text) {
+            return switch (text == null ? "" : text) {
+                case "owner" -> OWNER;
+                case "relayer" -> RELAYER;
+                default -> throw CliException.usage("gateway role takes owner or relayer");
+            };
+        }
+    }
+
+    /**
+     * The stored executor settings with {@code role} added: the owner builds and submits with its fee wallet (and
+     * relays with the same wallet when it relays); a relaying non-owner pays its relayed exits from it. Both keep the
+     * latest TTL they submitted in {@code pendingTtlFile}, so a restart does not wait out the longest window.
+     */
+    static Map<String, String> withRole(Map<String, String> stored, Role role, String feeKeyFile,
+                                        String pendingTtlFile) {
+        Map<String, String> settings = new TreeMap<>(stored);
+        settings.put("pending-ttl-file", pendingTtlFile);
+        if (role == Role.OWNER) {
+            settings.put("owner", "true");
+            settings.put("fee-wallet.key-file", feeKeyFile);
+            settings.remove("exit-relayer.fee-wallet.key-file");
+        } else {
+            settings.put("exit-relayer.enabled", "true");
+            if (!"true".equals(settings.get("owner"))) settings.put("exit-relayer.fee-wallet.key-file", feeKeyFile);
+        }
+        return settings;
+    }
+
+    /** Records {@code role} in this node's executor settings for the chain. */
+    static void role(NodeDir node, String app, String chain, Role role, String feeKeyFile, String pendingTtlFile) {
+        replace(node, app, chain, withRole(stored(node, app, chain), role, feeKeyFile, pendingTtlFile));
+    }
+
+    /**
+     * The settlement executor's settings this node runs a planned chain with, keys relative to
+     * {@code effects.executors.asset-settlement.}: the sealed pins, the slot clock and what verify and role stored.
+     */
+    static Map<String, String> executorSettings(NodeDir node, String network, String app,
+                                                SealedApp.ChainGenesis chain) {
+        Map<String, String> settings = new TreeMap<>();
+        chain.nodeSettings().forEach((key, value) -> {
+            if (key.startsWith(EXECUTOR)) settings.put(key.substring(EXECUTOR.length()), value);
+        });
+        chainSettings(node, network, app, chain).forEach((key, value) -> {
+            if (key.startsWith(EXECUTOR)) settings.put(key.substring(EXECUTOR.length()), value);
+        });
+        return settings;
+    }
+
+    /** The chain's genesis data-availability mode and checkpoint interval, as the ledger reads them (ADR-059 r28). */
+    static org.yanoproject.x.assets.contracts.ExitManifestV1.DataAvailability dataAvailability(
+            SealedApp.ChainGenesis chain) {
+        String prefix = "machines.asset-payments.data-availability.";
+        String interval = chain.settings().getOrDefault(prefix + "checkpoint-interval-blocks", "86400");
+        try {
+            return new org.yanoproject.x.assets.contracts.ExitManifestV1.DataAvailability(
+                    chain.settings().getOrDefault(prefix + "mode", "member-retention"), Long.parseLong(interval));
+        } catch (NumberFormatException invalid) {
+            throw CliException.failure("Chain " + chain.id() + " seals a checkpoint interval that is not a number: "
+                    + interval);
         }
     }
 
