@@ -332,9 +332,13 @@ final class AppChainProjectResolver {
     private List<String> prepareGenesisDerivations(AppChainProjectModel.Blueprint blueprint, String chainId,
                                                    Map<String, String> consensus, String prefix) {
         Map<String, String> settings = suffix(consensus, prefix);
-        if (hooks == null || !AppChainGenesisDerivations.planned(settings)) return List.of();
+        if (hooks == null) return List.of();
         List<String> draftKeys = new ArrayList<>(hooks.overrides(chainId).keySet());
         draftKeys.addAll(hooks.nodeSettings(chainId).keySet());
+        if (!AppChainGenesisDerivations.planned(settings)) {
+            refuseUnplannedGatewayValues(blueprint, chainId, settings, draftKeys);
+            return List.of();
+        }
         try (BindingPluginEnvironment environment = derivationPlugins(blueprint, chainId)) {
             var planned = AppChainGenesisDerivations.prepare(chainId, blueprint.spec().network(),
                     hooks.networkMagic(blueprint.spec().network()), settings, draftKeys, environment.providers());
@@ -361,6 +365,31 @@ final class AppChainProjectResolver {
             // settings, which join writes into every node's configuration and node start compares.
             expansion.nodeLocal().forEach((key, value) -> nodeTemplate.put(prefix + key, value));
             expansion.summaries().forEach((name, summary) -> hooks.derived(chainId, name, summary));
+        }
+    }
+
+    /**
+     * ADR-072 §7, A1 (M4 item): a chain without a plan takes no hand-entered values in the derived namespaces of a
+     * derivation that reads its state machine (for {@code asset-payments}: the gateway's domain, vaults, observers and
+     * anchor pins). Those values come only from a sealed plan.
+     */
+    private void refuseUnplannedGatewayValues(AppChainProjectModel.Blueprint blueprint, String chainId,
+                                              Map<String, String> settings, List<String> draftKeys) {
+        String machine = settings.get("state-machine");
+        if (machine == null || machine.isBlank() || draftKeys.isEmpty()) return;
+        Path plugins = pluginsDirectory(blueprint, false);
+        if (plugins == null) return; // a seal without plugins: no derivation exists to read the machine
+        List<String> authored;
+        try (BindingPluginEnvironment environment = BindingPluginEnvironment.open(plugins)) {
+            authored = AppChainGenesisDerivations.unplannedDerivedKeys(machine.trim(), draftKeys,
+                    environment.providers());
+        } catch (IOException | IllegalArgumentException unreadable) {
+            return; // no readable plugin, so no derivation to read the machine (the planned path refuses this case)
+        }
+        if (!authored.isEmpty()) {
+            throw new IllegalArgumentException("chain " + chainId + ": " + String.join(", ", authored)
+                    + (authored.size() == 1 ? " is" : " are") + " derived from a gateway plan and cannot be set by"
+                    + " hand; add a gateway plan (appchain new --gateway) and run the gateway ceremony (ADR-072 I67)");
         }
     }
 

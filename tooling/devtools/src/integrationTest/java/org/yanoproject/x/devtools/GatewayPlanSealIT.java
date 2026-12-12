@@ -83,10 +83,14 @@ class GatewayPlanSealIT {
     }
 
     static Sealed seal(Map<String, String> draft) throws Exception {
+        return seal(draft, "asset-payments");
+    }
+
+    static Sealed seal(Map<String, String> draft, String stateMachine) throws Exception {
         AtomicReference<Map<String, String>> input = new AtomicReference<>();
         List<String> summary = new ArrayList<>();
         var chain = new AppChainSealResolver.ChainRequest(CHAIN, "custom-plugin", List.of(),
-                Map.of("stateMachine", "asset-payments"), null, null);
+                Map.of("stateMachine", stateMachine), null, null);
         AppChainSealResolver.SealHooks hooks = new AppChainSealResolver.SealHooks() {
             @Override
             public Map<String, String> overrides(String chainId) {
@@ -206,6 +210,23 @@ class GatewayPlanSealIT {
     }
 
     // ------------------------------------------------------------------ T3
+
+    @Test
+    void aPaymentsChainWithoutAPlanTakesNoHandEnteredGatewayValues() {
+        // ADR-072 A1, M4 item: the derived namespaces come only from a sealed plan.
+        for (String key : List.of("machines.asset-payments.vaults.0.script-hash",
+                "machines.asset-payments.domain.genesis-id", "observers.deposits.type",
+                "anchor-profile.pinned.genesis-id")) {
+            Map<String, String> draft = new TreeMap<>();
+            draft.put("l1.stability-depth", "36");
+            draft.put(key, "00".repeat(32));
+            assertThatThrownBy(() -> seal(draft)).as(key).hasMessageContaining(key)
+                    .hasMessageContaining("derived from a gateway plan").hasMessageContaining("I67");
+        }
+        // The answer is read as the runtime reads it, trimmed.
+        Map<String, String> padded = new TreeMap<>(Map.of("machines.asset-payments.domain.genesis-id", "00".repeat(32)));
+        assertThatThrownBy(() -> seal(padded, "asset-payments ")).hasMessageContaining("derived from a gateway plan");
+    }
 
     @Test
     void joinRefusesAnyChangeAdditionOrRemovalInADerivedNamespace() throws Exception {
