@@ -118,6 +118,8 @@ class AssetPaymentsDomainApiTest {
      * reference-script outpoints are verified, so the node offers deposits.
      */
     String manifestInputs = VERIFIED_REFS;
+    /** ADR-072 D8: the settlement roles this node's executor publishes, or null for none. */
+    String roles;
 
     /** Manifest inputs with verified reference-script outpoints and nothing else (no manifest can be built). */
     static final String VERIFIED_REFS = org.yanoproject.x.assets.contracts.ExitManifestV1.inputs(Map.of(
@@ -172,6 +174,9 @@ class AssetPaymentsDomainApiTest {
 
             @Override
             public Optional<String> effectDocument(String chainId, String name) {
+                if (org.yanoproject.x.assets.contracts.ExitManifestV1.ROLES_DOCUMENT.equals(name)) {
+                    return Optional.ofNullable(roles);
+                }
                 return org.yanoproject.x.assets.contracts.ExitManifestV1.INPUTS_DOCUMENT.equals(name)
                         ? Optional.ofNullable(manifestInputs) : Optional.empty();
             }
@@ -786,6 +791,7 @@ class AssetPaymentsDomainApiTest {
             assertThat(info.path("gateway").path("depositsNotOffered").asText())
                     .contains(inputs == null ? "publishes no gateway settings" : "vaults.0.shard-script-ref");
             assertThat(info.path("gateway").path("manifest").isNull()).isTrue();
+            assertThat(info.path("gateway").path("roles").isNull()).isTrue();
             assertThat(info.path("vaults")).allSatisfy(vault ->
                     assertThat(vault.path("depositsEnabled").asBoolean()).isFalse());
             assertThat(build(adaDeposit(alice.address(), utxos), 409).path("error").asText())
@@ -838,6 +844,10 @@ class AssetPaymentsDomainApiTest {
         assertThat(manifest.path("digest").asText())
                 .isEqualTo(org.yanoproject.x.assets.contracts.ExitManifestV1.digest(expected));
         assertThat(manifest.path("path").asText()).isEqualTo("payments/deployment");
+        roles = org.yanoproject.x.assets.contracts.ExitManifestV1.roles(inputs);
+        JsonNode gateway = get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("gateway");
+        assertThat(gateway.path("roles").path("owner").asBoolean()).isTrue();
+        assertThat(gateway.path("roles").path("exitRelayer").asBoolean()).isFalse();
     }
 
     @Test

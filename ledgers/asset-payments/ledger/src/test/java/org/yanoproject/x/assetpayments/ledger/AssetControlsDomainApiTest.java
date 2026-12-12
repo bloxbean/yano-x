@@ -65,7 +65,8 @@ class AssetControlsDomainApiTest {
 
             @Override
             public java.util.Optional<String> effectDocument(String chainId, String name) {
-                return java.util.Optional.of(AssetPaymentsDomainApiTest.VERIFIED_REFS);
+                return org.yanoproject.x.assets.contracts.ExitManifestV1.INPUTS_DOCUMENT.equals(name)
+                        ? java.util.Optional.of(AssetPaymentsDomainApiTest.VERIFIED_REFS) : java.util.Optional.empty();
             }
         };
         return new AssetPaymentsDomainApi(new DomainApiContext(Map.of(), queries,

@@ -33,6 +33,8 @@ public final class ExitManifestV1 {
     public static final String PATH = "payments/deployment";
     /** The name under which a node's settlement executor publishes {@link #inputs} to the chain's domain routes. */
     public static final String INPUTS_DOCUMENT = "asset-gateway/manifest-inputs";
+    /** The name under which it publishes this node's settlement roles ({@link #roles}). */
+    public static final String ROLES_DOCUMENT = "asset-gateway/roles";
     /** The settings the manifest reads: every key under these prefixes, and the exact keys below. None is secret. */
     static final List<String> INPUT_PREFIXES = List.of("domain.", "slot.", "anchor.", "exit-mode.", "forced-inbox.",
             "vaults.", "open-vault.");
@@ -67,6 +69,23 @@ public final class ExitManifestV1 {
             }
         });
         return canonicalJson(inputs);
+    }
+
+    /**
+     * This node's settlement roles from its executor settings, as canonical JSON: {@code owner} (it builds and
+     * submits {@code Settle} and {@code Accept}) and {@code exitRelayer} (it relays eligible exits). Every member
+     * co-signs, so co-signing is not listed.
+     */
+    public static String roles(Map<String, String> settings) {
+        Map<String, Object> roles = new TreeMap<>();
+        roles.put("owner", "true".equals(settings.get("owner")));
+        roles.put("exitRelayer", "true".equals(settings.get("exit-relayer.enabled")));
+        return canonicalJson(roles);
+    }
+
+    /** The public documents a settlement executor with these settings serves, by name. */
+    public static Map<String, String> documents(Map<String, String> settings) {
+        return Map.of(INPUTS_DOCUMENT, inputs(settings), ROLES_DOCUMENT, roles(settings));
     }
 
     /**

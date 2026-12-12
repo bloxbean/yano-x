@@ -1083,6 +1083,8 @@ class AssetSettlementTasksTest {
             assertThat(inputs).isEqualTo(org.yanoproject.x.assets.contracts.ExitManifestV1.inputs(config(owner, true)))
                     .contains("\"vaults.0.script-ref\"", "\"slot.length-ms\"", "\"anchor.thread-policy-id\"")
                     .doesNotContain("owner", "key-file", "exit-relayer", "round-timeout-ms");
+            assertThat(product.publicDocument(org.yanoproject.x.assets.contracts.ExitManifestV1.ROLES_DOCUMENT))
+                    .contains("{\"exitRelayer\":true,\"owner\":" + owner + "}");
             assertThat(product.publicDocument("other")).isEmpty();
             product.close();
         }

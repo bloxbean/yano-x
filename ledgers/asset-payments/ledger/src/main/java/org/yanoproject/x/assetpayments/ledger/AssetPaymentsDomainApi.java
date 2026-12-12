@@ -2086,6 +2086,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("ready", unmet.isEmpty());
         view.put("unmet", unmet);
         view.put("depositsOffered", deployment.unverified().isEmpty());
+        view.put("roles", deployment.roles().orElse(null));
         deployment.unverified().ifPresent(reason -> view.put("depositsNotOffered", reason));
         if (deployment.manifest().isPresent()) {
             Map<String, Object> manifest = new LinkedHashMap<>();
@@ -2102,14 +2103,26 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * ADR-072 D8: this node's deployment, from the manifest inputs its settlement executor publishes: why it does not
      * offer deposits ({@code unverified}, empty once its reference outpoints are verified), and its manifest.
      */
-    record Deployment(Optional<String> unverified, Optional<String> manifest, Optional<String> manifestRefusal) {
+    record Deployment(Optional<String> unverified, Optional<String> manifest, Optional<String> manifestRefusal,
+                      Optional<Map<String, Object>> roles) {
     }
 
     private Deployment deploymentOf(Chain chain) {
         Optional<String> document = context.queryService().effectDocument(chain.id(), ExitManifestV1.INPUTS_DOCUMENT);
+        Optional<Map<String, Object>> roles = Optional.empty();
+        try {
+            Optional<String> rolesDocument = context.queryService().effectDocument(chain.id(),
+                    ExitManifestV1.ROLES_DOCUMENT);
+            if (rolesDocument.isPresent()) {
+                roles = Optional.of(json.readValue(rolesDocument.get(),
+                        new com.fasterxml.jackson.core.type.TypeReference<java.util.TreeMap<String, Object>>() { }));
+            }
+        } catch (java.io.IOException malformed) {
+            roles = Optional.empty();
+        }
         if (document.isEmpty()) {
             String reason = "this node's settlement executor publishes no gateway settings";
-            return new Deployment(Optional.of(reason), Optional.empty(), Optional.of(reason));
+            return new Deployment(Optional.of(reason), Optional.empty(), Optional.of(reason), roles);
         }
         Map<String, String> inputs;
         try {
@@ -2117,7 +2130,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                     java.util.TreeMap<String, String>>() { });
         } catch (java.io.IOException malformed) {
             String reason = "this node's settlement executor publishes unreadable gateway settings";
-            return new Deployment(Optional.of(reason), Optional.empty(), Optional.of(reason));
+            return new Deployment(Optional.of(reason), Optional.empty(), Optional.of(reason), roles);
         }
         List<String> missing = ExitManifestV1.missing(inputs);
         Optional<String> unverified = missing.isEmpty() ? Optional.empty() : Optional.of("the reference-script"
@@ -2127,9 +2140,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 at(chain, PaymentsViewQueries.DATA_AVAILABILITY, new byte[0]).payload());
         try {
             return new Deployment(unverified, Optional.of(ExitManifestV1.json(inputs,
-                    new ExitManifestV1.DataAvailability(da.mode(), da.checkpointIntervalBlocks()))), Optional.empty());
+                    new ExitManifestV1.DataAvailability(da.mode(), da.checkpointIntervalBlocks()))), Optional.empty(),
+                    roles);
         } catch (IllegalArgumentException incomplete) {
-            return new Deployment(unverified, Optional.empty(), Optional.of(incomplete.getMessage()));
+            return new Deployment(unverified, Optional.empty(), Optional.of(incomplete.getMessage()), roles);
         }
     }
 

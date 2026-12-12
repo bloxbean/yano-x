@@ -241,16 +241,19 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
     }
 
     /** Gives this product the periodic tasks it stops on close. */
-    private volatile String manifestInputs;
+    private volatile Map<String, String> documents = Map.of();
 
-    /** ADR-072 D8: the non-secret settings the node's deployment manifest is built from ({@link ExitManifestV1}). */
-    void publishManifestInputs(String inputs) {
-        this.manifestInputs = inputs;
+    /**
+     * ADR-072 D8: the public documents of this node's gateway ({@link ExitManifestV1#documents}): the non-secret
+     * settings its deployment manifest is built from, and its settlement roles.
+     */
+    void publishDocuments(Map<String, String> documents) {
+        this.documents = Map.copyOf(documents);
     }
 
     @Override
     public Optional<String> publicDocument(String name) {
-        return ExitManifestV1.INPUTS_DOCUMENT.equals(name) ? Optional.ofNullable(manifestInputs) : Optional.empty();
+        return Optional.ofNullable(documents.get(name));
     }
 
     void ownTasks(AutoCloseable tasks) {

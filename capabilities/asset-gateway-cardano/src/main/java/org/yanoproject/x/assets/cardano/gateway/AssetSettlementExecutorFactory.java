@@ -125,7 +125,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         if (!settings.owner()) {
             if (!taskSettings.exitRelayer()) {
                 CosignOnly product = new CosignOnly(cosign, null, null, reconciliation);
-                product.publishManifestInputs(ExitManifestV1.inputs(config));
+                product.publishDocuments(ExitManifestV1.documents(config));
                 if (schedule && reconciliation != null) {
                     SettlementTasks tasks = new SettlementTasks(context.chainId());
                     tasks.every(taskSettings.reconciliationIntervalMs(), "asset reconciliation",
@@ -146,7 +146,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             DepositAcceptor acceptor = taskSettings.acceptIntervalMs() > 0
                     ? DepositAcceptor.provedOnly(node, assembly, wallet) : null;
             CosignOnly product = new CosignOnly(cosign, relayer, acceptor, reconciliation);
-            product.publishManifestInputs(ExitManifestV1.inputs(config));
+            product.publishDocuments(ExitManifestV1.documents(config));
             if (schedule) {
                 SettlementTasks tasks = new SettlementTasks(context.chainId());
                 tasks.every(taskSettings.exitRelayIntervalMs(), "exit relayer", relayer::runOnce);
@@ -174,7 +174,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                 ? new DepositAcceptor(node, cosign, memberKey, assembly, wallet) : null;
         ExitRelayTask relayer = taskSettings.exitRelayer() ? new ExitRelayTask(node, assembly, wallet) : null;
         executor.wire(acceptor, relayer);
-        executor.publishManifestInputs(ExitManifestV1.inputs(config));
+        executor.publishDocuments(ExitManifestV1.documents(config));
         if (schedule && (acceptor != null || relayer != null || reconciliation != null)) {
             SettlementTasks tasks = new SettlementTasks(context.chainId());
             if (acceptor != null) tasks.every(taskSettings.acceptIntervalMs(), "deposit acceptor", acceptor::runOnce);
@@ -523,15 +523,15 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             this.tasks = tasks;
         }
 
-        private volatile String manifestInputs;
+        private volatile Map<String, String> documents = Map.of();
 
-        void publishManifestInputs(String inputs) {
-            this.manifestInputs = inputs;
+        void publishDocuments(Map<String, String> documents) {
+            this.documents = Map.copyOf(documents);
         }
 
         @Override
         public Optional<String> publicDocument(String name) {
-            return ExitManifestV1.INPUTS_DOCUMENT.equals(name) ? Optional.ofNullable(manifestInputs) : Optional.empty();
+            return Optional.ofNullable(documents.get(name));
         }
 
         @Override

@@ -355,6 +355,7 @@
         "ready" : true,
         "unmet" : { },
         "depositsOffered" : true,
+        "roles" : null,
         "manifest" : null
       },
       "openVault" : null,
