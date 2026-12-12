@@ -37,12 +37,12 @@ export default {
     },
     {
       id: 'b', label: 'Member B', sub: 'member, exit relayer', kind: 'member',
-      detail: 'Re-executes and signs blocks. With `exit-relayer.enabled` it pays claims that became '
+      detail: 'Re-executes and signs blocks. As the exit relayer (`gateway role relayer`) it pays claims that became '
         + '`EXIT_ELIGIBLE` by a proof `Exit`, and submits proved `Accept`s while the owner is down.',
     },
     {
       id: 'c', label: 'Member C', sub: 'member, settlement owner', kind: 'member',
-      detail: 'Re-executes and signs blocks. As the settlement owner (`owner=true`) it builds the `Accept` and '
+      detail: 'Re-executes and signs blocks. As the settlement owner (`gateway role owner`) it builds the `Accept` and '
         + '`Settle` transactions, collects the other members\' signatures and submits them. Every member checks '
         + 'a body before it co-signs.',
     },
