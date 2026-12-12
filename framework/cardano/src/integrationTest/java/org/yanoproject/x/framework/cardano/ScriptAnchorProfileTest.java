@@ -667,6 +667,10 @@ class ScriptAnchorProfileTest {
         assertThatThrownBy(() -> pair.leader().bootstrap()).hasMessageContaining("reason=forced-inbox-orphan")
                 .hasMessageNotContaining("[retryable]").hasMessageContaining("redo the launch ceremony");
         assertThat(pair.leader().status().get("lastError")).asString().contains("reason=forced-inbox-orphan");
+        // Codex 1: a pinned anchor whose node registered no check (its executor is not running) waits.
+        pair.leader().useBootstrapCheck(() -> null);
+        assertThatThrownBy(() -> pair.leader().bootstrap()).hasMessageContaining("reason=bootstrap-check-missing")
+                .hasMessageContaining("[retryable]");
         pair.leader().useBootstrapCheck(() -> () -> {
             throw new IllegalStateException("view closed");
         });
@@ -806,6 +810,7 @@ class ScriptAnchorProfileTest {
         Pair pair = pair(pinnedProfile(policy, "other".getBytes(StandardCharsets.UTF_8), scriptHash), false,
                 Optional::empty);
         pair.leader().installPinnedIdentity();
+        pair.leader().useBootstrapCheck(() -> Optional::empty);
         utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000),
                 walletUtxo("fe".repeat(32), 0, 20_000_000)));
 
@@ -823,6 +828,7 @@ class ScriptAnchorProfileTest {
         Pair pair = pair(pinnedProfile(policy, CHAIN_ID.getBytes(StandardCharsets.UTF_8), scriptHash), false,
                 Optional::empty);
         pair.leader().installPinnedIdentity();
+        pair.leader().useBootstrapCheck(() -> Optional::empty);
         return pair;
     }
 

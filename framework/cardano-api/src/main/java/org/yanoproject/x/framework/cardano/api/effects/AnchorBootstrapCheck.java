@@ -6,7 +6,8 @@ import java.util.Optional;
 /**
  * A check the anchor leader runs inside its script-anchor bootstrap, just before it builds and submits the bootstrap
  * transaction (ADR-072 T9). A chain's executors register it through
- * {@link AppChainEffectContext#registerAnchorBootstrapCheck}; with none registered the bootstrap proceeds as before.
+ * {@link AppChainEffectContext#registerAnchorBootstrapCheck}. With none registered, a pinned anchor's bootstrap waits
+ * (reason {@code bootstrap-check-missing}) and any other bootstrap proceeds as before.
  * The check is not consulted once the anchor thread exists.
  */
 @FunctionalInterface

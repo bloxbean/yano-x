@@ -644,6 +644,12 @@ final class ScriptAnchorService {
 
     private void runBootstrapCheck() {
         org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck check = bootstrapCheck.get();
+        if (check == null && profile.pinned() != null) {
+            // A pinned identity is a planned launch: its bootstrap waits for the check its executor registers.
+            throw new BootstrapCheckRefusal(new org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck
+                    .Refusal("bootstrap-check-missing", "no bootstrap check is registered for this pinned anchor:"
+                    + " the anchor bootstrap waits until this node's effect executor runs and registers it", true));
+        }
         if (check == null) return;
         Optional<org.yanoproject.x.framework.cardano.api.effects.AnchorBootstrapCheck.Refusal> refusal;
         try {
