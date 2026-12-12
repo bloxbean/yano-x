@@ -1241,9 +1241,10 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
                 epochObservers = L1EpochObservationCoordinator.observersFromConfig(
                 config.pluginSettings(), pluginProviders);
         if (!epochObservers.isEmpty()) {
-            if (config.retentionEnabled()) {
+            // From-genesis replay reads the retained observation bodies (ADR app-layer/028 §5.7.3).
+            if (!"archive".equals(config.pluginSettings().getOrDefault("storage.tier", "full").trim())) {
                 throw new IllegalArgumentException(
-                        "L1 epoch observers require retention.enabled=false");
+                        "L1 epoch observers require yano.app-chain.storage.tier=archive");
             }
             var stateSource = epochStateProvider;
             if (stateSource == null) {
@@ -1568,27 +1569,23 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
     }
 
     /**
-     * Why the L1-stable anchor floor finds no stable anchor (proof-pruning status): no
-     * stability depth or anchor service, no stable L1 point yet, no confirmation yet,
-     * confirmations without an L1 inclusion block (legacy metadata journal entries), or a
-     * confirmation journal whose bounded window holds only anchors newer than the stable point.
+     * The anchored heights of this node's confirmation journal (ADR-071 D9, I14): every anchor confirmed on L1, stable
+     * or not; an L1 rollback rewinds the journal, so a rolled-back anchor is not among them. Proof pruning keeps the
+     * versions of those from the latest L1-stable anchor on. An unreadable journal names none.
      */
     @Override
-    protected String l1StableAnchorFloorReason() {
-        String unreachable = l1AnchoredGateUnreachableReason();
-        if (unreachable != null) {
-            return unreachable;
-        }
-        AppChainEngine.L1Ref stable = stableL1Ref();
-        if (stable == null) {
-            return "this node has not yet followed l1.stability-depth L1 blocks, so it has no "
-                    + "L1-stable point";
-        }
+    protected long[] anchoredHeights() {
         AppLedgerStore currentLedger = ledger;
-        if (currentLedger == null) {
-            return null;
+        byte[] encoded = currentLedger == null ? null : currentLedger.metaBytes(AnchorService.META_ANCHOR_HISTORY);
+        if (encoded == null || encoded.length == 0) {
+            return new long[0];
         }
-        return AnchorService.stableAnchorAbsenceReason(currentLedger, stable.slot());
+        try {
+            return AnchorService.ConfirmationHistory.decode(encoded).stream()
+                    .mapToLong(AnchorService.Confirmation::toHeight).toArray();
+        } catch (IllegalArgumentException unreadable) {
+            return new long[0];
+        }
     }
 
     @Override
