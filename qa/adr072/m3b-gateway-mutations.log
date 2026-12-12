@@ -43,3 +43,15 @@ D5   KILLED        status accepts members serving different manifests  [:tooling
 D5   KILLED        status accepts two owners  [:tooling:appchain-cli:test --tests *GatewayRoleTest]
 
 41 of 41 mutations killed by their tests; 0 expected survivors; 0 unexpected
+
+Delta run after Fable's review (R1 phase-2 refusal, R2 orphan message, the devkit anchor-validity cap): the two new
+mutations and the two existing ones on the changed code, on 3a6ae574b.
+
+baseline: 3 test selections pass on the unmutated tree
+
+T9   KILLED        an unrecorded request lets the bootstrap through  [:capabilities:asset-gateway-cardano:test --tests *AssetSettlementTasksTest]
+P2   KILLED        a failed-script transaction is not built again  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
+P2   KILLED        a phase-2 failure is rebuilt in the same run  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
+D7   KILLED        a devkit seal keeps the public-network anchor validity  [:tooling:appchain-cli:test --tests *SealCommandTest]
+
+4 of 4 mutations killed by their tests; 0 expected survivors; 0 unexpected

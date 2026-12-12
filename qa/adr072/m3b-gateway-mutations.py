@@ -51,6 +51,7 @@ VERIFY = GATEWAY + "Verification.java"
 CLI = "tooling/appchain-cli/src/main/java/org/yanoproject/x/appchain/cli/"
 GATEWAY_NODE = CLI + "GatewayNode.java"
 STATUS = CLI + "StatusCommand.java"
+SEAL = CLI + "SealCommand.java"
 FACADE = CARDANO + "EffectExecutorKindBinding.java"
 EFFECTS = "framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/EffectRuntime.java"
 CONTEXT = "framework/api/src/main/java/org/yanoproject/x/framework/api/plugin/domain/DomainApiContext.java"
@@ -65,6 +66,7 @@ GATEWAY_CLI = ":tooling:appchain-cli:test --tests *GatewayCommandTest"
 SEAL_IT = ":tooling:devtools:integrationTest --tests *GatewayPlanSealIT"
 DEVKIT_TEST = ":tooling:appchain-cli:test --tests *DevKitTest"
 ROLE_TEST = ":tooling:appchain-cli:test --tests *GatewayRoleTest"
+SEAL_TEST = ":tooling:appchain-cli:test --tests *SealCommandTest"
 FX = ":framework:core:test --tests *FxEffectsM2Test"
 FACADE_TEST = ":framework:cardano:test --tests *EffectExecutorKindBindingTest"
 MODEL = ":framework:api:test --tests *DomainApiModelTest"
@@ -111,6 +113,9 @@ MUTATIONS = [
     ("P2", "a failed-script transaction is not built again", RUNNER,
      "            if (onChain.isPresent() && !onChain.get().valid()) {",
      "            if (false) {", STEPS),
+    ("P2", "a phase-2 failure is rebuilt in the same run", RUNNER,
+     "                throw new StepRefused(phaseTwo(step.name(), entry.txHash()));\n",
+     "                entry = null;\n                continue;\n", STEPS),
     ("P2", "verify accepts a mint whose scripts failed", VERIFY,
      "        if (!tx.get().valid()) {\n            findings.add(new Finding(false, what + \" failed its scripts",
      "        if (false) {\n            findings.add(new Finding(false, what + \" failed its scripts", VERIFY_TEST),
@@ -185,6 +190,8 @@ MUTATIONS = [
      "            for (Map.Entry<String, Object> entry : ((Map<String, Object>) map).entrySet()) {", EXIT_APP),
 
     # D5 steps 10-12: role, manifest inputs, status.
+    ("D7", "a devkit seal keeps the public-network anchor validity", SEAL,
+     "        if (DevKit.is(network)) {", "        if (false) {", SEAL_TEST),
     ("D5", "the owner keeps a relayer fee wallet", GATEWAY_NODE,
      "            settings.remove(\"exit-relayer.fee-wallet.key-file\");\n", "", ROLE_TEST),
     ("D5", "a relaying owner gets a second fee wallet", GATEWAY_NODE,
