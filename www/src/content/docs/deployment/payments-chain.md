@@ -119,11 +119,16 @@ chain that carries one without a plan.
   --chain pay=custom-plugin --answer pay.stateMachine=asset-payments \
   --gateway pay.vaults=lovelace:ADA:6 \
   --gateway pay.exit-delay-ms=21600000 \
+  --setting pay.anchor.every-blocks=1 --setting pay.anchor.max-interval-minutes=2 \
   --threshold majority --yes
 ```
 
 `exit-delay-ms=21600000` is the 6-hour minimum, so that an exit can be tried
-the same day on DevKit; leave it out for the 24-hour default. For a token
+the same day on DevKit; leave it out for the 24-hour default. The two
+`anchor.*` settings anchor every block, and a quiet chain every 2 minutes, so
+that a withdrawal is paid within minutes on DevKit. A withdrawal is settled
+only after its block is anchored, and a chain's defaults (every 10 blocks, or
+60 minutes on a quiet chain) suit a public network. For a token
 vault too, add it to `vaults`, for example
 `lovelace:ADA:6,<policy id>.<asset name hex>:USDM:6`.
 
@@ -490,7 +495,7 @@ without a wallet prompt; it can never withdraw.
 
 Choose **Withdraw**, the amount and the destination address. The tracker shows
 `RESERVED`, `SETTLING` and `PAID`, with a link to the L1 payout. On DevKit a
-withdrawal is paid within about a minute of being signed. A token withdrawal
+withdrawal is paid within a few minutes of being signed. A token withdrawal
 too small to pay its own minimum ADA is refused before signing, and an
 existing one is shown as **Payable by exit**.
 
