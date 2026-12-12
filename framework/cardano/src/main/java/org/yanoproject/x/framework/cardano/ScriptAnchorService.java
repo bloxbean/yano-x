@@ -245,6 +245,8 @@ final class ScriptAnchorService {
      * none is owed. It adds a retry only; the count and time triggers are unchanged.
      */
     private volatile long retryNotBeforeMs;
+    /** The anchored height when the retry was armed; the retry is owed only while the anchor has not moved. */
+    private volatile long retryAnchoredHeight;
     private volatile String lastError;
     /** Session-local committed-view observations; never interpreted as cluster state. */
     private volatile long observedAnchorCount;
@@ -897,6 +899,11 @@ final class ScriptAnchorService {
                         : true;
             }
             long retryAt = retryNotBeforeMs;
+            if (retryAt != 0 && lastAnchored != retryAnchoredHeight) {
+                // The anchor moved since the failure (a late confirmation, another route): nothing is owed.
+                retryNotBeforeMs = 0L;
+                retryAt = 0L;
+            }
             boolean dueByRetry = retryAt != 0 && roundClock.getAsLong() >= retryAt;
             if (dueByRetry) {
                 // Re-arm first, so a retry that starts no round is tried again only after the backoff.
@@ -1166,6 +1173,7 @@ final class ScriptAnchorService {
      * and UTxO view once the backoff has passed, instead of waiting for every-blocks or the time trigger.
      */
     private void armRoundRetry() {
+        retryAnchoredHeight = lastAnchoredHeight();
         retryNotBeforeMs = roundClock.getAsLong() + ROUND_RETRY_BACKOFF_MS;
     }
 

@@ -100,6 +100,8 @@ class ScriptAnchorProfileTest {
     /** Leader submissions fail while set (a failed round); every attempt is counted. */
     private final AtomicBoolean failSubmit = new AtomicBoolean();
     private final AtomicInteger submitAttempts = new AtomicInteger();
+    /** While set, the leader's submit reaches L1 but reports a failure. */
+    private final AtomicBoolean acceptThenFail = new AtomicBoolean();
     /** While set, sign requests reach no member (the co-sign round times out). */
     private final AtomicBoolean dropSignRequests = new AtomicBoolean();
     private final long[] tip = {5};
@@ -500,6 +502,108 @@ class ScriptAnchorProfileTest {
         assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
         assertThat(AnchorDatumCodec.decode(outputTo(Transaction.deserialize(submitted.get(1)), boot.scriptAddress())
                 .getInlineDatum().serializeToBytes()).height()).isEqualTo(6);
+    }
+
+    /**
+     * A round that times out at 2/3 witnesses retries with the responsive pair; when that retry's submit is rejected,
+     * the next round still follows after the backoff.
+     */
+    @Test
+    void aTimedOutRoundWhoseSubsetSubmitFailsIsRetriedAfterTheBackoff() throws Exception {
+        String absent = newcomerSigner.publicKeyHex().toLowerCase();
+        members = Set.of(leaderSigner.publicKeyHex().toLowerCase(), followerSigner.publicKeyHex().toLowerCase(),
+                absent);
+        Pair pair = pair(V2, false, Optional::empty);
+        Fixture boot = bootstrap(pair);
+        assertThat(AnchorDatumCodec.decode(boot.bootstrapOut().getInlineDatum().serializeToBytes()).memberKeys())
+                .hasSize(3);
+        AtomicLong rounds = pinClocks(pair, boot);
+
+        tip[0] = 1;
+        int attempts = submitAttempts.get();
+        pair.leader().tick(); // 2/3 witnesses; the third member never answers
+        assertThat(submitAttempts.get()).isEqualTo(attempts);
+
+        failSubmit.set(true);
+        rounds.addAndGet(30_001);
+        pair.leader().tick(); // timeout: the responsive pair co-signs at once; its submit is rejected
+        assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
+
+        failSubmit.set(false);
+        tip[0] = 6;
+        rounds.addAndGet(29_000);
+        pair.leader().tick();
+        assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
+
+        rounds.addAndGet(1_001);
+        pair.leader().tick(); // a fresh round with all three members
+        rounds.addAndGet(30_001);
+        pair.leader().tick(); // times out again; the pair submits
+        assertThat(submitAttempts.get()).isEqualTo(attempts + 2);
+        Transaction advance = Transaction.deserialize(submitted.get(1));
+        assertThat(AnchorDatumCodec.decode(outputTo(advance, boot.scriptAddress()).getInlineDatum()
+                .serializeToBytes()).height()).isEqualTo(6);
+        assertThat(advance.getBody().getRequiredSigners()).hasSize(2);
+    }
+
+    /** A failure that persists starts at most one round per backoff. */
+    @Test
+    void aPersistentFailureRetriesAtMostOncePerBackoff() throws Exception {
+        Pair pair = pair(V2, false, Optional::empty);
+        Fixture boot = bootstrap(pair);
+        AtomicLong rounds = pinClocks(pair, boot);
+
+        tip[0] = 1;
+        failSubmit.set(true);
+        int attempts = submitAttempts.get();
+        pair.leader().tick();
+        for (int retry = 1; retry <= 3; retry++) {
+            pair.leader().tick();
+            rounds.addAndGet(29_000);
+            pair.leader().tick();
+            assertThat(submitAttempts.get()).isEqualTo(attempts + retry);
+            rounds.addAndGet(1_001);
+            pair.leader().tick();
+            assertThat(submitAttempts.get()).isEqualTo(attempts + retry + 1);
+        }
+    }
+
+    /**
+     * Once the anchor moves by any route (here a submit whose outcome was lost but which reached L1), no retry is
+     * owed, even when the tip is already past it: a block below every-blocks starts no round.
+     */
+    @Test
+    void noRetryIsOwedOnceTheAnchorMoves() throws Exception {
+        Pair pair = pair(V2, false, Optional::empty);
+        Fixture boot = bootstrap(pair);
+        AtomicLong rounds = pinClocks(pair, boot);
+
+        tip[0] = 1;
+        acceptThenFail.set(true);
+        int attempts = submitAttempts.get();
+        pair.leader().tick();
+        acceptThenFail.set(false);
+        assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
+        assertThat(submitted).hasSize(2);
+
+        // The lost submission confirms on L1; the leader reconciles its frontier from the thread output.
+        Transaction advance = Transaction.deserialize(submitted.get(1));
+        TransactionOutput advanceOut = outputTo(advance, boot.scriptAddress());
+        String advanceHash = txHash(submitted.get(1));
+        utxoState.put(boot.scriptAddress(), List.of(anchorUtxo(advanceHash,
+                advance.getBody().getOutputs().indexOf(advanceOut), advanceOut, boot.policy(), 200)));
+        TransactionOutput change = outputTo(advance, wallet);
+        utxoState.put(wallet, List.of(walletUtxo(advanceHash,
+                advance.getBody().getOutputs().indexOf(change), change.getValue().getCoin().longValue())));
+        tip[0] = 2; // the tip is already past the anchor when the leader next looks
+        pair.leader().onL1Block(200, l1Hash(200), List.of(advanceHash));
+        pair.leader().tick();
+        assertThat(pair.leader().lastAnchoredHeight()).isEqualTo(1);
+
+        rounds.addAndGet(60_000);
+        pair.leader().tick();
+        pair.leader().tick();
+        assertThat(submitAttempts.get()).isEqualTo(attempts + 1);
     }
 
     @Test
@@ -1015,6 +1119,9 @@ class ScriptAnchorProfileTest {
                         throw new IllegalStateException("submit rejected");
                     }
                     submitted.add(cbor);
+                    if (acceptThenFail.get()) {
+                        throw new IllegalStateException("submit outcome lost");
+                    }
                     return txHash(cbor);
                 } : cbor -> {
                     throw new AssertionError("A follower never submits");

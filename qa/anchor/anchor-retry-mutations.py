@@ -17,7 +17,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from mutation_runner import run  # noqa: E402
 
 SERVICE = "framework/cardano/src/main/java/org/yanoproject/x/framework/cardano/ScriptAnchorService.java"
-PROFILE = ":framework:cardano:integrationTest --tests *ScriptAnchorProfileTest"
+# The retry tests (names contain "etr") and the v2 time-trigger test, from ScriptAnchorProfileTest.
+PROFILE = (":framework:cardano:integrationTest --tests *ScriptAnchorProfileTest.*etr*"
+           " --tests *ScriptAnchorProfileTest.v2TimeTrigger*")
 
 MUTATIONS = [
     ("R1", "a failed submit arms no retry", SERVICE,
@@ -41,11 +43,36 @@ MUTATIONS = [
      "dueByTime = !dueByCount && (lastAnchorAttemptAt == 0 || (anchorAgeDue() && retryNotBeforeMs == 0));",
      PROFILE),
     ("R4", "a submission does not clear the retry", SERVICE,
-     "            retryNotBeforeMs = 0L;\n",
+     "            retryNotBeforeMs = 0L;\n            lastError = null;",
+     "            lastError = null;",
+     PROFILE),
+    ("R4", "the retry survives a moved anchor", SERVICE,
+     "if (retryAt != 0 && lastAnchored != retryAnchoredHeight) {",
+     "if (false) {",
+     PROFILE),
+    # Defensive arms whose effect the fixture cannot observe: each case is also armed by a later failure, or (the
+    # body-hash guard) cannot be triggered without breaking the serializer. Declared survivors, listed for coverage.
+    ("R5", "a retry that starts no round is not re-armed", SERVICE,
+     "            if (dueByRetry) {\n                // Re-arm first, so a retry that starts no round is tried again "
+     "only after the backoff.\n                armRoundRetry();\n            }\n",
      "",
+     PROFILE),
+    ("R5", "a submission not observed in time arms no retry", SERVICE,
+     "                    armRoundRetry(); // cleared if the restarted round submits\n",
+     "",
+     PROFILE),
+    ("R5", "a body-hash mismatch arms no retry", SERVICE,
+     "                pendingCosign = null;\n                armRoundRetry();\n                lastError = \"Assembled",
+     "                pendingCosign = null;\n                lastError = \"Assembled",
      PROFILE),
 ]
 
+EXPECTED_SURVIVORS = (
+    "a retry that starts no round is not re-armed",
+    "a submission not observed in time arms no retry",
+    "a body-hash mismatch arms no retry",
+)
+
 
 if __name__ == "__main__":
-    run(MUTATIONS)
+    run(MUTATIONS, EXPECTED_SURVIVORS)
