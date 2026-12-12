@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
 """ADR-071 M4b: each new outcome-record rule must fail its tests when it is broken (D2, D5, D10; T10, T22, T23).
 
-For every mutation: apply one source edit, run the named tests, record whether they failed, restore the file. A
-mutation whose tests still pass is reported as SURVIVED. Run from the repository root:
+Rules: the binding receipt cap and condition bound (T23), binding receipts and role command results as outcome
+records (D2, T10), one drain per after-commit entry with no claim key (D5, D10, I13, T22), and the governance proof
+bundle and domain API reading the command result as the owning component's outcome record (D2).
+
+The shared runner (mutation_runner.py) first runs every test selection unmutated, then applies each edit, runs its
+tests and restores the file. Only a failing-test result counts as KILLED; it exits nonzero unless every mutation is
+killed. Run from the repository root:
 
     python3 -I qa/adr071/m4b-mutations.py -PyanoVersion=... [other Gradle flags] > qa/adr071/m4b-mutations.log
 
-The edit must match exactly once, so a refactoring that moves the rule makes the script fail loudly. Each line of the
-log names the mutation id, the file and line of the edit, the change, the verdict and the tests that ran.
+The edit must match exactly once, so a refactoring that moves the rule makes the script fail loudly.
+The recorded run is m4b-mutations.log.
 """
 import pathlib
-import subprocess
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from mutation_runner import run  # noqa: E402
 
 RECEIPT = "composition/contracts/src/main/java/org/yanoproject/x/composite/contracts/BindingReceiptV1.java"
 WORKFLOW = "composition/runtime/src/main/java/org/yanoproject/x/composite/bindings/EventBindingWorkflow.java"
 ROLES = "capabilities/role-workflow/src/main/java/org/yanoproject/x/roles"
 APPROVALS = ROLES + "/GovernedRoleApprovalWorkflow.java"
 REGISTRY = ROLES + "/DomainActorRegistryComponent.java"
+BUNDLE = "sdk/client/src/main/java/org/yanoproject/x/client/AuthenticatedMapProofBundle.java"
+DOMAIN_API = "state-machines/stdlib/src/main/java/org/yanoproject/x/stdlib/AuthenticatedMapDomainApi.java"
 
 BINDINGS = ":composition:runtime:test --tests *EventBindingWorkflowTest"
 COMPACTION = ":composition:runtime:test --tests *BindingReceiptCompactionTest"
 DRAIN = ":composition:runtime:test --tests *AfterCommitDrainTest"
 ASSEMBLY = ":state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest"
+SDK_BUNDLE = ":sdk:client:test --tests *AuthenticatedMapProofBundleTest"
+API = ":state-machines:stdlib:test --tests *AuthenticatedMapDomainApiTest"
 
 MUTATIONS = [
     # T23: the receipt cap is the outcome body cap, and the condition bound keeps the worst failed step inside it
@@ -62,32 +73,16 @@ MUTATIONS = [
      "        context.claim(HexFormat.of().formatHex(source.getMessageId()), new byte[32]);\n"
      "        context.workflowState().put(WORK_KEY, ByteBuffer.allocate(4).putInt(work.derived).array());",
      DRAIN + " " + BINDINGS),
+    # D2: the governance bundle and the domain API read the result as the owning component's outcome record
+    ("M11", "governance bundle accepts a result under another source", BUNDLE,
+     "                || !component.equals(resultFact.source())\n", "", SDK_BUNDLE),
+    ("M12", "governance bundle accepts a result under another message id", BUNDLE,
+     "                || !Arrays.equals(resultFact.lookupKey(), result.messageId())\n", "", SDK_BUNDLE),
+    ("M13", "command result read under the map source", DOMAIN_API,
+     "        return outcome(chain, component, messageId, body -> {",
+     "        return outcome(chain, AuthenticatedMapComponent.COMPONENT_ID, messageId, body -> {", API),
 ]
 
 
-def main():
-    flags = sys.argv[1:]
-    results = []
-    for mutation, name, path, old, new, tests in MUTATIONS:
-        file = pathlib.Path(path)
-        source = file.read_text()
-        if source.count(old) != 1:
-            raise SystemExit(f"{mutation} {name}: the rule matches {source.count(old)} times in {path}")
-        line = source[:source.index(old)].count("\n") + 1
-        file.write_text(source.replace(old, new))
-        try:
-            command = ["./gradlew", *tests.split(), *flags, "--offline", "-q"]
-            run = subprocess.run(command, capture_output=True, text=True)
-            failed = run.returncode != 0
-            compiled = "Compilation failed" not in run.stderr and "error:" not in run.stderr
-        finally:
-            file.write_text(source)
-        verdict = "KILLED" if failed and compiled else "COMPILE-ERROR" if failed else "SURVIVED"
-        results.append((mutation, verdict))
-        print(f"{mutation:4} {path.rsplit('/', 1)[1]}:{line}  {name}  {verdict}  [{tests}]", flush=True)
-    survived = [r for r in results if r[1] != "KILLED"]
-    print(f"\n{len(results) - len(survived)} of {len(results)} mutations killed by their tests")
-
-
 if __name__ == "__main__":
-    main()
+    run(MUTATIONS)
