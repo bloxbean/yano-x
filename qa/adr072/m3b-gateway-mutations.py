@@ -101,6 +101,8 @@ MUTATIONS = [
      "        if (false) {\n            return Optional.of(new AnchorBootstrapCheck.Refusal(", TASKS),
 
     # Phase 2: an included transaction whose scripts failed is not applied.
+    ("T9", "a pinned anchor with no registered check bootstraps", ANCHOR_SERVICE,
+     "        if (check == null && profile.pinned() != null) {", "        if (false) {", ANCHOR_IT),
     ("P2", "the L1 adapter ignores valid_contract", L1,
      "content.path(\"valid_contract\").asBoolean(true) && ", "", GATEWAY_CLI),
     ("P2", "a step takes a failed-script transaction as applied", RUNNER,
@@ -114,6 +116,8 @@ MUTATIONS = [
      "        if (false) {\n            findings.add(new Finding(false, what + \" failed its scripts", VERIFY_TEST),
 
     # Lost-journal recovery and --anchor-bootstrap.
+    ("P2", "verify accepts a reference output of a transaction whose scripts failed", VERIFY,
+     "applied(what + \" \" + outpoint, parts[0]).flatMap(", "l1.transaction(parts[0]).flatMap(", VERIFY_TEST),
     ("R", "a seed's spender is any transaction in the history", GATEWAY_L1,
      "            if (tx.isPresent() && tx.get().valid() && tx.get().inputs().contains(outpoint)) return tx;",
      "            if (tx.isPresent() && tx.get().inputs().contains(outpoint)) return tx;", VERIFY_TEST),
@@ -126,6 +130,12 @@ MUTATIONS = [
      "        if (!tx.get().inputs().contains(d.anchorSeed())) {", "        if (false) {", VERIFY_TEST),
 
     # D5: every member runs the settlement executor.
+    ("R", "deploy ignores the bootstrap the anchor command recorded", DEPLOYMENT,
+     "        if (recorded.isPresent() && notAnchorBootstrap(l1, recorded.get(), network, d).isEmpty()) return recorded;\n",
+     "", VERIFY_TEST),
+    ("R", "a history longer than the adapter reads is cut short", L1,
+     "            if (page > HISTORY_PAGES) {", "            if (page > HISTORY_PAGES) break;\n            if (false) {",
+     GATEWAY_CLI),
     ("D5", "a gateway chain seals without effects.enabled", PROVIDER,
      "        if (!\"true\".equals(settings.get(\"effects.enabled\"))) {", "        if (false) {", SEAL_IT),
     ("D5", "a planned chain's member does not enable its executor", GATEWAY_NODE,

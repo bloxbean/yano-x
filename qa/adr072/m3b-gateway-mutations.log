@@ -1,4 +1,4 @@
-baseline: 12 test selections pass on the unmutated tree
+baseline: 13 test selections pass on the unmutated tree
 
 I74  KILLED        the anchor's usable wallet outputs include the pinned seed  [:framework:cardano:integrationTest --tests *ScriptAnchorProfileTest]
 I74  KILLED        the anchor's coin selection pages through the pinned seed  [:framework:cardano:integrationTest --tests *ScriptAnchorProfileTest]
@@ -9,19 +9,24 @@ T9   KILLED        the forced-inbox guard does not register the bootstrap check 
 T9   KILLED        the bootstrap check scans a stale L1 view  [:capabilities:asset-gateway-cardano:test --tests *AssetSettlementTasksTest]
 T9   KILLED        an undecided scan lets the bootstrap through  [:capabilities:asset-gateway-cardano:test --tests *AssetSettlementTasksTest]
 T9   KILLED        an unrecorded request lets the bootstrap through  [:capabilities:asset-gateway-cardano:test --tests *AssetSettlementTasksTest]
+T9   KILLED        a pinned anchor with no registered check bootstraps  [:framework:cardano:integrationTest --tests *ScriptAnchorProfileTest]
 P2   KILLED        the L1 adapter ignores valid_contract  [:tooling:appchain-cli:test --tests *GatewayCommandTest]
 P2   KILLED        a step takes a failed-script transaction as applied  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
 P2   KILLED        a failed-script transaction is not built again  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
 P2   KILLED        verify accepts a mint whose scripts failed  [:tooling:appchain-gateway:test --tests *VerificationTest]
+P2   KILLED        verify accepts a reference output of a transaction whose scripts failed  [:tooling:appchain-gateway:test --tests *VerificationTest]
 R    KILLED        a seed's spender is any transaction in the history  [:tooling:appchain-gateway:test --tests *VerificationTest]
 R    KILLED        recovery takes the current holder instead of the seed's spender  [:tooling:appchain-gateway:test --tests *VerificationTest]
 R    KILLED        a recovered entry keeps no inputs  [:tooling:appchain-gateway:test --tests *StepRunnerTest]
 R    KILLED        --anchor-bootstrap accepts a transaction that does not spend seed output 0  [:tooling:appchain-gateway:test --tests *VerificationTest]
+R    KILLED        deploy ignores the bootstrap the anchor command recorded  [:tooling:appchain-gateway:test --tests *VerificationTest]
+R    KILLED        a history longer than the adapter reads is cut short  [:tooling:appchain-cli:test --tests *GatewayCommandTest]
 D5   KILLED        a gateway chain seals without effects.enabled  [:tooling:devtools:integrationTest --tests *GatewayPlanSealIT]
 D5   KILLED        a planned chain's member does not enable its executor  [:tooling:appchain-cli:test --tests *DevKitTest]
 D8   KILLED        the manifest inputs carry every executor setting, key files included  [:capabilities:asset-gateway-cardano:test --tests *AssetSettlementTasksTest]
 D8   KILLED        a co-signing member publishes no documents  [:capabilities:asset-gateway-cardano:test --tests *AssetSettlementTasksTest]
 D8   KILLED        the roles document reads the relayer from the owner flag  [:capabilities:asset-gateway-cardano:test --tests *AssetSettlementTasksTest]
+D8   KILLED        the plugin facade does not forward a product's document  [:framework:cardano:test --tests *EffectExecutorKindBindingTest]
 D8   KILLED        a failing product's document fails the lookup  [:framework:core:test --tests *FxEffectsM2Test]
 D8   KILLED        a closed runtime still serves documents  [:framework:core:test --tests *FxEffectsM2Test]
 D8   KILLED        a domain route reads an unbounded document  [:framework:api:test --tests *DomainApiModelTest]
@@ -37,4 +42,4 @@ D5   KILLED        the CLI manifest ignores the sealed data-availability mode  [
 D5   KILLED        status accepts members serving different manifests  [:tooling:appchain-cli:test --tests *GatewayRoleTest]
 D5   KILLED        status accepts two owners  [:tooling:appchain-cli:test --tests *GatewayRoleTest]
 
-36 of 36 mutations killed by their tests; 0 expected survivors; 0 unexpected
+41 of 41 mutations killed by their tests; 0 expected survivors; 0 unexpected
