@@ -1,7 +1,8 @@
 # ADR-073 — Sticky view for the fixed leader-selection mode
 
-- **Status:** Proposed (2026-12-12, r3). Design only; no production code. r2 answers the Fable and Codex reviews of
-  r1; r3 answers their review of r2 (Fable approved r2 with nits); see the revision history.
+- **Status:** Proposed (2026-12-12, r4). r2 answers the Fable and Codex reviews of r1; r3 answers their review of r2
+  (Fable approved r2 with nits); r4 records the numbers measured in M0, M1 and M2 (§7.6); see the revision history.
+  Implemented in #201 (M0), #203 (M1a), #204 (M1b) and #207 (M2).
 - **Builds on:** core Yano ADR app-layer/005 (S1, the fixed sequencer), ADR app-layer/008.2 (§2.4: certified history is
   mode-independent; the certificate is the legitimacy proof), ADR app-layer/016 (the consensus profile), ADR
   app-layer/036 (certified view change), ADR-068 (a recovered prepared value keeps its block identity; finality
@@ -102,8 +103,8 @@ changes view.
 With `F` down, every height opens at view 0 with `F` as leader. The followers wait `T`, time out, install view 1, and
 `members[idx(F) + 1]` proposes. The next height opens at view 0 with `F` again. Every height pays at least `T`.
 With the defaults that is at least 10 s per block instead of about one `block.min-interval-ms` (2 s by default, down
-to the round trip with `0`): roughly 5× to 30× fewer blocks while `F` is down (estimate from the defaults, not
-measured; M0 measures it). Nothing recovers until `F` returns. `FixedSequencerMode`'s javadoc states the current
+to the round trip with `0`): roughly 5× to 30× fewer blocks while `F` is down (estimate from the defaults; M0 measured 26.7× and 35.1× fewer in
+process, §7.6). Nothing recovers until `F` returns. `FixedSequencerMode`'s javadoc states the current
 position: "liveness = ops runbook if the proposer dies" (`engine/FixedSequencerMode.java:13`).
 
 The member that leads view 1 is the same at every height while `F` is down (`members[idx(F) + 1]`, if it is up). So
@@ -463,7 +464,7 @@ an up member leads within at most `n` views, as today. Once an up member `L` fin
 
 | Event | Today | With this ADR |
 |---|---|---|
-| `F` down for `D` heights | ≥ `T` per height | one `T` at the failure, plus one `T` per hand-back height |
+| `F` down for `D` heights | ≥ `T` per height (measured, §7.6) | one `T` at the failure, plus one `T` per hand-back height (measured, §7.6) |
 | Backup `s` fails while `F` is down | — (`F + 1` is the backup every height) | one `T` if the member after `s` is live; in general `T·(2^(j+1) − 1)` once, for `j` down members directly after `s` |
 | `F` and the `k` members after it down | `T·(2^(k+1) − 1)` per height (capped exponent) | that cost once, then one `T` per hand-back height |
 | `F` comes back | at once | at the next hand-back opportunity it wins (§7.5), or earlier through a view `≥ 1` it wins (D3) |
@@ -521,6 +522,48 @@ states the remedy with this limit (D7).
   messages reach `F`'s pool, so `s` proposes at view 1. T13 covers this case.
 
 In both cases `F` gets the next scheduled opportunity `K` heights later, or wins an earlier view `≥ 1` (D3).
+
+### 7.6 Measured (r4)
+
+Evidence in `qa/adr073/` of the implementation branches: `m0-baseline.md`, `m1-outage.md`, `m2-v1-outage.md`,
+`m2-v2-redeploy.md`.
+
+**In process (M0 and M1 T3).** `FixedLeaderOutageTest` on the in-process `EngineCluster` (RocksDB ledgers, macOS),
+continuous load, `T = 5 s`, `block.interval-ms = 200`, `block.min-interval-ms = 0`, `K = 1024`. The "today" column is
+the rule before this ADR at `71bc60519` with the M0 harness; the sticky-view column is M1a, with `F` down from height
+221 to past the third hand-back height (3974).
+
+| Members | Threshold | `F` down, today (blocks/min) | `F` down, sticky view (blocks/min) | View changes with `F` down (sticky view) |
+|---|---|---:|---:|---|
+| 4 | 3 | 10.3 | 357.8 | 4: the failure and 1024, 2048, 3072 |
+| 3 | 2 | 10.8 | 542.2 | 4: the failure and 1024, 2048, 3072 |
+
+Today every height with `F` down was proposed at view 1 (one `T` per height). Under the sticky view the `F`-down rate
+is above the healthy one (305.3 and 362.7 blocks/min) because the in-process cluster has one member fewer to sign,
+store and verify each block.
+
+**DevKit (M2 V1).** Four nodes on Yaci DevKit's L1, threshold 3, `T` 10 s (default), block interval 1,000 ms,
+continuous load of about 4 messages/s; `F` stopped for 65.2 minutes; one member restarted 30 minutes into the outage;
+`F` restarted after the fourth hand-back height. Blocks/min is blocks over the whole window.
+
+| Window | Blocks/min |
+|---|---:|
+| healthy, `F` up | 56.0 |
+| `F` down, whole outage | 55.9 |
+| `F` down, member restarted (5 min) | 48.0 |
+| `F` back, until its hand-back block | 56.6 |
+| from `F`'s hand-back block to the end | 56.8 |
+
+Six heights had a view `> 0` while `F` was down: one at the failure (567), one at each hand-back height (1024, 2048,
+3072, 4096; about 12 s each), and one (2239) when the member restart left the group below the threshold and the
+prepared value was recovered at view 1 (ADR-068). `F` came back about 3,650 heights behind, caught up in about 7
+minutes and led view 0 at the next hand-back height (5120) with no view change; every later block is `F`'s. All four
+members ended with the same state root.
+
+**DevKit (M2 V2).** PASS in two runs (the second with the hardened script on the M1b head build): the new build
+refuses a base-build store at tip `≥ 1` (marker mismatch) and at tip 0 with retained height-1 records
+(`vote_lock_env_1`, `consensus_locked_value_1`, a timeout), naming the records; the chain redeployed fresh commits,
+and a member started from an empty store catches up from genesis to the same state root.
 
 ## 8. Governance and configuration
 
@@ -706,3 +749,8 @@ Cluster drills (real nodes):
   T12 variant (`F` stopped at a hand-back height: `s` at view 1 after `T`); T13 gives work to two followers and
   requires the idle third follower's timeout vote in the quorum; §7.5 example aligned. Item 8 → D9 adds the tip-0
   check of retained height-1 consensus records against the effective context digest; T11 and V2 cover it.
+- r4 (2026-12-12): measured numbers recorded (§7.6, referenced from §1.4 and §7.2): the M0 "today" column (10.3 and
+  10.8 blocks/min in process with `F` down), the M1 T3 results under the sticky view (357.8 and 542.2), and the M2
+  DevKit drills V1 (55.9 blocks/min over a 65-minute outage against 56.0 healthy; view changes only at the failure,
+  the hand-back heights and a quorum loss; hand-back at view 0) and V2 (PASS). No design change. Status stays
+  Proposed; Accepted is the maintainer's call.
