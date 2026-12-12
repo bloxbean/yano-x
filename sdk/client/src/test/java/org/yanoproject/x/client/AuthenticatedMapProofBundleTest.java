@@ -54,7 +54,19 @@ class AuthenticatedMapProofBundleTest {
         // ADR-071 D2: the receipt is an outcome record under the block entry, not a state key.
         Outcomes outcomes = new Outcomes();
         outcomes.add(AuthenticatedMapContract.receiptOutcomeKey(Hex.decode("44".repeat(32))), receipt);
-        outcomes.add(AuthenticatedMapContract.receiptOutcomeKey(Hex.decode("45".repeat(32))), receipt);
+        // Another message's genuine receipt, for another command, in the same block.
+        var otherCommand = AuthenticatedMapContract.Command.single(
+                AuthenticatedMapContract.Mutation.put("records", applicationKey, unrelatedEntryValue()));
+        byte[] otherCommitment = AuthenticatedMapAuthorizationContract.actionCommitment(
+                AuthenticatedMapAuthorizationContract.MapActionV1.open(otherCommand));
+        outcomes.add(AuthenticatedMapContract.receiptOutcomeKey(Hex.decode("45".repeat(32))),
+                AuthenticatedMapContract.encodeReceipt(AuthenticatedMapContract.Receipt.applied(
+                        Hex.decode("45".repeat(32)), 1, otherCommitment, List.of(
+                                new AuthenticatedMapContract.MutationResult("records", applicationKey,
+                                        AuthenticatedMapContract.STATUS_ACTIVE, 1,
+                                        AuthenticatedMapContract.logicalValueHash(unrelatedEntryValue()))))));
+        // A record whose body names another message than the key it is proved under.
+        outcomes.add(AuthenticatedMapContract.receiptOutcomeKey(Hex.decode("46".repeat(32))), receipt);
         InMemoryJmtStore store = new InMemoryJmtStore();
         JellyfishMerkleTree tree = new JellyfishMerkleTree(
                 store, JmtProfile.classicBlake2b256V1());
@@ -89,8 +101,8 @@ class AuthenticatedMapProofBundleTest {
                         "other".getBytes(StandardCharsets.US_ASCII), entryProof)),
                 List.of(receiptFact));
         assertThat(substituted.verify(trusted)).isFalse();
-        // Another message's receipt, proved under the same root, does not stand in for this one: the receipt's
-        // message id must be the lookup key it is proved under.
+        // Another message's receipt, proved under the same root, does not stand in for this one: it commits to
+        // another action.
         var otherReceipt = new AuthenticatedMapProofBundle(
                 AuthenticatedMapProofBundle.Kind.BASIC, CHAIN,
                 ProofVerifier.JMT_BLAKE2B256_V1, GENESIS, 1, Hex.encode(root),
@@ -99,6 +111,16 @@ class AuthenticatedMapProofBundleTest {
                         AuthenticatedMapProofBundle.ENTRY, entryKey, entry, entryProof)),
                 List.of(outcomes.fact(AuthenticatedMapProofBundle.RECEIPT, 1, tree, root)));
         assertThat(otherReceipt.verify(trusted)).isFalse();
+        // A receipt proved under a lookup key that is not its own message id is refused, even though its proof and
+        // its action match.
+        var misbound = new AuthenticatedMapProofBundle(
+                AuthenticatedMapProofBundle.Kind.BASIC, CHAIN,
+                ProofVerifier.JMT_BLAKE2B256_V1, GENESIS, 1, Hex.encode(root),
+                commitment, null, List.of(
+                new AuthenticatedMapProofBundle.Fact(
+                        AuthenticatedMapProofBundle.ENTRY, entryKey, entry, entryProof)),
+                List.of(outcomes.fact(AuthenticatedMapProofBundle.RECEIPT, 2, tree, root)));
+        assertThat(misbound.verify(trusted)).isFalse();
         // A receipt claimed under a lookup key it was not proved under fails the outcome proof.
         var misnamed = new AuthenticatedMapProofBundle(
                 AuthenticatedMapProofBundle.Kind.BASIC, CHAIN,
@@ -120,6 +142,10 @@ class AuthenticatedMapProofBundleTest {
                         unrelatedEntry, unrelatedProof)),
                 List.of(receiptFact));
         assertThat(unrelatedEntryBundle.verify(trusted)).isFalse();
+    }
+
+    private static byte[] unrelatedEntryValue() {
+        return "other-value".getBytes(StandardCharsets.US_ASCII);
     }
 
     @Test

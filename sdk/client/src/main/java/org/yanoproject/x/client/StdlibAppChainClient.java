@@ -14,11 +14,13 @@ import org.yanoproject.x.framework.proof.OutcomeProofVerifier;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 
 /** Typed Java facade for the stock standard-library state machines. */
 public final class StdlibAppChainClient {
@@ -154,7 +156,8 @@ public final class StdlibAppChainClient {
      */
     public Optional<VerifiedOutcome<AuthenticatedMapContract.Receipt>> authenticatedMapReceipt(byte[] messageId) {
         return verifiedOutcome(AuthenticatedMapContract.receiptOutcomeKey(messageId),
-                AuthenticatedMapContract::decodeReceipt);
+                AuthenticatedMapContract::decodeReceipt, messageId, AuthenticatedMapContract.Receipt::messageId,
+                AuthenticatedMapContract.Receipt::height);
     }
 
     /**
@@ -181,7 +184,9 @@ public final class StdlibAppChainClient {
     public Optional<VerifiedOutcome<AuthenticatedMapAuthorizationContract.DirectConsumptionV1>>
     authenticatedMapDirectConsumption(byte[] statementDigest) {
         return verifiedOutcome(AuthenticatedMapContract.directConsumptionOutcomeKey(statementDigest),
-                AuthenticatedMapAuthorizationContract.DirectConsumptionV1::decode);
+                AuthenticatedMapAuthorizationContract.DirectConsumptionV1::decode, statementDigest,
+                AuthenticatedMapAuthorizationContract.DirectConsumptionV1::statementDigest,
+                AuthenticatedMapAuthorizationContract.DirectConsumptionV1::appliedHeight);
     }
 
     public Optional<AuthenticatedMapAuthorizationContract.ApprovalConsumptionV1>
@@ -271,9 +276,12 @@ public final class StdlibAppChainClient {
     /**
      * An outcome record of the map component, checked with {@link OutcomeProofVerifier} against the state root its
      * proof names. A caller that needs a trusted root verifies {@link VerifiedOutcome#proof()} against it, or uses
-     * {@link AuthenticatedMapProofBundle}.
+     * {@link AuthenticatedMapProofBundle}. The decoded body must name the requested id ({@code boundId}) and be
+     * applied at the record's height.
      */
-    private <T> Optional<VerifiedOutcome<T>> verifiedOutcome(byte[] lookupKey, Function<byte[], T> decoder) {
+    private <T> Optional<VerifiedOutcome<T>> verifiedOutcome(byte[] lookupKey, Function<byte[], T> decoder,
+                                                             byte[] requestedId, Function<T, byte[]> boundId,
+                                                             ToLongFunction<T> appliedHeight) {
         Optional<AppChainClient.OutcomeProofResult> result = client.outcomeProof(
                 AuthenticatedMapContract.STATE_MACHINE_ID, lookupKey, null);
         if (result.isEmpty()) return Optional.empty();
@@ -284,8 +292,13 @@ public final class StdlibAppChainClient {
         if (!verified.valid()) {
             throw new IllegalStateException("Outcome proof check failed: " + verified.reason());
         }
-        return Optional.of(new VerifiedOutcome<>(decoder.apply(verified.record().orElseThrow().body()),
-                served.proof()));
+        var record = verified.record().orElseThrow();
+        T value = decoder.apply(record.body());
+        if (!MessageDigest.isEqual(boundId.apply(value), requestedId)
+                || appliedHeight.applyAsLong(value) != record.height()) {
+            throw new IllegalStateException("Outcome record body does not match the requested id or its height");
+        }
+        return Optional.of(new VerifiedOutcome<>(value, served.proof()));
     }
 
     /** A decoded outcome record body bound to a locally checked outcome proof. */

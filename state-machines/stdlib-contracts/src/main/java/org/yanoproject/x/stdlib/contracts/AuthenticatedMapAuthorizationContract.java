@@ -633,7 +633,8 @@ public final class AuthenticatedMapAuthorizationContract {
                     new ArrayList<>()).add(assignment.mutationIndex());
         }
 
-        Set<String> actorClaims = new HashSet<>();
+        // ADR-071 D6: a direct authorization's identity is its statement digest, the replay-window id.
+        Set<String> directStatements = new HashSet<>();
         Set<String> proposals = new HashSet<>();
         for (int index = 0; index < evidence.size(); index++) {
             int handle = index + 1;
@@ -644,9 +645,7 @@ public final class AuthenticatedMapAuthorizationContract {
                 throw new IllegalArgumentException("authorization evidence coverage is not exact");
             }
             if (item instanceof MapActorAuthorizationV1 actor) {
-                String claim = actor.actorId() + ":" + java.util.HexFormat.of()
-                        .formatHex(actor.authorizationId());
-                if (!actorClaims.add(claim)) {
+                if (!directStatements.add(java.util.HexFormat.of().formatHex(actor.statementDigest()))) {
                     throw new IllegalArgumentException("duplicate direct authorization claim");
                 }
             } else if (item instanceof MapApprovalReferenceV1 approval
