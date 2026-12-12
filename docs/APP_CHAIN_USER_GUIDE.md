@@ -1037,7 +1037,10 @@ Flat (single-chain) keys. The same suffixes apply per chain under
 | `membership.anchor-handoff` | `false` | Governed changes wait for an L1-stable anchor handoff (§5.3); consensus profile; requires `membership.mode: governed`, a script anchor with L1 access and `membership.anchor-handoff-gate` |
 | `membership.anchor-handoff-gate` | — | Id of the registered `membership-handoff-gate` contribution that finalizes handoffs; required with `membership.anchor-handoff: true`, rejected without it; consensus profile. Keys starting `membership.anchor` / `membership.handoff` must be one of these two exactly |
 | `block-time.max-backward-skew-ms` | `0` (off) | Opt-in: voters refuse a fresh proposal more than this many ms behind their clock (consensus profile); 0 or 1000..600000 |
-| `state.proof-pruning.l1-stable-anchor-floor` | `false` | Keep proofs from the latest L1-stable anchor height when pruning |
+| `storage.tier` | `full` | Node-local storage tier (ADR-071 D9, §13): `archive` keeps everything; `full` prunes trie versions below `state.proof-pruning.retain-heights` and block bodies below the anchor horizon; `pruned` also drops message ids and outcome records below the anchor horizon. Every tier keeps the trie version of every anchored height from the latest L1-stable anchor on. Restart required; never in a digest |
+| `storage.archive-peers` | — | Comma-separated archive nodes for this chain. Without one, a `full` or `pruned` node reports a status warning (`storage.warnings`) |
+| `state.proof-pruning.retain-heights` | `10000` | Trie-version window of the `full` and `pruned` tiers (MPF state only) |
+| `state.proof-pruning.interval-seconds` | `3600` | How often the trie-version prune runs |
 | `state.mpf-node-cache.max-bytes` | 256 MiB, or an eighth of the JVM heap if that is less | Node-local, per chain: memory for committed MPF trie nodes kept across blocks, so state reads skip the store; each chain on the node has its own budget. An explicit value is used as given; `0` disables. Changes only speed, never a root, proof or read; in no digest. It holds committed trie nodes and sits below the block-scoped value caches of read-ahead and the parallel executor (`execution.parallel.*`), which it does not replace. `stateCommitment.mpfNodeCache` in the chain status shows the bound in effect (`maxBytes`), the heap it holds (`bytes`) and, since the store opened, node reads answered from it (`hits`), read from the store (`misses`), `hitRate`, and nodes dropped to stay in the bound (`evictions`); also as `yano_appchain_mpf_node_cache_*` metrics (§14.4). A low recent hit rate on a large state, with `bytes` near `maxBytes` and `evictions` rising, suggests raising the bound if heap allows |
 | `observers.<id>.type` | — | L1 observer instance (§5.5): `address-deposit`, `metadata-label`, or a plugin provider id. Further `observers.<id>.*` keys are provider settings (e.g. `address`, `label`). Must be identical on all members; requires `l1.stability-depth > 0` |
 | `observation.l1-network-genesis-id` | — | Required when any block or epoch observer is configured: 32-byte L1 network genesis identity as 64 lowercase hex characters. Use the SHA-256 of the exact Shelley genesis file and configure the same value on every member (§5.5) |
@@ -1543,18 +1546,52 @@ anchor block. The auditor separately verifies the exact Cardano transaction
 output and inline datum. A message newer than the last confirmed anchor yields
 a finality-only bundle (`anchor: null`) until the next anchor.
 
-**Retention & pruning** — data minimization with proofs preserved:
+**Storage tiers, retention & pruning** (ADR-071 D9) — data minimization with
+proofs preserved. Each node picks a tier; it is node-local and never part of the
+chain identity:
 
 ```yaml
-yano.app-chain.retention.enabled: true
-yano.app-chain.retention.keep-blocks: 1000
+yano.app-chain.storage.tier: full          # archive | full (default) | pruned
+yano.app-chain.storage.archive-peers: http://archive-1:7070
+yano.app-chain.retention.keep-blocks: 10000
+yano.app-chain.state.proof-pruning.retain-heights: 10000
 ```
 
-Message **bodies** older than `keep-blocks` and below the last confirmed L1
-anchor are stripped; headers, message ids, roots and certificates remain, so
-message-id inclusion evidence stays valid while original content verification
-is explicitly unavailable. Pruning never runs ahead of
-the slowest configured sink (§10), so at-least-once delivery is unaffected.
+| Tier | Trie versions | Block bodies | Message ids | Outcome records and lookup index |
+|---|---|---|---|---|
+| `archive` | all | all | all | all |
+| `full` | window plus anchored versions | window | all | all |
+| `pruned` | window plus anchored versions | window | window | window |
+
+The trie-version window is `state.proof-pruning.retain-heights` behind the tip
+(MPF state only). Every tier also keeps the trie version of every anchored
+height from the latest L1-stable anchor on, so proofs against the anchor L1
+references stay servable however far the anchor lags, and an L1 rollback finds
+the previous anchor's root. The history window ends `keep-blocks` below the
+last confirmed L1 anchor: a chain without anchors prunes no history.
+
+Below the history window, message **bodies** are stripped; headers, message
+ids, roots and certificates remain, so message-id inclusion evidence stays
+valid while original content verification is explicitly unavailable. A
+`pruned` node also drops the message ids, the id index and the outcome records
+there; the block header and the per-block entry still commit to them, so proofs
+issued earlier stay valid. Pruning never runs ahead of the slowest configured
+sink (§10), so at-least-once delivery is unaffected.
+
+Queries outside a node's windows answer with a typed 410: `STATE_PRUNED` for a
+state or outcome proof at a pruned root, and `PRUNED` (with
+`historyRetainedFrom`) for a message or outcome record older than a `pruned`
+node's history. An archive or a `full` node answers them. A node does not serve
+pruned blocks to catching-up peers: they catch up from an archive peer or a
+snapshot. The chain status reports the tier, the windows and the pinned anchored
+heights under `storage`, with a warning when no archive peer is configured.
+
+To rebuild older history, restore a snapshot (§14) and replay an archive's
+blocks over it: `POST /app-chain[/chains/{id}]/replay` with
+`{"source": "<archive ledger directory>", "toHeight": 0}` opens the archive
+read-only (an archive node's snapshot or a stopped archive store) and applies
+its blocks through the catch-up path, which re-executes and verifies every
+block, so the node ends with the same roots, entries and outcome records.
 Combined with encrypted bodies (§12), destroying a topic key is
 **crypto-shredding**: content becomes unreadable everywhere while the anchored
 evidence trail survives.

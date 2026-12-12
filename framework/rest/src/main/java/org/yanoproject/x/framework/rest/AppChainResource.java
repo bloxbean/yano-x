@@ -240,6 +240,13 @@ public class AppChainResource {
 
     @POST
     @Operation(hidden = true)
+    @Path("replay")
+    public Response replay(ChainScopedResource.ReplayRequest request) {
+        return singleChain().replay(request);
+    }
+
+    @POST
+    @Operation(hidden = true)
     @Path("proof/verify")
     @AppChainAccess(AppChainAccess.Level.READ)
     public Response verifyProof(ChainScopedResource.ProofVerificationRequest request) {
@@ -972,6 +979,10 @@ public class AppChainResource {
         public record SnapshotRequest(String path) {
         }
 
+        /** ADR-071 D9: an archive ledger to replay from, and the last height (0 or absent: its tip). */
+        public record ReplayRequest(String source, Long toHeight) {
+        }
+
         // --- Query surface (ADR 006 E3.3) ---
 
         /** Paged block summaries, ascending from {@code from} (default: tip-window). */
@@ -1042,6 +1053,11 @@ public class AppChainResource {
          */
         private Response notFinalized(String normalizedId, PendingMessageStatus pending, boolean goneWhenStale) {
             if (pending == null) {
+                if (gateway.historyRetainedFrom() > 1) {
+                    // ADR-071 D9: this node dropped older message ids, so a miss cannot tell an older message from none.
+                    return historyPruned("No finalized message with id " + normalizedId + " from height "
+                            + gateway.historyRetainedFrom() + " on; message ids before it were pruned on this node");
+                }
                 return Response.status(Response.Status.NOT_FOUND)
                         .entity(Map.of("error", "No finalized message with id " + normalizedId)).build();
             }
@@ -1057,6 +1073,15 @@ public class AppChainResource {
             result.put("currentMessageId", pending.currentMessageId());
             return Response.status(stale && goneWhenStale ? Response.Status.GONE : Response.Status.NOT_FOUND)
                     .entity(result).build();
+        }
+
+        /**
+         * 410 {@code PRUNED} (ADR-071 D9): the history asked for is older than this node's {@code pruned}-tier window.
+         * An archive or a {@code full} node can answer.
+         */
+        private Response historyPruned(String error) {
+            return Response.status(Response.Status.GONE).entity(Map.of("code", "PRUNED",
+                    "historyRetainedFrom", gateway.historyRetainedFrom(), "error", error)).build();
         }
 
         /**
@@ -1205,7 +1230,9 @@ public class AppChainResource {
          *
          * <p>404 {@code NOT_INDEXED}: no index row (every miss of a lookup by id alone; not an authenticated
          * absence). 409 {@code NOT_IN_ROOT}: the requested root precedes the record. 410 {@code STATE_PRUNED}: the
-         * requested root's proofs were pruned. 500 {@code INTEGRITY}: an entry without its side-store rows.</p>
+         * requested root's proofs were pruned. 410 {@code PRUNED} (ADR-071 D9): the record is older than this node's
+         * retained history, or a lookup by id alone missed on a node that dropped history. 500 {@code INTEGRITY}: an
+         * entry without its side-store rows.</p>
          */
         @GET
         @Path("outcomes/{source}/{lookupKeyHex}/proof")
@@ -1264,6 +1291,10 @@ public class AppChainResource {
                     return Response.status(Response.Status.GONE).entity(Map.of("code", "STATE_PRUNED",
                             "rootHeight", root, "error", "State proofs at that root were pruned on this node"))
                             .build();
+                }
+                case PRUNED -> {
+                    return historyPruned("Outcome records before height " + gateway.historyRetainedFrom()
+                            + " were pruned on this node");
                 }
                 case NO_ROOT -> {
                     return outcomeBadRequest("no committed root at height " + root);
@@ -1629,6 +1660,36 @@ public class AppChainResource {
                 return Response.accepted(result).build();
             } catch (IllegalStateException e) {
                 throw jsonError(Response.Status.CONFLICT, e.getMessage());
+            }
+        }
+
+        /**
+         * Replay finalized blocks from an archive ledger after a snapshot restore (ADR-071 D9). Admin action; it
+         * returns when the replay ends.
+         */
+        @POST
+        @Path("replay")
+        public Response replay(ReplayRequest request) {
+            if (request == null || isBlank(request.source())) {
+                return badRequest("'source' (an archive ledger directory) is required");
+            }
+            long toHeight = request.toHeight() == null ? 0 : request.toHeight();
+            if (toHeight < 0) {
+                return badRequest("'toHeight' must be 0 (the archive's tip) or a height");
+            }
+            try {
+                AppChainGateway.ArchiveReplay replay = gateway.replayFromArchive(request.source(), toHeight);
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("chainId", gateway.chainId());
+                result.put("fromHeight", replay.fromHeight());
+                result.put("toHeight", replay.toHeight());
+                result.put("blocks", replay.blocks());
+                result.put("elapsedMillis", replay.elapsedMillis());
+                return Response.ok(result).build();
+            } catch (IllegalArgumentException | UnsupportedOperationException e) {
+                return badRequest(e.getMessage());
+            } catch (IllegalStateException e) {
+                return Response.status(Response.Status.CONFLICT).entity(Map.of("error", e.getMessage())).build();
             }
         }
 
@@ -2324,6 +2385,14 @@ public class AppChainResource {
                 if (envelope != null && envelope.isPresent()) {
                     return profileTaggedStateResult(
                             key, height, envelope.orElseThrow(), includeProof);
+                }
+                if (height != null && height <= gateway.tipHeight() && !gateway.stateRetained(height)) {
+                    // ADR-071 D9: outside this node's trie-version window and not an anchored version it keeps.
+                    return Response.status(Response.Status.GONE)
+                            .entity(Map.of("code", "STATE_PRUNED", "height", height,
+                                    "oldestProvableHeight", safeOldestProvableHeight(gateway),
+                                    "error", "State at height " + height + " was pruned on this node"))
+                            .build();
                 }
                 return Response.status(Response.Status.NOT_FOUND)
                         .entity(Map.of("code", "STATE_PROOF_UNAVAILABLE",

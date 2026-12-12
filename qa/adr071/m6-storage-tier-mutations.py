@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""ADR-071 M6: each rule of the storage tiers (D9) and anchor-bounded pruning (I14) must be caught by a test when it
+is removed.
+
+Rules: every tier keeps the trie version of every anchored height from the latest L1-stable anchor on, in addition to
+the window, durably, and only anchored versions (I14, T21); archive prunes nothing, full prunes trie versions and
+bodies, pruned also message ids and outcome records (D9); pruned history drops the id index, the block's message
+list and the outcome records with their lookup rows, and answers PRUNED; no node serves a catching-up peer a block it
+pruned; a replay from an archive refuses a pruned source and reproduces the archive's records (I13); the REST routes
+answer STATE_PRUNED and PRUNED; the status warns without an archive peer; the history window default is 10,000.
+
+The shared runner (mutation_runner.py) first runs every test selection unmutated, then applies each edit, runs its
+tests and restores the file. Only a failing-test result counts as KILLED; it exits nonzero unless every mutation is
+killed. Run from the repository root:
+
+    python3 -I qa/adr071/m6-storage-tier-mutations.py -PyanoVersion=... [other Gradle flags] > m6-storage-tier-mutations.log
+
+The edit must match exactly once, so a refactoring that moves the rule makes the script fail loudly.
+The recorded run is m6-storage-tier-mutations.log.
+"""
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from mutation_runner import run  # noqa: E402
+
+CORE = "framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/"
+SETTINGS = CORE + "StorageTierSettings.java"
+BACKEND = CORE + "MpfAuthenticatedStateBackend.java"
+STORE = CORE + "AppLedgerStore.java"
+RUNTIME = CORE + "AppLedgerRuntime.java"
+CONFIG = "framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/AppChainConfig.java"
+REST = "framework/rest/src/main/java/org/yanoproject/x/framework/rest/AppChainResource.java"
+
+C = ":framework:core:test --tests "
+SETTINGS_TEST = C + "*StorageTierSettingsTest"
+ANCHORED = C + "*AnchoredVersionRetentionRuntimeTest"
+TIERS = C + "*StorageTierRuntimeTest"
+REST_TEST = ":framework:rest:test --tests *AppChainStorageTierResourceTest"
+
+MUTATIONS = [
+    ("I14", "pins include anchors older than the latest L1-stable one", SETTINGS,
+     ".filter(height -> height > 0 && height >= stableAnchorHeight)",
+     ".filter(height -> height > 0)",
+     SETTINGS_TEST + " --tests *AnchoredVersionRetentionRuntimeTest"),
+    ("I14", "a prune keeps no pinned root below the window", BACKEND,
+     "            for (long height : pins) {\n"
+     "                retained.add(ledger.block(height)",
+     "            for (long height : new long[0]) {\n"
+     "                retained.add(ledger.block(height)",
+     ANCHORED),
+    ("I14", "a pinned version is not reported as retained", BACKEND,
+     "return height >= oldestProvableHeight() || ledger.mpfProofPinned(height);",
+     "return height >= oldestProvableHeight();",
+     ANCHORED),
+    ("I14", "a pin can bring back a version already pruned", BACKEND,
+     "&& (height >= current || Arrays.binarySearch(previousPins, height) >= 0))",
+     ")",
+     ANCHORED),
+    ("I14", "the pinned set is not durable across a restart", STORE,
+     "            db.put(metaCf, options, KEY_MPF_PROOF_PINNED_HEIGHTS.getBytes(StandardCharsets.UTF_8),\n"
+     "                    encoded.array());",
+     "            db.put(metaCf, options, KEY_MPF_PROOF_PINNED_HEIGHTS.getBytes(StandardCharsets.UTF_8),\n"
+     "                    new byte[0]);",
+     ANCHORED),
+    ("I14", "the runtime prunes without the anchored pins", RUNTIME,
+     "        long[] pins = StorageTierSettings.pinnedAnchorHeights(anchoredHeights(), stable);",
+     "        long[] pins = new long[0];",
+     ANCHORED),
+    ("D9", "the archive tier prunes block bodies", SETTINGS,
+     "    boolean prunesBodies() {\n        return tier != Tier.ARCHIVE;",
+     "    boolean prunesBodies() {\n        return true;",
+     TIERS),
+    ("D9", "the archive tier accepts an operator prune", RUNTIME,
+     "            if (storageTier.tier() == StorageTierSettings.Tier.ARCHIVE) {",
+     "            if (false) {",
+     ANCHORED),
+    ("D9", "the full tier drops message ids and outcome records", SETTINGS,
+     "        return tier == Tier.PRUNED;",
+     "        return tier != Tier.ARCHIVE;",
+     SETTINGS_TEST + " --tests *StorageTierRuntimeTest"),
+    ("D9", "the pruned tier keeps message ids and outcome records", RUNTIME,
+     "        if (storageTier.prunesIdsAndOutcomes() && horizon > currentLedger.historyPruneCursor()) {",
+     "        if (false && horizon > currentLedger.historyPruneCursor()) {",
+     TIERS),
+    ("D9", "pruned history keeps the id index", STORE,
+     "                            if (Arrays.equals(db.get(msgsCf, id), heightBytes)) {\n"
+     "                                batch.delete(msgsCf, id);",
+     "                            if (false) {\n"
+     "                                batch.delete(msgsCf, id);",
+     TIERS),
+    ("D9", "pruned history keeps the block's message list", STORE,
+     "                        if (!block.messages().isEmpty()) {\n"
+     "                            batch.put(blocksCf, heightKey(h), AppBlockCodec.serialize(withoutMessages(block)));",
+     "                        if (false) {\n"
+     "                            batch.put(blocksCf, heightKey(h), AppBlockCodec.serialize(withoutMessages(block)));",
+     TIERS),
+    ("D9", "pruned history keeps the outcome lookup rows", STORE,
+     "                if (Arrays.equals(db.get(outcomesCf, indexKey), encodePosition(record.height(), record.ordinal()))) {\n"
+     "                    batch.delete(outcomesCf, indexKey);",
+     "                if (false) {\n"
+     "                    batch.delete(outcomesCf, indexKey);",
+     TIERS),
+    ("D9", "an id-only outcome miss on a pruned node is NOT_INDEXED", STORE,
+     "                return OutcomeProofLookup.of(historyPrunedThrough > 0\n"
+     "                        ? OutcomeProofLookup.Status.PRUNED : OutcomeProofLookup.Status.NOT_INDEXED);",
+     "                return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_INDEXED);",
+     TIERS),
+    ("D9", "an outcome below the pruned window is not PRUNED", STORE,
+     "        if (height <= historyPrunedThrough) {\n"
+     "            return OutcomeProofLookup.of(OutcomeProofLookup.Status.PRUNED);",
+     "        if (false) {\n"
+     "            return OutcomeProofLookup.of(OutcomeProofLookup.Status.PRUNED);",
+     TIERS),
+    ("D9", "a catching-up peer is served pruned blocks", STORE,
+     "        if (fromHeight <= Math.max(pruneCursor(), historyPruneCursor())) {\n            return blocks;",
+     "        if (false) {\n            return blocks;",
+     TIERS),
+    ("I13", "an archive replay reads blocks below the source's cursors", STORE,
+     "            if (from < firstReplayableHeight()) {\n                return range;",
+     "            if (false) {\n                return range;",
+     TIERS),
+    ("I13", "an archive replay returns before the blocks are applied", RUNTIME,
+     "                currentEngine.onCertifiedBlocks(blocks);\n"
+     "                awaitReplayedTip(currentLedger, expected);",
+     "                currentEngine.onCertifiedBlocks(blocks);\n"
+     "                break;",
+     TIERS),
+    ("Q8", "no status warning without an archive peer", RUNTIME,
+     "            storage.put(\"warnings\", List.of(NO_ARCHIVE_PEER_WARNING));",
+     "            storage.put(\"warnings\", List.of());",
+     TIERS),
+    ("D9", "the history window defaults to every block", CONFIG,
+     "DEFAULT_RETENTION_KEEP_BLOCKS = 10_000;",
+     "DEFAULT_RETENTION_KEEP_BLOCKS = 0;",
+     SETTINGS_TEST),
+    ("T13", "state at a pruned height answers 404 instead of STATE_PRUNED", REST,
+     "                if (height != null && height <= gateway.tipHeight() && !gateway.stateRetained(height)) {",
+     "                if (false) {",
+     REST_TEST),
+    ("T13", "a message miss on a pruned node answers 404 instead of PRUNED", REST,
+     "                if (gateway.historyRetainedFrom() > 1) {",
+     "                if (false) {",
+     REST_TEST),
+    ("T13", "an outcome below the pruned window answers another status", REST,
+     "                case PRUNED -> {\n"
+     "                    return historyPruned(",
+     "                case PRUNED -> {\n"
+     "                    if (true) return outcomeBadRequest(\"pruned\");\n"
+     "                    return historyPruned(",
+     REST_TEST),
+]
+
+if __name__ == "__main__":
+    run(MUTATIONS)

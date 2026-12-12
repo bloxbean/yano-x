@@ -240,6 +240,7 @@ public final class AuthenticatedMapDomainApi implements DomainApi {
             case NOT_INDEXED -> notFound();
             case NOT_IN_ROOT, NO_ROOT -> json(409, "{\"error\":" + string(lookup.status().name()) + "}");
             case STATE_PRUNED -> json(410, "{\"error\":\"STATE_PRUNED\"}");
+            case PRUNED -> json(410, "{\"error\":\"PRUNED\"}");
             case AVAILABLE -> {
                 OutcomeProof proof = lookup.proof();
                 OutcomeRecordV1 outcome = decode(() -> OutcomeRecordV1.decode(proof.record()));

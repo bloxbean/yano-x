@@ -145,15 +145,16 @@ yano:
         max-messages: 5000
       pool:
         max-messages: 10000
+      storage:
+        tier: full
       retention:
-        enabled: true
         keep-blocks: 1000
 ```
 
-Keep consensus-affecting settings identical across members. When retention is
-enabled, eligible old message bodies below the confirmed anchor horizon may be
-stripped, while headers, ids, roots, and certificates remain so inclusion
-evidence is preserved. Archive bodies or evidence bundles separately when the
+Keep consensus-affecting settings identical across members. In the `full`
+(default) and `pruned` storage tiers, message bodies more than `keep-blocks`
+below the confirmed anchor are stripped, while headers, ids, roots, and
+certificates remain so inclusion evidence is preserved; `archive` keeps them. Archive bodies or evidence bundles separately when the
 original content must remain independently verifiable.
 
 Use multiple topics in one chain when the events share the same membership,
