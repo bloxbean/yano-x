@@ -226,6 +226,8 @@ public final class AuthenticatedMapDomainApi implements DomainApi {
     /** One outcome record of a component of the assembly with its composed proof, rendered by {@code record}. */
     private DomainApiResponse outcome(String chain, String source, byte[] lookupKey,
                                       java.util.function.Function<byte[], String> record) {
+        // The same machine-identity gate as every other map route: the chain must run the authenticated map.
+        query(chain, AuthenticatedMapContract.CAPABILITIES_QUERY_PATH, new byte[0]);
         OutcomeProofLookup lookup;
         try {
             lookup = context.queryService().outcomeProof(chain, source, lookupKey, OptionalLong.empty(),

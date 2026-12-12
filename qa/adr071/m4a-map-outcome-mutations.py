@@ -2,7 +2,8 @@
 """ADR-071 M4a: each authenticated-map rule must be caught by a test when it is removed.
 
 Rules: the receipt cap (D2, T23), direct authorizations in the replay window with a span cap (D6), receipts and consumptions as
-outcome records (D2, T10), and the statement digest covering deadlineHeight (T26).
+outcome records (D2, T10), and the statement digest covering deadlineHeight (T26). The PR #205 review adds the
+client's id, height, chain and root binding, the outcome routes' identity gate and dedupe by statement digest.
 
 The shared runner (mutation_runner.py) first runs every test selection unmutated, then applies each edit, runs its
 tests and restores the file. Only a failing-test result counts as KILLED; it exits nonzero unless every mutation is
@@ -32,6 +33,10 @@ COMPOSITE = ":state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssem
 DIGEST = ":state-machines:stdlib-contracts:test --tests *ReplayWindowStatementIdTest"
 SDK_BUNDLE = ":sdk:client:test --tests *AuthenticatedMapProofBundleTest"
 SDK_CLIENT = ":sdk:client:test --tests *StdlibAppChainClientTest"
+DOMAIN_API = ":state-machines:stdlib:test --tests *AuthenticatedMapDomainApiTest"
+CONTRACT = ":state-machines:stdlib-contracts:test --tests *AuthenticatedMapAuthorizationContractTest"
+APP_CLIENT = "sdk/client/src/main/java/org/yanoproject/x/client/AppChainClient.java"
+DOMAIN = STDLIB + "AuthenticatedMapDomainApi.java"
 
 MUTATIONS = [
     # D2, T23: the receipt cap
@@ -83,6 +88,27 @@ MUTATIONS = [
      "                directUses.add(new DirectUse(actor.statementDigest(), actor.deadlineHeight(), receipt.encode()));",
      "                directUses.add(new DirectUse(actor.authorizationId(), actor.deadlineHeight(), receipt.encode()));",
      COMPOSITE),
+    # Review fixes (PR #205)
+    ("T10", "the client accepts a record body naming another id than the one requested", CLIENT,
+     "        if (!MessageDigest.isEqual(boundId.apply(value), requestedId)\n",
+     "        if (false\n", SDK_CLIENT),
+    ("T10", "the client accepts a record body applied at another height than its record", CLIENT,
+     "                || appliedHeight.applyAsLong(value) != record.height()) {",
+     "                ) {", SDK_CLIENT),
+    ("T10", "the client accepts an outcome proof from another chain", APP_CLIENT,
+     "        if (chainId != null && !chainId.equals(resultChainId)) {\n"
+     "            throw new AppChainClientException(\"Outcome proof response names another chain\");",
+     "        if (false) {\n"
+     "            throw new AppChainClientException(\"Outcome proof response names another chain\");", SDK_CLIENT),
+    ("T10", "the client accepts an outcome proof under another root height than asked", APP_CLIENT,
+     "        if (rootHeight != null && response.path(\"stateHeight\").asLong() != rootHeight) {",
+     "        if (false) {", SDK_CLIENT),
+    ("T10", "the outcome routes skip the machine identity gate", DOMAIN,
+     "        query(chain, AuthenticatedMapContract.CAPABILITIES_QUERY_PATH, new byte[0]);\n", "", DOMAIN_API),
+    ("D6", "direct evidence is deduplicated by authorization id, not statement digest", AUTHORIZATION,
+     "                if (!directStatements.add(java.util.HexFormat.of().formatHex(actor.statementDigest()))) {",
+     "                if (!directStatements.add(java.util.HexFormat.of().formatHex(actor.authorizationId()))) {",
+     CONTRACT),
 ]
 
 

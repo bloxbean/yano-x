@@ -72,7 +72,10 @@ record of the map (source `authenticated-map`): a receipt under the 32-byte
 message id, at most `MAX_RECEIPT_BYTES` (16,384) bytes, and a direct
 consumption under `direct/ ‖ statementDigest`. The statement digest is
 SHA-256 of the unsigned statement, which covers `deadlineHeight`; it is the
-replay-window id, held until that deadline.
+replay identity and the replay-window id, held until that deadline. Two
+statements with the same `(actorId, authorizationId)` but different content are
+different ids. The window closes once per committing direct command, so
+expired markers stay until the next committing direct command sweeps them.
 
 There is deliberately no collection or action-scope suffix on the approval
 key. Physical proofs add the committed composite component namespace; domain

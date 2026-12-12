@@ -199,6 +199,84 @@ class StdlibAppChainClientTest {
         assertThat(client.authenticatedMapDirectConsumption(Hex.decode("27".repeat(32)))).isEmpty();
     }
 
+    /**
+     * A record proved under the requested key must also name the requested statement digest and be applied at the
+     * record's height; the served chain and an explicit root height must be the ones asked for.
+     */
+    @Test
+    void authenticatedMapOutcomeMustBindTheRequestedIdHeightChainAndRoot() throws Exception {
+        byte[] digest = Hex.decode("24".repeat(32));
+        byte[] otherNamed = Hex.decode("28".repeat(32));
+        byte[] otherHeight = Hex.decode("29".repeat(32));
+        java.util.Map<String, String> bodies = new java.util.HashMap<>();
+        bodies.put(Hex.encode(AuthenticatedMapContract.directConsumptionOutcomeKey(digest)),
+                consumptionOutcomeBody("c1", digest, digest, 3));
+        // The body names another statement than the key it is proved under.
+        bodies.put(Hex.encode(AuthenticatedMapContract.directConsumptionOutcomeKey(otherNamed)),
+                consumptionOutcomeBody("c1", otherNamed, digest, 3));
+        // The body says it was applied at another height than its record.
+        bodies.put(Hex.encode(AuthenticatedMapContract.directConsumptionOutcomeKey(otherHeight)),
+                consumptionOutcomeBody("c1", otherHeight, otherHeight, 4));
+        String prefix = "/api/v1/app-chain/chains/c1/outcomes/authenticated-map/";
+        server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+        server.createContext(prefix, exchange -> {
+            String key = exchange.getRequestURI().getPath().substring(prefix.length()).replace("/proof", "");
+            String body = bodies.get(key);
+            if (body != null) respond(exchange, 200, body);
+            else respond(exchange, 404, "{\"code\":\"NOT_INDEXED\"}");
+        });
+        server.start();
+        String base = "http://localhost:" + server.getAddress().getPort() + "/api/v1";
+        StdlibAppChainClient client = new StdlibAppChainClient(AppChainClient.builder(base).chainId("c1").build());
+
+        assertThat(client.authenticatedMapDirectConsumption(digest)).isPresent();
+        assertThatThrownBy(() -> client.authenticatedMapDirectConsumption(otherNamed))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("does not match the requested id or its height");
+        assertThatThrownBy(() -> client.authenticatedMapDirectConsumption(otherHeight))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("does not match the requested id or its height");
+
+        byte[] key = AuthenticatedMapContract.directConsumptionOutcomeKey(digest);
+        AppChainClient raw = AppChainClient.builder(base).chainId("c1").build();
+        assertThat(raw.outcomeProof(AuthenticatedMapContract.STATE_MACHINE_ID, key, 3L)).isPresent();
+        assertThatThrownBy(() -> raw.outcomeProof(AuthenticatedMapContract.STATE_MACHINE_ID, key, 5L))
+                .isInstanceOf(AppChainClient.AppChainClientException.class)
+                .hasMessageContaining("another root height");
+        bodies.put(Hex.encode(key), consumptionOutcomeBody("c2", digest, digest, 3));
+        assertThatThrownBy(() -> raw.outcomeProof(AuthenticatedMapContract.STATE_MACHINE_ID, key, null))
+                .isInstanceOf(AppChainClient.AppChainClientException.class)
+                .hasMessageContaining("another chain");
+    }
+
+    /** A served direct-consumption outcome proof: record under {@code lookupDigest}, body naming {@code named}. */
+    private static String consumptionOutcomeBody(String chainId, byte[] lookupDigest, byte[] named,
+                                                 long appliedHeight) {
+        byte[] payload = new AuthenticatedMapAuthorizationContract.DirectConsumptionV1(
+                "actor-b", Hex.decode("21".repeat(32)), Hex.decode("22".repeat(32)), appliedHeight,
+                Hex.decode("23".repeat(32)), List.of(0), "issuer-write", 1, 1,
+                "operator-b", 1, "issuer", "actor-b-v1",
+                named, Hex.decode("25".repeat(32))).encode();
+        var record = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1(3, 0,
+                AuthenticatedMapContract.STATE_MACHINE_ID,
+                AuthenticatedMapContract.directConsumptionOutcomeKey(lookupDigest), payload);
+        byte[] entryKey = org.yanoproject.x.framework.api.appchain.transition.FinalizedBlockMessageRootIndex
+                .blockKey(3);
+        byte[] entry = new org.yanoproject.x.framework.api.appchain.transition.FinalizedBlockMessageRootIndex
+                .BlockRecord(new byte[32], 0, org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys
+                .outcomesRoot(List.of(record.hash())), 1, 1_000, new byte[32]).canonicalBytes();
+        var tree = new com.bloxbean.cardano.vds.jmt.JellyfishMerkleTree(
+                new com.bloxbean.cardano.vds.jmt.store.InMemoryJmtStore(),
+                com.bloxbean.cardano.vds.jmt.JmtProfile.classicBlake2b256V1());
+        byte[] root = tree.put(3, java.util.Map.of(entryKey, entry)).rootHash();
+        return """
+                {"version":1,"chainId":"%s","source":"authenticated-map","height":3,"ordinal":0,
+                 "recordCborHex":"%s","count":1,"merklePath":[],"blockEntryCborHex":"%s","stateHeight":3,
+                 "stateRootHex":"%s","stateProofWireHex":"%s","stateCommitmentProfile":"%s"}
+                """.formatted(chainId, Hex.encode(record.encode()), Hex.encode(entry), Hex.encode(root),
+                Hex.encode(tree.getProofWire(entryKey, 3).orElseThrow()), ProofVerifier.JMT_BLAKE2B256_V1);
+    }
+
     private static void respond(HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json");

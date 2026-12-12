@@ -17,6 +17,7 @@
   import {
     ACTOR_COMMAND_TOPIC, AUTHMAP_API_VERSION, AUTHMAP_COMMAND_TOPIC,
     assertAuthMapEnvelope, assertOutcomeEnvelope, assertPendingEnvelope, authorizationLabel,
+    commandResultLookupKey, directConsumptionLookupKey, receiptLookupKey,
     decodeEntryRecordValue, directSubmitAllowed, encodeBasicEnvelopeHex,
     encodeCommandHex, entryStatusLabel,
     governedCliHint, isAuthenticatedMapChain, isHex, OP_COMPARE_AND_SET, OP_PUT,
@@ -246,11 +247,11 @@
    * ADR-071: receipts and direct consumptions are outcome records of the map, and a
    * role command result is an outcome record of its component; each has a composed proof.
    */
-  async function outcomeGet<T>(path: string, signal?: AbortSignal,
+  async function outcomeGet<T>(path: string, lookupKey: string, signal?: AbortSignal,
                                source?: string): Promise<AuthMapEnvelope<T>> {
     if (!api) throw new Error('API unavailable');
     const envelope = await api.authenticatedMapDomain<AuthMapEnvelope<T>>(path, query(), signal);
-    assertOutcomeEnvelope(envelope, selectedChain, source);
+    assertOutcomeEnvelope(envelope, selectedChain, lookupKey, source);
     return envelope;
   }
 
@@ -287,7 +288,7 @@
     try {
       const id = receiptInput.trim();
       if (!/^[0-9a-f]{64}$/.test(id)) throw new Error('Receipt lookup requires a 32-byte message ID');
-      receipt = await outcomeGet<AuthMapReceiptRecord>(`authenticated-map/receipts/${id}`);
+      receipt = await outcomeGet<AuthMapReceiptRecord>(`authenticated-map/receipts/${id}`, receiptLookupKey(id));
     } catch (cause) {
       receiptError = cause instanceof ApiError && cause.status === 404
         ? 'This node has no receipt indexed for that message.'
@@ -416,7 +417,7 @@
           if (tracking.topic === AUTHMAP_COMMAND_TOPIC) {
             try {
               tracking.receipt = await outcomeGet<AuthMapReceiptRecord>(
-                `authenticated-map/receipts/${tracking.messageId}`);
+                `authenticated-map/receipts/${tracking.messageId}`, receiptLookupKey(tracking.messageId));
             } catch (cause) {
               if (!(cause instanceof ApiError) || cause.status !== 404) throw cause;
             }
@@ -425,7 +426,8 @@
               ? 'domain-actors' : 'role-approvals';
             try {
               tracking.commandResult = await outcomeGet<AuthMapCommandResultRecord>(
-                `authenticated-map/command-results/${component}/${tracking.messageId}`, undefined, component);
+                `authenticated-map/command-results/${component}/${tracking.messageId}`,
+                commandResultLookupKey(tracking.messageId), undefined, component);
             } catch (cause) {
               if (!(cause instanceof ApiError) || cause.status !== 404) throw cause;
             }
@@ -570,10 +572,10 @@
       const digest = directConsumptionDigest.trim();
       if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error('Statement digest must be 32-byte hex');
       directConsumption = await outcomeGet<AuthMapDirectConsumptionRecord>(
-        `authenticated-map/direct-consumptions/${digest}`);
+        `authenticated-map/direct-consumptions/${digest}`, directConsumptionLookupKey(digest));
     } catch (cause) {
       actorsError = cause instanceof ApiError && cause.status === 404
-        ? 'That direct authorization has not been consumed.'
+        ? 'This node has no indexed consumption for that digest.'
         : apiFailureMessage(cause, 'Consumption lookup failed');
     }
   }
@@ -611,7 +613,8 @@
       const id = commandResultInput.trim();
       if (!/^[0-9a-f]{64}$/.test(id)) throw new Error('Command result lookup requires a 32-byte message ID');
       commandResult = await outcomeGet<AuthMapCommandResultRecord>(
-        `authenticated-map/command-results/${commandResultComponent}/${id}`, undefined, commandResultComponent);
+        `authenticated-map/command-results/${commandResultComponent}/${id}`,
+        commandResultLookupKey(id), undefined, commandResultComponent);
     } catch (cause) {
       governanceError = cause instanceof ApiError && cause.status === 404
         ? 'This node has no command result indexed for that message.'
@@ -863,8 +866,9 @@
               <CopyValue value={receipt.record.actionCommitment} width={48} label="action commitment" /></div>
           {/if}
           <div class="mt-2 text-slate-500">Outcome record of block {receipt.outcomeProof?.height ?? '-'},
-            ordinal {receipt.outcomeProof?.ordinal ?? '-'} of {receipt.outcomeProof?.count ?? '-'}, proved under the
-            root at height {receipt.outcomeProof?.stateHeight ?? '-'}</div>
+            ordinal {receipt.outcomeProof?.ordinal ?? '-'} of {receipt.outcomeProof?.count ?? '-'}, served with an
+            outcome proof under the root at height {receipt.outcomeProof?.stateHeight ?? '-'} (not verified in this
+            browser)</div>
         </div>
       {/if}
     </section>

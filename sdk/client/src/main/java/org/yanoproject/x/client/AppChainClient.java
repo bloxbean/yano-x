@@ -312,8 +312,9 @@ public final class AppChainClient {
     /**
      * ADR-071 D2: the composed proof of the outcome record of {@code source} with {@code lookupKey}, under the state
      * root at {@code rootHeight} (the latest committed one when null), as the node's outcome route serves it. Empty
-     * when the node has no index row for it, which is not an authenticated absence. Verify the result with
-     * {@code OutcomeProofVerifier.verifyFor} against a root you trust.
+     * when the node has no index row for it, which is not an authenticated absence. A response naming another chain
+     * than the configured one, or a root height other than an explicit {@code rootHeight}, is refused. Verify the
+     * result with {@code OutcomeProofVerifier.verifyFor} against a root you trust.
      */
     public Optional<OutcomeProofResult> outcomeProof(String source, byte[] lookupKey, Long rootHeight) {
         Objects.requireNonNull(source, "source");
@@ -322,6 +323,13 @@ public final class AppChainClient {
                 + URLEncoder.encode(source, StandardCharsets.UTF_8) + "/" + Hex.encode(key) + "/proof")
                 + (rootHeight != null ? "?rootHeight=" + rootHeight : ""));
         if (response == null) return Optional.empty();
+        String resultChainId = requiredQueryIdentifier(response, "chainId");
+        if (chainId != null && !chainId.equals(resultChainId)) {
+            throw new AppChainClientException("Outcome proof response names another chain");
+        }
+        if (rootHeight != null && response.path("stateHeight").asLong() != rootHeight) {
+            throw new AppChainClientException("Outcome proof response is under another root height");
+        }
         List<EffectProofStep> path = new ArrayList<>();
         for (JsonNode step : response.path("merklePath")) {
             path.add(new EffectProofStep(EffectProofSide.valueOf(step.path("side").asText()),
