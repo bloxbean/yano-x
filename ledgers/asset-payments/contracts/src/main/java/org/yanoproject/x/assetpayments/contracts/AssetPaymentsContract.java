@@ -189,12 +189,18 @@ public final class AssetPaymentsContract {
      * ADR-071 D6: the intents' replay window, {@code TIME_MS} against the block timestamp, keyed by {@code IntentId}
      * with {@code notAfterMs} as the expiry. Its {@code maxSpan} is {@code max-intent-ttl-ms}, the same bound the
      * wallet authorizer applies, so the window's {@code TOO_FAR} is the intent-TTL refusal.
+     *
+     * <p>{@link ReplayWindow} is the framework library ({@code framework:api}), a {@code compileOnly} dependency of
+     * this module: the node provides it at run time, and a caller outside a node needs it on its own classpath.
      */
     public static ReplayWindow intentWindow(long maxIntentTtlMs) {
         return ReplayWindow.of(PREFIX, INTENT_WINDOW_ID, ReplayWindow.ExpiryDomain.TIME_MS, maxIntentTtlMs);
     }
 
-    /** The intent's replay-window marker ({@code rw/intents/m/<IntentId>}); its key does not depend on the span. */
+    /**
+     * The intent's replay-window marker ({@code rw/intents/m/<IntentId>}); its key does not depend on the span. Like
+     * {@link #intentWindow}, it needs {@code framework:api} on the classpath ({@code compileOnly} here).
+     */
     public static byte[] intentMarkerKey(Hash32 intentId) {
         return intentWindow(1).markerKey(intentId.bytes());
     }
