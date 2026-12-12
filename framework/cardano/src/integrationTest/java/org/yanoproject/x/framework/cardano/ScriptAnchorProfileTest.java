@@ -717,6 +717,24 @@ class ScriptAnchorProfileTest {
         assertThat(ScriptAnchorService.validationRejection(new IllegalStateException("submit rejected"))).isNull();
     }
 
+    /** A collected rejection names what it collected, as constructor names only. */
+    @Test
+    void aCollectedRejectionNamesTheConstructorsItCollected() {
+        String secret = "token=abc123";
+        Throwable rejected = new TransactionValidationException(List.of(
+                new VetoableEvent.Rejection("CollectErrors", "UTXOS.CollectErrors: BadTranslation "
+                        + "TimeTranslationPastHorizon ttl 1100 is at or past the forecast horizon (slot 1000) for "
+                        + "PlutusV3; NoCostModel PlutusV2; " + secret + "; NoRedeemer spending[0]; Extra x"),
+                new VetoableEvent.Rejection("FeeTooSmallUTxO", secret)));
+        assertThat(ScriptAnchorService.validationRejection(rejected)).isEqualTo(
+                "CollectErrors[TimeTranslationPastHorizon|NoCostModel|?|+2], FeeTooSmallUTxO");
+
+        String overlong = "A" + "b".repeat(60);
+        assertThat(ScriptAnchorService.validationRejection(new TransactionValidationException(List.of(
+                new VetoableEvent.Rejection("CollectErrors", "BadTranslation " + overlong + " for PlutusV3"))))
+        ).isEqualTo("CollectErrors[?]");
+    }
+
     /** Pins the leader's wall clock to the bootstrap datum (the age trigger stays false) and its round clock. */
     private static AtomicLong pinClocks(Pair pair, Fixture boot) {
         long updatedAt = AnchorDatumCodec.decode(boot.bootstrapOut().getInlineDatum().serializeToBytes()).updatedAtMs();

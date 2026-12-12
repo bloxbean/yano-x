@@ -150,6 +150,10 @@ final class ScriptAnchorService {
     /** Yano's ledger-validation rejection, read by name: the runtime is not on this module's API. */
     private static final String YANO_VALIDATION_EXCEPTION =
             "org.yanoproject.runtime.blockproducer.TransactionValidationException";
+    /** Yano's collecting ledger rule; its detail lists the constructors it collected. */
+    private static final String COLLECT_ERRORS = "CollectErrors";
+    private static final java.util.regex.Pattern CONSTRUCTOR_NAME =
+            java.util.regex.Pattern.compile("[A-Z][A-Za-z0-9]{0,47}");
     /** Bounded scan prevents ordinary outputs sent to the script address hiding the thread NFT. */
     private static final int ANCHOR_UTXO_PAGE_SIZE = 200;
     private static final int ANCHOR_UTXO_MAX_PAGES = 50;
@@ -1198,8 +1202,10 @@ final class ScriptAnchorService {
 
     /**
      * The rule identifiers of a Yano ledger-validation rejection (for example {@code OutsideValidityIntervalUTxO}),
-     * short and bounded, or null for any other failure. Rejection messages are not copied: a validation listener may
-     * supply them. Read by class name so this module needs no runtime dependency.
+     * short and bounded, or null for any other failure. A collecting rule ({@code CollectErrors}) also names the
+     * constructors it collected, for example {@code CollectErrors[TimeTranslationPastHorizon]}. Rejection text is not
+     * copied: a validation listener may supply it, so only constructor-shaped names are taken from it. Read by class
+     * name so this module needs no runtime dependency.
      */
     static String validationRejection(Throwable failure) {
         Throwable current = failure;
@@ -1223,6 +1229,9 @@ final class ScriptAnchorService {
                     if (shown > 0)
                         out.append(", ");
                     out.append(ruleIdentifier(rule));
+                    if (COLLECT_ERRORS.equals(rule)) {
+                        out.append(collectedNames(error.getClass().getMethod("message").invoke(error)));
+                    }
                     shown++;
                 }
                 return shown == 0 ? null : out.toString();
@@ -1231,6 +1240,32 @@ final class ScriptAnchorService {
             }
         }
         return null;
+    }
+
+    /**
+     * The constructors a {@code CollectErrors} rejection collected, as {@code [A|B|+N]}: its detail is a
+     * {@code "; "}-separated list whose entries start with a constructor ({@code BadTranslation} names the inner one
+     * next). At most three, each a constructor-shaped name of up to 48 characters, anything else {@code ?}.
+     */
+    private static String collectedNames(Object message) {
+        String detail = String.valueOf(message);
+        int colon = detail.indexOf(": ");
+        if (colon > 0 && detail.substring(0, colon).endsWith("." + COLLECT_ERRORS))
+            detail = detail.substring(colon + 2);
+        String[] entries = detail.split("; ");
+        StringBuilder out = new StringBuilder("[");
+        for (int i = 0; i < entries.length; i++) {
+            if (i == 3) {
+                out.append("|+").append(entries.length - i);
+                break;
+            }
+            String[] tokens = entries[i].trim().split(" ");
+            String name = tokens[0].equals("BadTranslation") && tokens.length > 1 ? tokens[1] : tokens[0];
+            if (i > 0)
+                out.append('|');
+            out.append(CONSTRUCTOR_NAME.matcher(name).matches() ? name : "?");
+        }
+        return out.append(']').toString();
     }
 
     /** A rule name kept to identifier characters (anything else becomes '?'): its first 64, then "..." if longer. */
