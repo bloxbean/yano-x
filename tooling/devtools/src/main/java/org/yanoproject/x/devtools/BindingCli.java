@@ -54,7 +54,7 @@ public final class BindingCli {
             Usage: appchain bindings compile|validate|graph|dry-run <document.yml> [options]
               or: appchain bindings catalog [<document.yml>] --plugins-directory <directory> --context <context.json>
                     [--machine <selector>]... [--all]
-              or: appchain bindings receipt-key <source-message-id-hex>
+              or: appchain bindings outcome-route <source-message-id-hex>
               or: appchain bindings profile-check --profiles <profiles.json> --context <context.json>
                     --plugins-directory <directory>
               --plugins-directory <directory>  exact manifested runtime bundles (required except graph --ir)
@@ -102,8 +102,8 @@ public final class BindingCli {
         try {
             if (args[0].equals("profile-check")) return BindingProfileCheck.run(args, out, err);
             if (args[0].equals("catalog")) return BindingAuthoringCatalog.run(args, out, err);
-            if (args[0].equals("receipt-key")) {
-                if (args.length != 2) throw new Usage("receipt-key requires one source message id");
+            if (args[0].equals("outcome-route")) {
+                if (args.length != 2) throw new Usage("outcome-route requires one source message id");
                 if (args[1].length() != 64) {
                     throw new IllegalArgumentException("source message id must contain 32 bytes");
                 }

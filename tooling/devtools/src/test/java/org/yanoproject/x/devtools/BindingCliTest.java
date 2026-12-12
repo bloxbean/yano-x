@@ -26,8 +26,8 @@ class BindingCliTest {
     @TempDir Path temporary;
 
     @Test
-    void receiptKeyNamesTheOutcomeRecordWithoutCatalogOrManualCbor() throws Exception {
-        var output = run("bindings", "receipt-key", "AB".repeat(32));
+    void outcomeRouteNamesTheReceiptOutcomeRecordWithoutCatalogOrManualCbor() throws Exception {
+        var output = run("bindings", "outcome-route", "AB".repeat(32));
         assertThat(output.exit()).as(output.err()).isZero();
         var result = new ObjectMapper().readTree(output.out());
         // ADR-071 D2: the receipt is an outcome record of source composite.event-bindings, keyed by the message id.
@@ -36,9 +36,11 @@ class BindingCliTest {
         assertThat(result.path("outcomeProofPath").textValue())
                 .isEqualTo("app-chain/outcomes/composite.event-bindings/" + "ab".repeat(32) + "/proof");
         assertThat(result.has("stateKeyHex")).isFalse();
-        assertThat(run("bindings", "receipt-key", "aa").exit()).isEqualTo(AppChainDevtoolsCli.EXIT_INVALID_CONFIG);
-        assertThat(run("bindings", "receipt-key", "zz".repeat(32)).exit())
+        assertThat(run("bindings", "outcome-route", "aa").exit()).isEqualTo(AppChainDevtoolsCli.EXIT_INVALID_CONFIG);
+        assertThat(run("bindings", "outcome-route", "zz".repeat(32)).exit())
                 .isEqualTo(AppChainDevtoolsCli.EXIT_INVALID_CONFIG);
+        // The command prints the outcome route, so it is named for it; the former name is not kept.
+        assertThat(run("bindings", "receipt-key", "ab".repeat(32)).exit()).isNotEqualTo(AppChainDevtoolsCli.EXIT_OK);
     }
 
     @Test

@@ -20,7 +20,8 @@ export const REPORT_LIMITS = Object.freeze({maxBytes: 16 * 1024 * 1024, maxMessa
 const SHA256 = /^[0-9a-f]{64}$/;
 const HEX = /^(?:[0-9a-f]{2})*$/;
 const ROLES = ['document', 'context', 'fixture', 'priorResult'];
-const DISPOSITIONS = ['executed', 'replay-existing-receipt', 'duplicate-in-fixture'];
+// A message id finalizes once (ADR-071 D5), so every fixture message executes in the reported block.
+const DISPOSITIONS = ['executed'];
 const DOCUMENT_FORMATS = ['yaml', 'ir-hex'];
 // Diagnostics may name invalid authored keys; Java allows long names, so bound generously and display truncated.
 const NAME_BOUND = 65_536;
@@ -101,14 +102,14 @@ function rehearsal(value) {
     'executionIdentity', 'assurance', 'postStateSha256', 'stateChangeCount', 'messages', 'effects']);
   const assumptions = expectObject(value.assumptions, `${at}.assumptions`, ['height', 'timestamp', 'stateRootHex',
     'pendingEffects']);
-  const seen = new Map();
+  const seen = new Set();
   const height = expectDecimalInt64(assumptions.height, `${at}.assumptions.height`);
   const messages = expectArray(value.messages, `${at}.messages`, REPORT_LIMITS.maxMessages).map((message, index) => {
     const m = `${at}.messages[${index}]`;
     expectObject(message, m, ['messageIndex', 'messageIdHex', 'topic', 'disposition', 'receiptHex', 'receipt']);
     const disposition = expectString(message.disposition, `${m}.disposition`, 32);
     if (!DISPOSITIONS.includes(disposition)) throw new JsonInputError('CONTRACT_FORMAT', `${m}.disposition is unknown`, {path: m});
-    const decoded = decodeBindingReceipt(hexToBytes(expectString(message.receiptHex, `${m}.receiptHex`, 131_072, HEX)));
+    const decoded = decodeBindingReceipt(hexToBytes(expectString(message.receiptHex, `${m}.receiptHex`, 32_768, HEX)));
     const differences = receiptViewDifferences(decoded, message.receipt);
     if (differences.length) {
       throw new JsonInputError('REPORT_CONTRADICTION',
@@ -121,21 +122,14 @@ function rehearsal(value) {
     if (expectSmallInteger(message.messageIndex, `${m}.messageIndex`, 0, 4095) !== index) {
       throw new JsonInputError('REPORT_CONTRADICTION', `${m}.messageIndex is not its position`, {path: m});
     }
-    // A duplicate repeats an earlier fixture message (and its receipt); anything else is the first occurrence of
-    // its id. An executed message's receipt is this block's; a replayed receipt comes from an earlier block.
-    if ((disposition === 'duplicate-in-fixture') !== seen.has(messageIdHex)) {
-      throw new JsonInputError('REPORT_CONTRADICTION', `${m}.disposition contradicts earlier message ids`, {path: m});
+    // Message ids are unique in a block, and each receipt is this block's outcome.
+    if (seen.has(messageIdHex)) {
+      throw new JsonInputError('REPORT_CONTRADICTION', `${m}: message id repeats an earlier message`, {path: m});
     }
-    if (disposition === 'duplicate-in-fixture' && seen.get(messageIdHex) !== message.receiptHex) {
-      throw new JsonInputError('REPORT_CONTRADICTION', `${m}: a duplicate must show its first occurrence's receipt`, {path: m});
-    }
-    if (disposition === 'executed' && decoded.height !== height) {
+    if (decoded.height !== height) {
       throw new JsonInputError('REPORT_CONTRADICTION', `${m}: an executed receipt must be at the block height`, {path: m});
     }
-    if (disposition === 'replay-existing-receipt' && decoded.height >= height) {
-      throw new JsonInputError('REPORT_CONTRADICTION', `${m}: a replayed receipt must come from an earlier height`, {path: m});
-    }
-    if (!seen.has(messageIdHex)) seen.set(messageIdHex, message.receiptHex);
+    seen.add(messageIdHex);
     return Object.freeze({messageIndex: index, messageIdHex, topic: expectString(message.topic, `${m}.topic`, 127),
       disposition, receipt: decoded});
   });
@@ -208,7 +202,7 @@ export function importReport(input) {
     if ((operation === 'dry-run') !== (result.rehearsal !== null)) {
       throw new JsonInputError('CONTRACT_FORMAT', 'Only a completed dry-run report carries a rehearsal');
     }
-    if (sha256Hex(hexToBytes(result.irHex)) !== result.irSha256) {
+    if (sha256Hex(hexToBytes(result.irHex, 65_536)) !== result.irSha256) {
       throw new JsonInputError('REPORT_CONTRADICTION', '$.result.irSha256 is not the digest of $.result.irHex');
     }
   } else if (outcome === 'completed') {

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.yanoproject.x.composite.contracts.BindingIrV1;
 import org.yanoproject.x.composite.contracts.BindingReceiptV1;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -88,8 +89,12 @@ class BindingReceiptCompactionTest {
 
         byte[] encoded = new BindingReceiptV1(new byte[32], Long.MAX_VALUE, false, 256, "RECEIPT_CAPACITY_EXCEEDED",
                 trace).encode();
-        // 100 conditions x 131 bytes + 916 bytes of envelope and step metadata.
-        assertThat(encoded).hasSize(14_016);
+        // MAX_CONDITION_RECORDS conditions x 131 bytes + 916 bytes of envelope and step metadata: 14,016 bytes,
+        // under the 16,384-byte outcome body cap, and the encoded receipt is a valid outcome-record body.
+        assertThat(encoded).hasSize(916 + 131 * BindingReceiptV1.MAX_CONDITION_RECORDS).hasSize(14_016);
+        assertThat(encoded.length).isLessThanOrEqualTo(OutcomeKeys.MAX_BODY_BYTES);
+        assertThat(OutcomeRecordV1.decode(new OutcomeRecordV1(Long.MAX_VALUE, 0, BindingReceiptV1.OUTCOME_SOURCE,
+                new byte[32], encoded).encode()).body()).isEqualTo(encoded);
         assertThat(BindingReceiptV1.decode(encoded).steps()).singleElement().satisfies(step -> {
             assertThat(step.conditions()).containsExactlyElementsOf(CONDITIONS);
             assertThat(step.code()).isEqualTo(code);

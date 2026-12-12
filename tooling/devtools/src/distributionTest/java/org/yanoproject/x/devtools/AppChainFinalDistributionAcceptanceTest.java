@@ -92,11 +92,13 @@ class AppChainFinalDistributionAcceptanceTest {
             assertThat(postState.put(entry.path("keyHex").textValue(), entry.path("valueHex").textValue())).isNull();
         }
         String sourceId = rehearsal.path("receipts").get(0).path("messageIdHex").textValue();
-        JsonNode discovered = json.readTree(successfulBindings(launcher, List.of("receipt-key", sourceId)).output());
-        assertThat(postState).containsEntry(discovered.path("stateKeyHex").textValue(),
-                rehearsal.path("receipts").get(0).path("receiptHex").textValue());
-        assertThat(discovered.path("receiptQueryPath").textValue())
-                .isEqualTo("composite/binding-receipt-v1/" + sourceId);
+        // ADR-071 D2: the receipt is an outcome record, not state; outcome-route names its outcome lookup.
+        JsonNode discovered = json.readTree(successfulBindings(launcher, List.of("outcome-route", sourceId)).output());
+        assertThat(discovered.path("outcomeSource").textValue()).isEqualTo("composite.event-bindings");
+        assertThat(discovered.path("lookupKeyHex").textValue()).isEqualTo(sourceId);
+        assertThat(discovered.path("outcomeProofPath").textValue())
+                .isEqualTo("app-chain/outcomes/composite.event-bindings/" + sourceId + "/proof");
+        assertThat(postState).doesNotContainValue(rehearsal.path("receipts").get(0).path("receiptHex").textValue());
 
         // The public marker coordinate identifies the exact authoritative profile leaf; no guessed CBOR offsets
         // or scanning for values that happen to look like profiles is involved.
@@ -315,7 +317,7 @@ class AppChainFinalDistributionAcceptanceTest {
                 "reviews", ApprovalsContract.itemKey("a")));
         String auditKey = HexFormat.of().formatHex(CompositeCommitmentV1.componentKey(
                 "audit", DocTrailContract.entityKey("a")));
-        var retainedReceipts = new LinkedHashMap<String, String>();
+        var retainedReceipts = new ArrayList<String>();
         Map<String, String> finalState = null;
         for (int height = 1; height <= 4; height++) {
             fixture.put("height", height).put("timestamp", height * 100);
@@ -362,11 +364,10 @@ class AppChainFinalDistributionAcceptanceTest {
                 var decoded = BindingReceiptV1.decode(HexFormat.of().parseHex(receipt.path("receiptHex").textValue()));
                 assertThat(decoded.accepted()).isTrue();
                 assertThat(decoded.steps()).hasSize(height == 3 ? 2 : 1);
-                JsonNode key = json.readTree(successfulBindings(launcher,
-                        List.of("receipt-key", receipt.path("messageIdHex").textValue())).output());
-                retainedReceipts.put(key.path("stateKeyHex").textValue(), receipt.path("receiptHex").textValue());
+                retainedReceipts.add(receipt.path("receiptHex").textValue());
             }
-            assertThat(state).containsAllEntriesOf(retainedReceipts);
+            // Receipts are outcome records of their own block, never carried in the post-state (ADR-071 D2).
+            assertThat(state.values()).doesNotContainAnyElementsOf(retainedReceipts);
             finalState = state;
             Files.writeString(prior, execution.output());
         }

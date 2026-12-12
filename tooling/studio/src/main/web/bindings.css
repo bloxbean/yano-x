@@ -116,7 +116,7 @@ dialog .dialog-actions button{padding:9px 14px}
 .report-entry,.block,.message{border:1px solid #213731;border-radius:10px;padding:10px 12px;background:#0a1311;display:grid;gap:6px}
 .message.committed{border-left:4px solid var(--mint)}
 .message.rolled-back{border-left:4px solid var(--danger)}
-.message.replayed,.message.duplicate{border-left:4px solid #ffd28a}
+
 .trace-step{display:grid;gap:4px;border-left:2px dashed #365149;padding-left:10px;font-size:13px}
 .trace-step p{margin:0}
 .trace-step button{justify-self:start;padding:6px 10px;font-size:12px}

@@ -82,11 +82,11 @@ test('reports decode receipts from bytes and match only the exact current inputs
     fixtureSha256:sha256Hex(new Uint8Array(fixture('tutorial-fixture.json')))}).rehearsal,'matching');
   assert.equal(reportMatch(dryRun,{catalog,documentSha256}).rehearsal,'unverified');
 
-  const replay=importReport(fixture('report-dry-run-replay.json'));
-  assert.deepEqual(replay.result.rehearsal.messages.map(value=>value.disposition),
-    ['replay-existing-receipt','executed','duplicate-in-fixture']);
-  assert.equal(replay.result.rehearsal.messages[0].receipt.height,1n,'the replayed receipt is the original one');
-  assert.equal(replay.result.rehearsal.priorPostStateSha256,dryRun.result.rehearsal.postStateSha256);
+  const continuation=importReport(fixture('report-dry-run-continuation.json'));
+  assert.deepEqual(continuation.result.rehearsal.messages.map(value=>value.disposition),['executed','executed']);
+  assert.ok(continuation.result.rehearsal.messages.every(value=>value.receipt.height===2n),
+    'every receipt is the continued block\u2019s own outcome');
+  assert.equal(continuation.result.rehearsal.priorPostStateSha256,dryRun.result.rehearsal.postStateSha256);
 
   const failed=importReport(fixture('report-validate-failed.json'));
   assert.equal(failed.operationOutcome,'failed');
@@ -130,7 +130,7 @@ test('every identity field and the continuation chain must match exactly (review
   assert.equal(reportMatch(importReport(stringifyJson(environment)),{catalog,documentSha256}).state,'stale');
   const unrecorded=parseJson(text); unrecorded.producer.jarSha256=null;
   assert.equal(reportMatch(importReport(stringifyJson(unrecorded)),{catalog,documentSha256}).state,'unverifiable');
-  const replay=importReport(fixture('report-dry-run-replay.json'));
+  const replay=importReport(fixture('report-dry-run-continuation.json'));
   const first=importReport(fixture('report-dry-run.json'));
   const fixtureSha256=sha256Hex(new Uint8Array(fixture('tutorial-fixture-2.json')));
   assert.equal(reportMatch(replay,{catalog,documentSha256,fixtureSha256,
@@ -206,15 +206,17 @@ test('non-identifier selectors are importable but never composable, and lookups 
 });
 
 test('cheap report contradictions are rejected and messages come from Studio, not the file (M0 review)',()=>{
-  const text=fixture('report-dry-run-replay.json').toString('utf8');
+  const text=fixture('report-dry-run-continuation.json').toString('utf8');
   const mutate=change=>{ const value=parseJson(text); change(value); return stringifyJson(value); };
   const messages=value=>value.result.rehearsal.messages;
   assert.throws(()=>importReport(mutate(value=>{value.result.irSha256='0'.repeat(64);})),{code:'REPORT_CONTRADICTION'});
   assert.throws(()=>importReport(mutate(value=>{value.inputs[1]={...value.inputs[0]};})),{code:'REPORT_CONTRADICTION'});
   assert.throws(()=>importReport(mutate(value=>{messages(value)[1].messageIndex=0n;})),{code:'REPORT_CONTRADICTION'});
-  assert.throws(()=>importReport(mutate(value=>{messages(value)[2].disposition='executed';})),{code:'REPORT_CONTRADICTION'});
+  // A message id finalizes once (ADR-071 D5): only `executed` exists, and a repeated id contradicts the block.
   assert.throws(()=>importReport(mutate(value=>{messages(value)[1].disposition='duplicate-in-fixture';})),
-    {code:'REPORT_CONTRADICTION'});
+    {code:'CONTRACT_FORMAT'});
+  assert.throws(()=>importReport(mutate(value=>{messages(value)[0].disposition='replay-existing-receipt';})),
+    {code:'CONTRACT_FORMAT'});
   assert.throws(()=>importReport(mutate(value=>{value.documentFormat='json';})),{code:'CONTRACT_FORMAT'});
   assert.throws(()=>importReport(new Uint8Array(16*1024*1024+1)),{code:'REPORT_TOO_LARGE'});
   const failed=fixture('report-validate-failed.json').toString('utf8');
