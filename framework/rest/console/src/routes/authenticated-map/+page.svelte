@@ -242,11 +242,15 @@
     return envelope;
   }
 
-  /** ADR-071: receipts and direct consumptions are outcome records with a composed proof. */
-  async function outcomeGet<T>(path: string, signal?: AbortSignal): Promise<AuthMapEnvelope<T>> {
+  /**
+   * ADR-071: receipts and direct consumptions are outcome records of the map, and a
+   * role command result is an outcome record of its component; each has a composed proof.
+   */
+  async function outcomeGet<T>(path: string, signal?: AbortSignal,
+                               source?: string): Promise<AuthMapEnvelope<T>> {
     if (!api) throw new Error('API unavailable');
     const envelope = await api.authenticatedMapDomain<AuthMapEnvelope<T>>(path, query(), signal);
-    assertOutcomeEnvelope(envelope, selectedChain);
+    assertOutcomeEnvelope(envelope, selectedChain, source);
     return envelope;
   }
 
@@ -420,8 +424,8 @@
             const component = tracking.topic === ACTOR_COMMAND_TOPIC
               ? 'domain-actors' : 'role-approvals';
             try {
-              tracking.commandResult = await mapGet<AuthMapCommandResultRecord>(
-                `authenticated-map/command-results/${component}/${tracking.messageId}`);
+              tracking.commandResult = await outcomeGet<AuthMapCommandResultRecord>(
+                `authenticated-map/command-results/${component}/${tracking.messageId}`, undefined, component);
             } catch (cause) {
               if (!(cause instanceof ApiError) || cause.status !== 404) throw cause;
             }
@@ -606,11 +610,11 @@
     try {
       const id = commandResultInput.trim();
       if (!/^[0-9a-f]{64}$/.test(id)) throw new Error('Command result lookup requires a 32-byte message ID');
-      commandResult = await mapGet<AuthMapCommandResultRecord>(
-        `authenticated-map/command-results/${commandResultComponent}/${id}`);
+      commandResult = await outcomeGet<AuthMapCommandResultRecord>(
+        `authenticated-map/command-results/${commandResultComponent}/${id}`, undefined, commandResultComponent);
     } catch (cause) {
       governanceError = cause instanceof ApiError && cause.status === 404
-        ? 'No command result is retained for that message.'
+        ? 'This node has no command result indexed for that message.'
         : apiFailureMessage(cause, 'Command result lookup failed');
     }
   }

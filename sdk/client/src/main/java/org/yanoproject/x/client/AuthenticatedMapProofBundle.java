@@ -65,14 +65,14 @@ public final class AuthenticatedMapProofBundle {
                     ORGANIZATION),
             Kind.APPROVAL, Set.of(ENTRY, APPROVAL_CONSUMPTION,
                     PROPOSAL, APPROVAL_POLICY),
-            Kind.ADMINISTRATOR_GOVERNANCE, Set.of(GOVERNANCE_RESULT,
+            Kind.ADMINISTRATOR_GOVERNANCE, Set.of(
                     GOVERNANCE_MUTATION, AUTHORITY, AUTHORITY_CURRENT, ACTOR,
                     ACTOR_CURRENT, ORGANIZATION));
     private static final Map<Kind, Set<String>> REQUIRED_OUTCOMES = Map.of(
             Kind.BASIC, Set.of(RECEIPT),
             Kind.DIRECT_ROLE, Set.of(RECEIPT, DIRECT_CONSUMPTION),
             Kind.APPROVAL, Set.of(RECEIPT),
-            Kind.ADMINISTRATOR_GOVERNANCE, Set.of());
+            Kind.ADMINISTRATOR_GOVERNANCE, Set.of(GOVERNANCE_RESULT));
 
     private final Kind kind;
     private final String chainId;
@@ -393,8 +393,10 @@ public final class AuthenticatedMapProofBundle {
     }
 
     private boolean verifyGovernance() {
-        RoleCommandResultV1 result = RoleCommandResultV1.decode(
-                facts.get(GOVERNANCE_RESULT).expectedValue());
+        // ADR-071 D2: the governance command's result is an outcome record of its component, keyed by message id.
+        OutcomeFact resultFact = outcomes.get(GOVERNANCE_RESULT);
+        OutcomeRecordV1 resultRecord = resultFact.record();
+        RoleCommandResultV1 result = RoleCommandResultV1.decode(resultRecord.body());
         GovernedMutationRecordV1 mutation = GovernedMutationRecordV1.decode(
                 facts.get(GOVERNANCE_MUTATION).expectedValue());
         AdministratorAuthorityV1 authority = AdministratorAuthorityV1.decode(
@@ -411,12 +413,13 @@ public final class AuthenticatedMapProofBundle {
                 || mutation.status() != GovernedMutationRecordV1.Status.ACTIVATED
                 || result.appliedHeight() != mutation.terminalHeight()
                 || result.appliedHeight() > height
+                || resultRecord.height() != result.appliedHeight()
                 || !authority.authorityId().equals(mutation.authorityId())
                 || authority.revision() != mutation.authorityRevision()
                 || !MessageDigest.isEqual(authority.digest(), mutation.authorityDigest())
                 || mutation.approvals().size() < authority.distinctActorThreshold()
-                || !factKey(GOVERNANCE_RESULT, component,
-                commandResultKey(result.messageId()))
+                || !component.equals(resultFact.source())
+                || !Arrays.equals(resultFact.lookupKey(), result.messageId())
                 || !factKey(GOVERNANCE_MUTATION, component,
                 RoleWorkflowKeys.governedMutation(mutation.mutationId()))
                 || !factKey(AUTHORITY,
@@ -670,11 +673,5 @@ public final class AuthenticatedMapProofBundle {
             throw new IllegalArgumentException(name + " must not be blank");
         }
         return value;
-    }
-
-    /** ADR-071 M4b, temporary until phase 2 proves the result as an outcome record: the former result key. */
-    private static byte[] commandResultKey(byte[] messageId) {
-        return ("r/c/" + java.util.HexFormat.of().formatHex(messageId))
-                .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     }
 }

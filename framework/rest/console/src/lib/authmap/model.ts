@@ -94,17 +94,18 @@ export function assertAuthMapEnvelope(
 
 /**
  * Identity gate for outcome-record routes (ADR-071): receipts and direct
- * consumptions are outcome records of the map, served with their composed
- * proof rather than a state proof key.
+ * consumptions are outcome records of the map, and a role command result is
+ * an outcome record of its owning component (`source`). Each is served with
+ * its composed proof rather than a state proof key.
  */
 export function assertOutcomeEnvelope(
-  envelope: AuthMapEnvelope<unknown>, chainId: string
+  envelope: AuthMapEnvelope<unknown>, chainId: string, source: string = AUTHMAP_STATE_MACHINE_ID
 ): void {
   if (envelope.chainId !== chainId
     || envelope.stateMachineId !== AUTHMAP_STATE_MACHINE_ID
     || envelope.apiVersion !== AUTHMAP_API_VERSION
     || envelope.verificationLevel !== OUTCOME_RECORD
-    || envelope.source !== AUTHMAP_STATE_MACHINE_ID
+    || envelope.source !== source
     || !isHex(envelope.lookupKey) || !envelope.outcomeProof
     || envelope.proofKey !== undefined) {
     throw new Error('Outcome-record response identity does not match the selected chain');

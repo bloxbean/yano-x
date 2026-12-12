@@ -23,6 +23,7 @@ import org.yanoproject.x.roles.RoleAwareApprovalsComponent;
 import org.yanoproject.x.roles.contracts.AdministratorAuthorityV1;
 import org.yanoproject.x.roles.contracts.DirectRolePolicyV1;
 import org.yanoproject.x.roles.contracts.GovernedMutationRecordV1;
+import org.yanoproject.x.roles.contracts.RoleCommandResultV1;
 import org.yanoproject.x.roles.contracts.RolePendingQueriesV1;
 import org.yanoproject.x.roles.contracts.RoleWorkflowIdentifiers;
 import org.yanoproject.x.roles.contracts.RoleWorkflowKeys;
@@ -188,7 +189,8 @@ public final class AuthenticatedMapDomainApi implements DomainApi {
     private DomainApiResponse receipt(String chain, DomainApiRequest request) {
         requireKeys(request, Set.of("message_id"), Set.of("chain"));
         byte[] messageId = exactHex(request.pathParameters().get("message_id"), 32, 32);
-        return outcome(chain, AuthenticatedMapContract.receiptOutcomeKey(messageId), body -> {
+        return outcome(chain, AuthenticatedMapComponent.COMPONENT_ID,
+                AuthenticatedMapContract.receiptOutcomeKey(messageId), body -> {
             AuthenticatedMapContract.Receipt receipt = AuthenticatedMapContract.decodeReceipt(body);
             if (!MessageDigest.isEqual(receipt.messageId(), messageId)) throw corrupt();
             return "{\"type\":\"receipt\",\"messageId\":" + string(hex(messageId))
@@ -205,7 +207,8 @@ public final class AuthenticatedMapDomainApi implements DomainApi {
     private DomainApiResponse directConsumption(String chain, DomainApiRequest request) {
         requireKeys(request, Set.of("statement_digest"), Set.of("chain"));
         byte[] digest = exactHex(request.pathParameters().get("statement_digest"), 32, 32);
-        return outcome(chain, AuthenticatedMapContract.directConsumptionOutcomeKey(digest), body -> {
+        return outcome(chain, AuthenticatedMapComponent.COMPONENT_ID,
+                AuthenticatedMapContract.directConsumptionOutcomeKey(digest), body -> {
             var value = AuthenticatedMapAuthorizationContract.DirectConsumptionV1.decode(body);
             if (!MessageDigest.isEqual(value.statementDigest(), digest)) throw corrupt();
             return "{\"type\":\"direct-consumption\",\"actorId\":"
@@ -220,10 +223,9 @@ public final class AuthenticatedMapDomainApi implements DomainApi {
         });
     }
 
-    /** One outcome record of the map component with its composed proof, rendered by {@code record}. */
-    private DomainApiResponse outcome(String chain, byte[] lookupKey,
+    /** One outcome record of a component of the assembly with its composed proof, rendered by {@code record}. */
+    private DomainApiResponse outcome(String chain, String source, byte[] lookupKey,
                                       java.util.function.Function<byte[], String> record) {
-        String source = AuthenticatedMapComponent.COMPONENT_ID;
         OutcomeProofLookup lookup;
         try {
             lookup = context.queryService().outcomeProof(chain, source, lookupKey, OptionalLong.empty(),
@@ -365,10 +367,16 @@ public final class AuthenticatedMapDomainApi implements DomainApi {
         String component = request.pathParameters().get("component");
         if (!Set.of(DomainActorRegistryComponent.COMPONENT_ID,
                 RoleAwareApprovalsComponent.COMPONENT_ID).contains(component)) throw invalid();
-        exactHex(request.pathParameters().get("message_id"), 32, 32);
-        // ADR-071 M4b: command results are outcome records now, no longer state; this route moves to the
-        // outcome proof in phase 2 (temporary until then).
-        return notFound();
+        byte[] messageId = exactHex(request.pathParameters().get("message_id"), 32, 32);
+        // ADR-071 D2: a role command's result is an outcome record of its component, keyed by the message id.
+        return outcome(chain, component, messageId, body -> {
+            RoleCommandResultV1 value = RoleCommandResultV1.decode(body);
+            if (!MessageDigest.isEqual(value.messageId(), messageId)) throw corrupt();
+            return "{\"type\":\"command-result\",\"commandKind\":"
+                    + value.commandKind() + ",\"subjectId\":" + string(value.subjectId())
+                    + ",\"resultCode\":" + string(value.resultCode().name())
+                    + ",\"appliedHeight\":" + value.appliedHeight() + "}";
+        });
     }
 
     private DomainApiResponse pending(

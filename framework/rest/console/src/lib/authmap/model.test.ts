@@ -128,6 +128,11 @@ describe('authenticated-map envelope identity gates', () => {
     expect(() => assertOutcomeEnvelope(outcome, 'map-chain')).not.toThrow();
     expect(() => assertOutcomeEnvelope({ ...outcome, chainId: 'other' }, 'map-chain')).toThrow();
     expect(() => assertOutcomeEnvelope({ ...outcome, source: 'domain-actors' }, 'map-chain')).toThrow();
+    // A role command result is an outcome record of its owning component.
+    const commandResult = { ...outcome, source: 'role-approvals' };
+    expect(() => assertOutcomeEnvelope(commandResult, 'map-chain', 'role-approvals')).not.toThrow();
+    expect(() => assertOutcomeEnvelope(commandResult, 'map-chain', 'domain-actors')).toThrow();
+    expect(() => assertOutcomeEnvelope(commandResult, 'map-chain')).toThrow();
     expect(() => assertOutcomeEnvelope({ ...outcome, outcomeProof: undefined }, 'map-chain')).toThrow();
     expect(() => assertOutcomeEnvelope({ ...outcome, verificationLevel: 'authenticated-record' },
       'map-chain')).toThrow();
