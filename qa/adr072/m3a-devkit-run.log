@@ -136,3 +136,55 @@ The deployment does not match the sealed gateway. Do not use its vaults; the rea
   FAILED  exit-mode thread mint c37d0e53ff88b59796864da61babf1ddad63775daa074dbd2ebb1cf82301a6d7 spends seed output 1 (3bb850edeb1f5a51063babd8aa3e74eb91d5c51007aa4ffc745d851bce4e5c9a#1)
   FAILED  exit-mode thread mint c37d0e53ff88b59796864da61babf1ddad63775daa074dbd2ebb1cf82301a6d7 places the thread token at the exit-mode validator addr_test1wqu9yxzt6qyn05kk2d2m2kq0qtfm7v0s39h7sv2w4jh9d9c4829hu with NORMAL and nothing else
 The deployment does not match the sealed gateway. Do not use its vaults; the readiness gate keeps them closed. If a seed was spent by another transaction, the gateway needs a new ceremony (nothing was deleted)
+
+==================================================================================================================
+Review round 1 rerun (commits 36c535877 + 90f493602), 2026-12-12T08:05Z. Fresh run directory, fresh distribution,
+same driver and ports; DevKit not reset (its tip was ~292,900, so each fresh node first synced DevKit's L1 history).
+
+== setup, gateway prepare, seal, join x3, start x3: ok
+   seedTx 9092204615f47d4d8d2fefc8ca9d009056be367eab53b2b05dbfcf48a7dd33b2 (4 seed outputs + change)
+   chain fingerprint 4279-43d6-9068-4873-6497-098d-aed3-ef95
+== payments/info before anchor and deploy (D6/D8: no address offered for an unready vault)
+   gateway {"ready": false, "unmet": {<ADA vault>: [NOT_BOOTSTRAPPED, NOT_ANCHORED, THREAD_NOT_PLACED],
+                                     <TOK vault>: [NOT_BOOTSTRAPPED, NOT_ANCHORED, THREAD_NOT_PLACED]}}
+   ADA ready=false address=None depositsEnabled=false;  TOK ready=false address=None depositsEnabled=false
+== anchor (alice), pinned identity
+   the node refused the bootstrap with pinned-seed-missing until its L1 view reached the seed transaction, then
+   bootstrap 4b41cff8928dbe7ae2f6ff574c79bc22124776512c2adf677f41c972ed6a24fa
+== gateway deploy (alice): 9 transactions, each persisted, broadcast and confirmed
+   exit-mode-thread  511e4ee5101d47254f5d5083977fcfc3e03b34eb42c54604735723e6477d6093
+   shards-0          1ad363c3f13a7aba8640aa9d3f375cdca702c410fc2ba8a7de1c67edef28f087
+   shards-1          27d2eea5f6ab385126b3b3ac68c66c73805380243ac78d497fa2e0328ba20f88
+   reference-vault-0 f236a9b8060ee789b10e333c1bcabdcd15750142758466a73b68541b13021e7b
+   reference-shard-0 cbc985c0d257b39e96d74f3ce1ed2c69ecf215fd16f07faef2f0e19618082fc2
+   reference-vault-1 f6cff5e8e2a798004a16e8173127429983f4e72f6c441cc552c2379a8756f7a9
+   reference-shard-1 6f510b18ce0b78f981a0871bffbfafb7474b848537dec356d4dbc07df13e9ec9
+   floor-0           4957123184bff3113928337b3c03a8525c78786912345d67f06a28a263538005
+   floor-1           01b03ab7c9dd3162fa1be369e46978764865a6d55800897dd750056bc7ebf922
+== gateway deploy again (A3): "Every step of paydemo/pay's gateway is done on L1; nothing is paid";
+   no funding, no confirmation, deploy record identical to the first
+== gateway verify x3: 16 ok findings on each node, no FAILED, no note. New findings:
+   ok  anchor bootstrap 4b41cff8…'s datum names chain pay and its sealed 3 members with threshold 2   (A9)
+   ok  vault 0 floor top-up 49571231… pays the continuation floor with the top-up datum              (A7)
+   ok  vault 1 floor top-up 01b03ab7… pays the continuation floor with the top-up datum              (A7)
+   then "Every vault is ready on this node's ledger" (gateway.ready == true) on alice, bob and carol;
+   each node stored exactly the 4 checked canonical keys (A8):
+   vaults.0.script-ref f236a9b8…#0, vaults.0.shard-script-ref cbc985c0…#0,
+   vaults.1.script-ref f6cff5e8…#0, vaults.1.shard-script-ref 6f510b18…#0
+   Observation: the leader's first co-sign round after the bootstrap (app block 1) failed its local
+   validation once (TransactionValidationException) and the leader started no further round, so the
+   ledger stayed NOT_ANCHORED at height 6. Restarting alice started the round for blocks 1..6 at once
+   (3fee685c6477088ecc3d2d24669ada296e3e482421c2b29387f20dc375f04cc5), anchored height 6, and every
+   verify then passed. This is in the node's anchor service, outside this change.
+== payments/info after verify (bob)
+   gateway {"ready": true, "unmet": {}}
+   ADA ready=true addr_test1wzr7t7qc39t37nnas0tyvvze6awmnt7h88sq0dmzcpzzeac60hzze depositsEnabled=true
+   TOK ready=true addr_test1wqh09g527uql4s5ns8suxm93yjkjaxww5hy4ssc2wt0nxdcj5ktkw depositsEnabled=true
+== restart x3, then status: every node up (bob and carol took ~15 min each under a heavily loaded host)
+   chain pay height 7, members agree, members 3, 2 signatures; Cardano: devkit up to date on all three
+   payments/info on 7671, 7672, 7673: gateway.ready true, ADA and TOK ready (the gate survives the restart)
+   anchor: lastAnchoredHeight 6 and stableAnchoredHeight 6 survive; status's "waiting for the first anchor"
+   reads the in-memory anchor counters, which a restart clears.
+   Observation (same as above): the round for block 7 began while bob was restarting, timed out at 2/3,
+   retried with the responsive pair, failed local validation once, and the leader started no further round.
+== stop x3
