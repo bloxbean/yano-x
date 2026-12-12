@@ -1,6 +1,7 @@
 package org.yanoproject.x.client;
 
 import org.yanoproject.x.composite.contracts.CompositeCommitmentV1;
+import org.yanoproject.x.roles.contracts.ActorGovernanceCommandV1;
 import org.yanoproject.x.roles.contracts.AdministratorAuthorityV1;
 import org.yanoproject.x.roles.contracts.ActorRecordV1;
 import org.yanoproject.x.roles.contracts.ActorStatementV1;
@@ -392,6 +393,16 @@ public final class AuthenticatedMapProofBundle {
         return true;
     }
 
+    /**
+     * The command digest of the ACTIVATE command for {@code mutationId}. Components decode governance commands
+     * canonically, and an ACTIVATE carries only the mutation id, so its bytes, and their digest, identify the
+     * activation of that mutation; a result binds to it through {@link RoleCommandResultV1#commandDigest()}.
+     */
+    static byte[] activationDigest(String mutationId) {
+        return RoleCommandResultV1.commandDigest(new ActorGovernanceCommandV1(
+                ActorGovernanceCommandV1.Operation.ACTIVATE, mutationId, new byte[0], List.of()).encode());
+    }
+
     private boolean verifyGovernance() {
         // ADR-071 D2: the governance command's result is an outcome record of its component, keyed by message id.
         OutcomeFact resultFact = outcomes.get(GOVERNANCE_RESULT);
@@ -420,6 +431,7 @@ public final class AuthenticatedMapProofBundle {
                 || mutation.approvals().size() < authority.distinctActorThreshold()
                 || !component.equals(resultFact.source())
                 || !Arrays.equals(resultFact.lookupKey(), result.messageId())
+                || !MessageDigest.isEqual(result.commandDigest(), activationDigest(mutation.mutationId()))
                 || !factKey(GOVERNANCE_MUTATION, component,
                 RoleWorkflowKeys.governedMutation(mutation.mutationId()))
                 || !factKey(AUTHORITY,
