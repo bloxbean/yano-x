@@ -733,6 +733,11 @@ class ScriptAnchorProfileTest {
         assertThat(ScriptAnchorService.validationRejection(new TransactionValidationException(List.of(
                 new VetoableEvent.Rejection("CollectErrors", "BadTranslation " + overlong + " for PlutusV3"))))
         ).isEqualTo("CollectErrors[?]");
+
+        String many = "UTXOS.CollectErrors: " + "NoCostModel PlutusV3; ".repeat(10_000) + "NoRedeemer spending[0]";
+        assertThat(ScriptAnchorService.validationRejection(new TransactionValidationException(List.of(
+                new VetoableEvent.Rejection("CollectErrors", many))))
+        ).isEqualTo("CollectErrors[NoCostModel|NoCostModel|NoCostModel|+9998]");
     }
 
     /** Pins the leader's wall clock to the bootstrap datum (the age trigger stays false) and its round clock. */

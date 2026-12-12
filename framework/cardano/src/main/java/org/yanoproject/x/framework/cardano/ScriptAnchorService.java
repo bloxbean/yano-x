@@ -1243,28 +1243,46 @@ final class ScriptAnchorService {
     }
 
     /**
-     * The constructors a {@code CollectErrors} rejection collected, as {@code [A|B|+N]}: its detail is a
+     * The constructors a {@code CollectErrors} rejection collected, as {@code [A|B|C|+N]}: its detail is a
      * {@code "; "}-separated list whose entries start with a constructor ({@code BadTranslation} names the inner one
-     * next). At most three, each a constructor-shaped name of up to 48 characters, anything else {@code ?}.
+     * next). At most three per collecting rule (so at most nine in a summary of three rules), each a
+     * constructor-shaped name of up to 48 characters, anything else {@code ?}. The detail is scanned by index, and
+     * only the first 128 characters of a shown entry are copied.
      */
     private static String collectedNames(Object message) {
         String detail = String.valueOf(message);
+        int start = 0;
         int colon = detail.indexOf(": ");
-        if (colon > 0 && detail.substring(0, colon).endsWith("." + COLLECT_ERRORS))
-            detail = detail.substring(colon + 2);
-        String[] entries = detail.split("; ");
+        if (colon > 0 && detail.startsWith("." + COLLECT_ERRORS, colon - COLLECT_ERRORS.length() - 1))
+            start = colon + 2;
         StringBuilder out = new StringBuilder("[");
-        for (int i = 0; i < entries.length; i++) {
-            if (i == 3) {
-                out.append("|+").append(entries.length - i);
-                break;
+        int shown = 0;
+        int omitted = 0;
+        while (true) {
+            int end = detail.indexOf("; ", start);
+            int stop = end < 0 ? detail.length() : end;
+            if (shown < 3) {
+                String entry = detail.substring(start, Math.min(stop, start + 128)).trim();
+                int space = entry.indexOf(' ');
+                String name = space < 0 ? entry : entry.substring(0, space);
+                if (name.equals("BadTranslation") && space >= 0) {
+                    String rest = entry.substring(space + 1);
+                    int next = rest.indexOf(' ');
+                    name = next < 0 ? rest : rest.substring(0, next);
+                }
+                if (shown > 0)
+                    out.append('|');
+                out.append(CONSTRUCTOR_NAME.matcher(name).matches() ? name : "?");
+                shown++;
+            } else {
+                omitted++;
             }
-            String[] tokens = entries[i].trim().split(" ");
-            String name = tokens[0].equals("BadTranslation") && tokens.length > 1 ? tokens[1] : tokens[0];
-            if (i > 0)
-                out.append('|');
-            out.append(CONSTRUCTOR_NAME.matcher(name).matches() ? name : "?");
+            if (end < 0)
+                break;
+            start = end + 2;
         }
+        if (omitted > 0)
+            out.append("|+").append(omitted);
         return out.append(']').toString();
     }
 
