@@ -191,6 +191,8 @@ message says what happened:
   Planned steps are shown as *planned, not committed*.
 - **Refused by admission rule**: a rule refused a step, so nothing from the
   cascade committed. The outcome names the rule, its deny code and the step.
+- **Not routed**: the message is on a topic its component owns, so it went to
+  that component directly. No binding ran and there is no binding receipt.
 
 A message ID finalizes once, so every message of a rehearsal block runs in that
 block and a report that repeats an ID is refused. Only repeats within one block

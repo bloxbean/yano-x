@@ -68,13 +68,19 @@ final class BindingDryRun {
     }
 
     /**
-     * JSON-ready rehearsal output, with canonical receipt bytes and decoded diagnostic fields.
-     * {@code dispositions} is report-only metadata aligned with fixture message order; every fixture message is
-     * {@code executed}: message ids are unique in a block and finalize once (ADR-071 D5), so a fixture repeating
-     * one is refused. It is never part of the legacy standard output.
+     * JSON-ready rehearsal output, with canonical receipt bytes and decoded diagnostic fields. {@code receipts}
+     * holds one entry, with its {@code messageIdHex}, per fixture message the bindings workflow routed.
+     * {@code dispositions} is report-only metadata aligned with fixture message order: {@code executed} for a
+     * message with a binding receipt, or {@code not-routed} for a message on a topic a component owns directly
+     * (ADR-066 D8), which reaches that component without a cascade and has no binding receipt. Message ids are
+     * unique in a block and finalize once (ADR-071 D5), so a fixture repeating one is refused. Dispositions are
+     * never part of the legacy standard output.
      */
     record Result(String assurance, List<Map<String, Object>> receipts, List<Map<String, Object>> effects,
                   List<Entry> stateChanges, List<Entry> postState, List<String> dispositions) { }
+
+    static final String EXECUTED = "executed";
+    static final String NOT_ROUTED = "not-routed";
 
     static Result execute(AppStateMachine machine, BindingCatalogSession.ContextInput context, Fixture fixture) {
         AppChainConsensusProfile consensus = context.consensusProfile();
@@ -105,7 +111,6 @@ final class BindingDryRun {
                 throw new IllegalArgumentException("fixture message ids must be unique");
             }
         }
-        List<String> dispositions = java.util.Collections.nCopies(messages.size(), "executed");
         String member = context.membership().members().getFirst();
         machine.init(state, new AppChainInfo(context.chainId(), member, context.membership().members().size()));
         for (AppMessage message : messages) {
@@ -145,12 +150,15 @@ final class BindingDryRun {
             }
         }
         List<Map<String, Object>> receipts = new ArrayList<>();
+        List<String> dispositions = new ArrayList<>();
         for (AppMessage message : messages) {
             byte[] encoded = emitted.get(HexFormat.of().formatHex(message.getMessageId()));
             if (encoded == null) {
-                throw new IllegalArgumentException("fixture message produced no binding receipt: "
-                        + HexFormat.of().formatHex(message.getMessageId()));
+                // An owned-topic message reaches its component directly: no cascade, so no binding receipt.
+                dispositions.add(NOT_ROUTED);
+                continue;
             }
+            dispositions.add(EXECUTED);
             // Refuse to present malformed plugin output as a binding receipt.
             BindingReceiptV1 decoded = BindingReceiptV1.decode(encoded);
             Map<String, Object> entry = new LinkedHashMap<>();

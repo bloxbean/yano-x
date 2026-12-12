@@ -79,7 +79,10 @@ A fresh catalog machine is constructed for each invocation.
 The continuation identity checks canonical IR, explicit chain/context, and the
 catalog-created capability manifest; a changed profile/context is rejected.
 A message ID finalizes once on a chain, so a fixture listing one twice is refused;
-IDs are not compared across continued fixtures.
+IDs are not compared across continued fixtures. A message on a topic a component
+owns reaches that component directly and has no binding receipt: dry-run lists
+receipts only for routed messages, and an editor report marks the message
+`not-routed`.
 
 These artifacts are editable, **unverified rehearsal inputs**, not authenticated
 node exports or backups. Their identity detects accidental mixing, not tampering.

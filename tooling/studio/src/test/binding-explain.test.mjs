@@ -101,6 +101,16 @@ test('continuation candidates require both the preceding height and state digest
   assert.equal(missing.complete,false);
 });
 
+test('a message on an owned topic is explained as not routed, with no steps or receipt',()=>{
+  const codes=report('cascade-report.json').receiptCodes;
+  const view=explainMessage({messageIndex:1,messageIdHex:'22'.repeat(32),topic:'vault.deposits',
+    disposition:'not-routed',receipt:null},{receiptCodes:codes});
+  assert.equal(view.outcome,'not-routed');
+  assert.match(view.headline,/Not routed to the bindings workflow/);
+  assert.deepEqual(view.steps,[]);
+  assert.equal(view.code,null);
+});
+
 test('a continued block explains each of its messages as executed in that block',()=>{
   const continuation=importReport(fixture('report-dry-run-continuation.json'));
   const views=[0,1].map(index=>explain(continuation,index));

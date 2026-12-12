@@ -117,6 +117,14 @@ function ruleView(step) {
  * @returns {object} frozen view model; labels are plain text for textual rendering
  */
 export function explainMessage(message, {receiptCodes, effects = [], draft = null}) {
+  if (message.disposition === 'not-routed') {
+    // ADR-066 D8: an owned-topic message reaches its component directly; no cascade ran and no receipt exists.
+    return Object.freeze({messageIndex: message.messageIndex, messageIdHex: message.messageIdHex, topic: message.topic,
+      disposition: message.disposition, outcome: 'not-routed', headline: 'Not routed to the bindings workflow: the '
+        + 'topic is owned by its component, which received the message directly. No binding ran and there is no '
+        + 'binding receipt.', height: null, code: null, truncated: false, notes: Object.freeze([]),
+      steps: Object.freeze([]), notVisited: Object.freeze([])});
+  }
   const receipt = message.receipt;
   const accepted = receipt.status === 'ACCEPTED';
   const info = accepted ? null : codeInfo(receipt.code, receiptCodes);

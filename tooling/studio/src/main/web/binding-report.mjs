@@ -20,8 +20,9 @@ export const REPORT_LIMITS = Object.freeze({maxBytes: 16 * 1024 * 1024, maxMessa
 const SHA256 = /^[0-9a-f]{64}$/;
 const HEX = /^(?:[0-9a-f]{2})*$/;
 const ROLES = ['document', 'context', 'fixture', 'priorResult'];
-// A message id finalizes once (ADR-071 D5), so every fixture message executes in the reported block.
-const DISPOSITIONS = ['executed'];
+// A message id finalizes once (ADR-071 D5), so every fixture message executes in the reported block. A message on
+// a topic its component owns (ADR-066 D8) reaches that component directly: it is not routed and has no receipt.
+const DISPOSITIONS = ['executed', 'not-routed'];
 const DOCUMENT_FORMATS = ['yaml', 'ir-hex'];
 // Diagnostics may name invalid authored keys; Java allows long names, so bound generously and display truncated.
 const NAME_BOUND = 65_536;
@@ -109,14 +110,19 @@ function rehearsal(value) {
     expectObject(message, m, ['messageIndex', 'messageIdHex', 'topic', 'disposition', 'receiptHex', 'receipt']);
     const disposition = expectString(message.disposition, `${m}.disposition`, 32);
     if (!DISPOSITIONS.includes(disposition)) throw new JsonInputError('CONTRACT_FORMAT', `${m}.disposition is unknown`, {path: m});
-    const decoded = decodeBindingReceipt(hexToBytes(expectString(message.receiptHex, `${m}.receiptHex`, 32_768, HEX)));
-    const differences = receiptViewDifferences(decoded, message.receipt);
+    const messageIdHex = expectString(message.messageIdHex, `${m}.messageIdHex`, 64, SHA256);
+    const routed = disposition === 'executed';
+    if (!routed && (message.receiptHex !== null || message.receipt !== null)) {
+      throw new JsonInputError('REPORT_CONTRADICTION', `${m}: a message that is not routed has no receipt`, {path: m});
+    }
+    const decoded = routed
+      ? decodeBindingReceipt(hexToBytes(expectString(message.receiptHex, `${m}.receiptHex`, 32_768, HEX))) : null;
+    const differences = routed ? receiptViewDifferences(decoded, message.receipt) : [];
     if (differences.length) {
       throw new JsonInputError('REPORT_CONTRADICTION',
         `${m}: receipt bytes and decoded view disagree (${differences.slice(0, 4).join(', ')})`, {path: m});
     }
-    const messageIdHex = expectString(message.messageIdHex, `${m}.messageIdHex`, 64, SHA256);
-    if (decoded.sourceMessageIdHex !== messageIdHex) {
+    if (routed && decoded.sourceMessageIdHex !== messageIdHex) {
       throw new JsonInputError('REPORT_CONTRADICTION', `${m}: receipt is for a different source message`, {path: m});
     }
     if (expectSmallInteger(message.messageIndex, `${m}.messageIndex`, 0, 4095) !== index) {
@@ -126,7 +132,7 @@ function rehearsal(value) {
     if (seen.has(messageIdHex)) {
       throw new JsonInputError('REPORT_CONTRADICTION', `${m}: message id repeats an earlier message`, {path: m});
     }
-    if (decoded.height !== height) {
+    if (routed && decoded.height !== height) {
       throw new JsonInputError('REPORT_CONTRADICTION', `${m}: an executed receipt must be at the block height`, {path: m});
     }
     seen.add(messageIdHex);

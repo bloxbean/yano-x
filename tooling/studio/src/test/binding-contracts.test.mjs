@@ -217,6 +217,15 @@ test('cheap report contradictions are rejected and messages come from Studio, no
     {code:'CONTRACT_FORMAT'});
   assert.throws(()=>importReport(mutate(value=>{messages(value)[0].disposition='replay-existing-receipt';})),
     {code:'CONTRACT_FORMAT'});
+  // ADR-066 D8: a message on a topic its component owns is not routed and carries no receipt.
+  const notRouted=importReport(mutate(value=>{Object.assign(messages(value)[1],
+    {disposition:'not-routed',receiptHex:null,receipt:null});}));
+  assert.equal(notRouted.result.rehearsal.messages[1].disposition,'not-routed');
+  assert.equal(notRouted.result.rehearsal.messages[1].receipt,null);
+  assert.throws(()=>importReport(mutate(value=>{messages(value)[1].disposition='not-routed';})),
+    {code:'REPORT_CONTRADICTION'});
+  assert.throws(()=>importReport(mutate(value=>{Object.assign(messages(value)[1],{receiptHex:null,receipt:null});})),
+    {code:'CONTRACT_TYPE'});
   assert.throws(()=>importReport(mutate(value=>{value.documentFormat='json';})),{code:'CONTRACT_FORMAT'});
   assert.throws(()=>importReport(new Uint8Array(16*1024*1024+1)),{code:'REPORT_TOO_LARGE'});
   const failed=fixture('report-validate-failed.json').toString('utf8');
