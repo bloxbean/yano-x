@@ -159,6 +159,37 @@ class GatewayCommandTest {
                 .doesNotContain("/api/v1");
     }
 
+    @Test
+    void theL1AdapterTellsAppliedFromPhaseTwoFailedAndFindsTheSpendOfASeedInTheAddressHistory() {
+        // Codex 13: Blockfrost reports valid_contract false and Yaci Store invalid true for a failed-script
+        // transaction; Codex 6/10: the spend of a seed is found through the holding address's history, past one page.
+        var adapter = new org.yanoproject.x.appchain.gateway.BlockfrostL1("http://127.0.0.1:"
+                + server.getAddress().getPort() + "/api/v1/");
+        String applied = "a1".repeat(32);
+        String failedBlockfrost = "a2".repeat(32);
+        String failedStore = "a3".repeat(32);
+        for (String hash : List.of(applied, failedBlockfrost, failedStore)) {
+            l1.transaction(hash, 10, List.of("addr_out", "addr_in"), List.of(2_000_000L, 1_000_000L));
+        }
+        l1.transactions.get(failedBlockfrost).put("valid_contract", false);
+        l1.transactions.get(failedStore).put("invalid", true);
+        assertThat(adapter.transaction(applied).orElseThrow().valid()).isTrue();
+        assertThat(adapter.transaction(failedBlockfrost).orElseThrow().valid()).isFalse();
+        assertThat(adapter.transaction(failedStore).orElseThrow().valid()).isFalse();
+        assertThat(adapter.transaction("a4".repeat(32))).isEmpty();
+
+        List<String> hashes = new ArrayList<>();
+        for (int i = 0; i < 150; i++) hashes.add(String.format("%064x", i + 1));
+        hashes.set(120, applied);
+        hashes.set(110, failedStore);
+        l1.history.put("addr_in", hashes);
+        assertThat(adapter.history("addr_in")).hasSize(150).containsSubsequence(failedStore, applied);
+        assertThat(adapter.history("addr_unknown")).isEmpty();
+        // The failed-script transaction lists the seed among its inputs too; only the applied one spent it.
+        assertThat(adapter.spender("f0".repeat(32) + "#0", "addr_in")).get()
+                .extracting(org.yanoproject.x.appchain.gateway.GatewayL1.Transaction::hash).isEqualTo(applied);
+    }
+
     // ------------------------------------------------------------------ fixture
 
     private Path draft(String app, String network) throws IOException {
@@ -201,6 +232,7 @@ class GatewayCommandTest {
         final Map<String, ObjectNode> transactions = new ConcurrentHashMap<>();
         final Map<String, ObjectNode> transactionUtxos = new ConcurrentHashMap<>();
         final List<String> submitted = new ArrayList<>();
+        final Map<String, List<String>> history = new ConcurrentHashMap<>();
 
         void utxo(String address, String txHash, int index, long lovelace) {
             ObjectNode utxo = JSON.createObjectNode().put("address", address).put("tx_hash", txHash)
@@ -241,6 +273,18 @@ class GatewayCommandTest {
                 if (parts.length == 3 && "utxos".equals(parts[2])) return transactionUtxos.containsKey(parts[1])
                         ? transactionUtxos.get(parts[1]).toString() : null;
                 return null;
+            }
+            if (path.startsWith("addresses/") && path.endsWith("/transactions")) {
+                String address = path.substring("addresses/".length(), path.length() - "/transactions".length());
+                if (!history.containsKey(address)) return null;
+                int page = Integer.parseInt(query.replaceAll(".*page=(\\d+).*", "$1"));
+                int count = Integer.parseInt(query.replaceAll(".*count=(\\d+).*", "$1"));
+                List<String> all = history.get(address);
+                ArrayNode rows = JSON.createArrayNode();
+                for (int i = (page - 1) * count; i < Math.min(all.size(), page * count); i++) {
+                    rows.addObject().put("tx_hash", all.get(i)).put("block_height", i);
+                }
+                return rows.toString();
             }
             if (path.startsWith("addresses/") && path.endsWith("/utxos")) {
                 String address = path.substring("addresses/".length(), path.length() - "/utxos".length());

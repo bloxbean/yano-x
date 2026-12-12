@@ -47,6 +47,8 @@ public final class StepRunner {
     public static final String PERSISTED = "persisted";
     public static final String BROADCAST = "broadcast";
     public static final String CONFIRMED = "confirmed";
+    /** A listener event: the transaction was included with failed scripts (phase 2). */
+    public static final String FAILED = "failed";
 
     private final GatewayL1 l1;
     private final Journal journal;
@@ -71,8 +73,7 @@ public final class StepRunner {
      */
     public boolean finished(Step step) {
         Optional<Journal.Entry> recorded = journal.get(step.name());
-        if (recorded.isPresent() && CONFIRMED.equals(recorded.get().state())
-                && l1.transaction(recorded.get().txHash()).isPresent()) {
+        if (recorded.isPresent() && CONFIRMED.equals(recorded.get().state()) && applied(recorded.get().txHash())) {
             return true;
         }
         return step.done().get().isPresent();
@@ -83,8 +84,7 @@ public final class StepRunner {
         Optional<Journal.Entry> recorded = journal.get(step.name());
         // A confirmed entry whose transaction is on L1 names the step's own transaction, which a later holder of its
         // outputs (a settlement that moved them) does not replace.
-        if (recorded.isPresent() && CONFIRMED.equals(recorded.get().state())
-                && l1.transaction(recorded.get().txHash()).isPresent()) {
+        if (recorded.isPresent() && CONFIRMED.equals(recorded.get().state()) && applied(recorded.get().txHash())) {
             listener.on(step.name(), "done", recorded.get().txHash());
             return awaitStable(step.name(), recorded.get().txHash());
         }
@@ -92,10 +92,10 @@ public final class StepRunner {
         if (done.isPresent()) {
             String hash = done.get();
             if (recorded.isEmpty() || !recorded.get().txHash().equals(hash) || !CONFIRMED.equals(recorded.get().state())) {
-                journal.put(new Journal.Entry(step.name(), hash, recorded.filter(e -> e.txHash().equals(hash))
-                        .map(Journal.Entry::cbor).orElse(null), recorded.map(Journal.Entry::ttl).orElse(-1L),
-                        recorded.map(Journal.Entry::inputs).orElse(List.of()), CONFIRMED,
-                        recorded.map(Journal.Entry::replaced).orElse(List.of())));
+                List<String> replaced = new ArrayList<>(recorded.map(Journal.Entry::replaced).orElse(List.of()));
+                if (recorded.isPresent() && !recorded.get().txHash().equals(hash)) replaced.add(recorded.get().txHash());
+                journal.put(recorded.filter(e -> e.txHash().equals(hash)).map(e -> e.withState(CONFIRMED))
+                        .orElseGet(() -> recovered(step.name(), hash, replaced)));
             }
             listener.on(step.name(), "done", hash);
             return awaitStable(step.name(), hash);
@@ -124,6 +124,19 @@ public final class StepRunner {
                 listener.on(step.name(), PERSISTED, entry.txHash());
             }
             Optional<GatewayL1.Transaction> onChain = l1.transaction(entry.txHash());
+            if (onChain.isPresent() && !onChain.get().valid()) {
+                // Included with failed scripts (phase 2): L1 took only the collateral, so the step's inputs, a seed
+                // included, are unspent. The step is built again; its conflict check and evaluation decide.
+                listener.on(step.name(), FAILED, entry.txHash());
+                replaced.add(entry.txHash());
+                done = step.done().get();
+                if (done.isPresent()) {
+                    journal.put(recovered(step.name(), done.get(), replaced));
+                    return awaitStable(step.name(), done.get());
+                }
+                entry = null;
+                continue;
+            }
             if (onChain.isPresent()) {
                 if (!CONFIRMED.equals(entry.state())) journal.put(entry.withState(BROADCAST));
                 return awaitStable(step.name(), entry.txHash());
@@ -134,8 +147,7 @@ public final class StepRunner {
                 // The step may have been done by the expired transaction's twin, or its inputs taken.
                 done = step.done().get();
                 if (done.isPresent()) {
-                    journal.put(new Journal.Entry(step.name(), done.get(), null, -1, entry.inputs(), CONFIRMED,
-                            replaced));
+                    journal.put(recovered(step.name(), done.get(), replaced));
                     return awaitStable(step.name(), done.get());
                 }
                 entry = null;
@@ -181,6 +193,10 @@ public final class StepRunner {
         long deadline = System.currentTimeMillis() + timeoutMillis;
         while (true) {
             Optional<GatewayL1.Transaction> tx = l1.transaction(hash);
+            if (tx.isPresent() && !tx.get().valid()) {
+                throw new StepRefused(step + ": transaction " + hash + " failed its scripts on L1 (phase 2); only its"
+                        + " collateral was taken. Run the command again to build a replacement");
+            }
             if (tx.isPresent() && l1.tip().height() - tx.get().blockHeight() >= depth) {
                 Journal.Entry entry = journal.get(step).orElse(null);
                 if (entry != null && !CONFIRMED.equals(entry.state())) journal.put(entry.withState(CONFIRMED));
@@ -193,6 +209,20 @@ public final class StepRunner {
             }
             sleep();
         }
+    }
+
+    /**
+     * The entry for a transaction found on L1 rather than built here: its inputs come from L1, it has no bytes or TTL
+     * of its own, and {@code replaced} keeps the hashes this journal tried before.
+     */
+    private Journal.Entry recovered(String step, String hash, List<String> replaced) {
+        List<String> inputs = l1.transaction(hash).map(GatewayL1.Transaction::inputs).orElse(List.of());
+        return new Journal.Entry(step, hash, null, -1, inputs, CONFIRMED, List.copyOf(replaced));
+    }
+
+    /** Whether L1 applied the transaction: included, with its scripts passing. */
+    private boolean applied(String hash) {
+        return l1.transaction(hash).map(GatewayL1.Transaction::valid).orElse(false);
     }
 
     private void sleep() {

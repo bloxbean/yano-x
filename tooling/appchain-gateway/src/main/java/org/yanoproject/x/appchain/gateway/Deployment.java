@@ -116,9 +116,7 @@ public final class Deployment {
         if (l1.unspent(anchorWallet).stream().anyMatch(output -> output.outpoint().equals(d.anchorSeed()))) {
             return Optional.empty();
         }
-        String address = com.bloxbean.cardano.client.address.AddressProvider.getEntAddress(
-                com.bloxbean.cardano.client.address.Credential.fromScript(d.anchor().scriptHash()), network)
-                .getAddress();
+        String address = anchorAddress(d, network);
         String unit = HEX.formatHex(d.anchor().threadPolicyId()) + HEX.formatHex(d.anchor().threadAssetName());
         if (l1.unspent(address).stream().anyMatch(output -> output.amounts().containsKey(unit))) {
             return Optional.empty();
@@ -182,7 +180,8 @@ public final class Deployment {
     public static StepRunner.Step exitThread(GatewayL1 l1, BackendService backend, TxBuilder builder,
                                              Wallets.Wallet deployer, GatewayDerivation.Derived d) {
         String unit = HEX.formatHex(d.exitPolicyId()) + HEX.formatHex(d.exitThreadTokenName());
-        return new StepRunner.Step("exit-mode-thread", () -> holder(l1, d.exitAddress(), unit),
+        return new StepRunner.Step("exit-mode-thread", () -> minted(l1, deployer.address(), d.exitSeed(),
+                d.exitAddress(), unit),
                 () -> seedGone(l1, deployer, d.exitSeed(), "exit-mode thread"), () -> {
                     PlutusV3Script policy = Wallets.plutus(d.programs().exitPolicy());
                     requireHash(policy, d.exitPolicyId(), "exit-mode thread policy");
@@ -200,8 +199,8 @@ public final class Deployment {
                                          Wallets.Wallet deployer, GatewayDerivation.Derived d, int v) {
         GatewayDerivation.Vault vault = d.vaults().get(v);
         String policyId = HEX.formatHex(vault.shardScriptHash());
-        return new StepRunner.Step("shards-" + v, () -> holder(l1, vault.shardAddress(),
-                policyId + HEX.formatHex(vault.shardTokenNames().getFirst())),
+        return new StepRunner.Step("shards-" + v, () -> minted(l1, deployer.address(), vault.shardSeed(),
+                vault.shardAddress(), policyId + HEX.formatHex(vault.shardTokenNames().getFirst())),
                 () -> seedGone(l1, deployer, vault.shardSeed(), "vault " + v + "'s shard set"), () -> {
                     PlutusV3Script policy = Wallets.plutus(d.programs().vaults().get(v).shard());
                     requireHash(policy, vault.shardScriptHash(), "vault " + v + "'s shard script");
@@ -301,6 +300,64 @@ public final class Deployment {
     static Optional<GatewayL1.Output> referenceOutput(GatewayL1 l1, String unspendable, String scriptHash) {
         return l1.unspent(unspendable).stream().filter(output -> scriptHash.equals(output.referenceScriptHash()))
                 .findFirst();
+    }
+
+    /**
+     * D9: the mint of a seeded role is the applied transaction that spent the role's seed (held at {@code wallet}) and
+     * put {@code unit} at {@code address}. That spend is immutable, so later moves of the role's outputs (a settlement,
+     * a shard update) never replace it. Where the provider shows no such spend (no address history), the current
+     * holder is the answer only while it is the mint itself, which spends the seed.
+     */
+    static Optional<String> minted(GatewayL1 l1, String wallet, String seed, String address, String unit) {
+        Optional<GatewayL1.Transaction> spend;
+        try {
+            spend = l1.spender(seed, wallet);
+        } catch (IllegalStateException noHistory) {
+            spend = Optional.empty();
+        }
+        if (spend.isPresent()) {
+            return spend.filter(tx -> tx.outputs().stream().anyMatch(output -> address.equals(output.address())
+                    && output.amounts().containsKey(unit))).map(GatewayL1.Transaction::hash);
+        }
+        return holder(l1, address, unit).filter(hash -> l1.transaction(hash)
+                .map(tx -> tx.valid() && tx.inputs().contains(seed)).orElse(false));
+    }
+
+    /**
+     * Codex 10, D5 step 7: the anchor bootstrap is the applied spend of seed output 0 from the anchor wallet that put
+     * the pinned thread at the derived anchor address. Empty until it is on L1.
+     */
+    public static Optional<String> anchorBootstrap(GatewayL1 l1, String anchorWallet, Network network,
+                                                   GatewayDerivation.Derived d) {
+        return minted(l1, anchorWallet, d.anchorSeed(), anchorAddress(d, network),
+                HEX.formatHex(d.anchor().threadPolicyId()) + HEX.formatHex(d.anchor().threadAssetName()));
+    }
+
+    /**
+     * Whether {@code hash} is the anchor bootstrap: applied, spending seed output 0 and placing the pinned thread at
+     * the derived anchor address. Empty when it is; otherwise what differs.
+     */
+    public static Optional<String> notAnchorBootstrap(GatewayL1 l1, String hash, Network network,
+                                                      GatewayDerivation.Derived d) {
+        Optional<GatewayL1.Transaction> tx = l1.transaction(hash);
+        if (tx.isEmpty()) return Optional.of("transaction " + hash + " is not on L1");
+        if (!tx.get().valid()) return Optional.of("transaction " + hash + " failed its scripts on L1 (phase 2)");
+        if (!tx.get().inputs().contains(d.anchorSeed())) {
+            return Optional.of("transaction " + hash + " does not spend seed output 0 (" + d.anchorSeed() + ")");
+        }
+        String address = anchorAddress(d, network);
+        String unit = HEX.formatHex(d.anchor().threadPolicyId()) + HEX.formatHex(d.anchor().threadAssetName());
+        if (tx.get().outputs().stream().noneMatch(output -> address.equals(output.address())
+                && output.amounts().containsKey(unit))) {
+            return Optional.of("transaction " + hash + " does not place the pinned anchor thread at " + address);
+        }
+        return Optional.empty();
+    }
+
+    private static String anchorAddress(GatewayDerivation.Derived d, Network network) {
+        return com.bloxbean.cardano.client.address.AddressProvider.getEntAddress(
+                com.bloxbean.cardano.client.address.Credential.fromScript(d.anchor().scriptHash()), network)
+                .getAddress();
     }
 
     private static Optional<String> holder(GatewayL1 l1, String address, String unit) {

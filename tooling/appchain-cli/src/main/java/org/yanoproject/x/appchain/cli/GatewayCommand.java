@@ -39,7 +39,7 @@ import java.util.Set;
  */
 final class GatewayCommand {
     static final String USAGE = "yano.sh appchain gateway prepare <app>.draft.yaml [--chain <id>] [--l1 <url>] [--yes]"
-            + " | deploy [<app>] [--chain <id>] [--l1 <url>] [--output <dir>] [--yes]"
+            + " | deploy [<app>] [--chain <id>] [--l1 <url>] [--output <dir>] [--anchor-bootstrap <tx>] [--yes]"
             + " | verify <app>.<chain>.gateway.json [--l1 <url>] [--timeout <seconds>]  [--node-dir <dir>]";
     static final String DEPLOYER_KEY = "gateway.key";
     static final String ANCHOR_KEY = "anchor.key";
@@ -69,7 +69,7 @@ final class GatewayCommand {
     int run(String[] arguments) throws IOException {
         if (arguments.length == 0) throw CliException.usage(USAGE);
         String[] rest = java.util.Arrays.copyOfRange(arguments, 1, arguments.length);
-        Args args = new Args(rest, Set.of("chain", "node-dir", "l1", "output", "timeout"), Set.of("yes"));
+        Args args = new Args(rest, Set.of("chain", "node-dir", "l1", "output", "timeout", "anchor-bootstrap"), Set.of("yes"));
         NodeDir node = new NodeDir(args.path("node-dir", NodeDir.defaultDir()));
         return switch (arguments[0]) {
             case "prepare" -> prepare(node, args);
@@ -227,21 +227,48 @@ final class GatewayCommand {
             throw CliException.failure("The gateway is not deployed: " + refused.getMessage());
         }
         Map<String, String> references = Deployment.referenceOutpoints(l1, network, derived);
-        Anchoring.Lead lead = Anchoring.lead(node, genesis.name(), chain.id());
-        String bootstrap = lead == null ? null : lead.submittedBootstrap();
+        java.util.Optional<String> bootstrap = anchorBootstrap(node, args, l1, network, derived);
         DeploymentRecord record = new DeploymentRecord(genesis.name(), chain.id(), genesis.network(),
-                java.util.HexFormat.of().formatHex(derived.plan().seedTxId()),
-                java.util.Optional.ofNullable(bootstrap).filter(value -> !value.isBlank()), transactions, references);
+                java.util.HexFormat.of().formatHex(derived.plan().seedTxId()), bootstrap, transactions, references);
         Path output = args.path("output", Path.of(".")).resolve(genesis.name() + "." + chain.id() + ".gateway.json");
         NodeDir.write(output, record.toJson());
         terminal.ok("Deployed; wrote the deploy record " + output);
         if (record.anchorBootstrap().isEmpty()) {
             terminal.warn("The record names no anchor bootstrap: run  yano.sh appchain anchor " + genesis.name()
-                    + " --chain " + chain.id() + "  first, then deploy again to record it");
+                    + " --chain " + chain.id() + "  first, then deploy again to record it (or name it with"
+                    + " --anchor-bootstrap <tx>)");
         }
         terminal.next("send " + output.getFileName() + " to every operator; each runs  yano.sh appchain gateway"
                 + " verify " + output.getFileName());
         return 0;
+    }
+
+    /**
+     * The anchor bootstrap the record names. {@code --anchor-bootstrap <tx>} is recorded only once L1 shows it spends
+     * seed output 0 and places the pinned thread; without it, the bootstrap is found as the applied spend of seed
+     * output 0 from this node's anchor wallet (Codex 10: a lost bootstrap answer leaves nothing to record otherwise).
+     * Empty while the thread is not minted.
+     */
+    private static java.util.Optional<String> anchorBootstrap(NodeDir node, Args args, BlockfrostL1 l1,
+                                                              Network network, GatewayDerivation.Derived derived)
+            throws IOException {
+        String given = args.value("anchor-bootstrap");
+        if (given != null) {
+            String hash = given.strip().toLowerCase(java.util.Locale.ROOT);
+            if (!hash.matches("[0-9a-f]{64}")) {
+                throw CliException.usage("--anchor-bootstrap takes a transaction hash (64 hex digits)");
+            }
+            java.util.Optional<String> differs = Deployment.notAnchorBootstrap(l1, hash, network, derived);
+            if (differs.isPresent()) {
+                throw CliException.failure("--anchor-bootstrap names no anchor bootstrap of this gateway: "
+                        + differs.get());
+            }
+            return java.util.Optional.of(hash);
+        }
+        Path anchorKey = node.path("secrets", ANCHOR_KEY);
+        if (!Files.isRegularFile(anchorKey)) return java.util.Optional.empty();
+        String anchorWallet = Wallets.wallet(NodeDir.read(anchorKey).strip(), network).address();
+        return Deployment.anchorBootstrap(l1, anchorWallet, network, derived);
     }
 
     // ------------------------------------------------------------------ verify
