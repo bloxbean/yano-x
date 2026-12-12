@@ -297,7 +297,8 @@ final class ScriptAnchorService {
         this.network = protocolMagic == 764824073L
                 ? new Network(1, protocolMagic)
                 : new Network(0, protocolMagic);
-        this.cclUtxoSupplier = new NodeUtxoSupplier(utxoStateSupplier);
+        // I74 (ADR-072): coin selection never picks the pinned seed; only the pinned bootstrap spends it.
+        this.cclUtxoSupplier = new NodeUtxoSupplier(utxoStateSupplier, this::notPinnedSeed);
         this.log = log;
         if (leader) {
             byte[] seed = HexUtil.decodeHexString(anchorConfig.signingKeyHex().trim());
@@ -628,7 +629,8 @@ final class ScriptAnchorService {
      * A known pinned-bootstrap refusal, with an application-owned reason code:
      * {@code pinned-thread-state-unknown} and {@code pinned-seed-unreadable} (retryable reads),
      * {@code pinned-seed-missing} (absent from the configured wallet's current view: a wrong wallet
-     * or seed, or a spent seed), and
+     * or seed, or a spent seed), {@code pinned-wallet-unfunded} (the wallet holds nothing but the
+     * seed for the fee and collateral), and
      * {@code pinned-thread-policy-mismatch}, {@code pinned-validator-hash-mismatch} or
      * {@code pinned-thread-name-mismatch} (configuration).
      */
@@ -725,6 +727,12 @@ final class ScriptAnchorService {
 
     private BuiltBootstrap buildBootstrapTx() throws Exception {
         Utxo seed = profile.pinned() != null ? pinnedSeed() : null;
+        if (seed != null && usableWalletUtxos().isEmpty()) {
+            // I74: the pinned seed is the mint's identity input only; fees and collateral come from other outputs.
+            throw new PinnedBootstrapRefusal("pinned-wallet-unfunded", "The anchor wallet "
+                    + walletAddress.getAddress() + " holds only the pinned seed; fund it (>= " + MIN_INPUT_LOVELACE
+                    + " lovelace, pure ADA) for the bootstrap's fee and collateral");
+        }
         if (seed == null) {
             List<Utxo> candidates = usableWalletUtxos();
             if (candidates.isEmpty())
@@ -3214,8 +3222,24 @@ final class ScriptAnchorService {
         return utxoState.getUtxosByAddress(walletAddress.getAddress(), 1, 50).stream()
                 .filter(u -> u.lovelace() != null && u.lovelace().longValue() >= MIN_INPUT_LOVELACE)
                 .filter(u -> u.assets() == null || u.assets().isEmpty())
+                .filter(this::notPinnedSeed)
                 .sorted(Comparator.comparing((Utxo u) -> u.lovelace()).reversed())
                 .toList();
+    }
+
+    /** Outpoint and pinned policy → whether the outpoint derives the policy; bounded, as wallet outputs churn. */
+    private final java.util.Map<String, Boolean> pinnedSeedChecks = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** I74 (ADR-072): whether {@code utxo} is not the pinned identity's seed, which only the pinned bootstrap spends. */
+    boolean notPinnedSeed(Utxo utxo) {
+        AnchorProfileSettings.PinnedIdentity pinned = profile == null ? null : profile.pinned();
+        if (pinned == null || utxo.outpoint() == null) return true;
+        String key = utxo.outpoint().txHash() + "#" + utxo.outpoint().index() + "/"
+                + HexUtil.encodeHexString(pinned.threadPolicyId());
+        if (pinnedSeedChecks.size() > 1024) pinnedSeedChecks.clear();
+        return !pinnedSeedChecks.computeIfAbsent(key, ignored -> Arrays.equals(AnchorScriptArtifacts.scriptHash(
+                artifacts.threadPolicy(HexUtil.decodeHexString(utxo.outpoint().txHash()), utxo.outpoint().index())),
+                pinned.threadPolicyId()));
     }
 
     private boolean carriesThreadToken(Value value, byte[] policyId) {

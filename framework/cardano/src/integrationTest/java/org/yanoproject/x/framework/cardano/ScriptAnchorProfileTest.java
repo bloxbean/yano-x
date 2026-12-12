@@ -597,7 +597,10 @@ class ScriptAnchorProfileTest {
         Pair pair = pinnedPair("cc".repeat(32), 0);
         assertThat(pair.leader().bootstrapped()).isTrue();
 
-        Fixture fixture = bootstrap(pair);
+        // I74: the seed is spent only as the mint's identity input; fees and collateral come from another output.
+        Fixture fixture = bootstrap(pair, walletUtxo("fe".repeat(32), 0, 20_000_000));
+        assertThat(Transaction.deserialize(submitted.getFirst()).getBody().getCollateral())
+                .noneMatch(input -> input.getTransactionId().equals("cc".repeat(32)));
         assertThat(fixture.policy()).isEqualTo(HexUtil.encodeHexString(pinnedPolicy("cc".repeat(32), 0)));
         assertThat(submitted).hasSize(1);
 
@@ -621,6 +624,34 @@ class ScriptAnchorProfileTest {
         Transaction tx = Transaction.deserialize(submitted.getFirst());
         assertThat(tx.getBody().getInputs()).anyMatch(input -> input.getTransactionId().equals("cc".repeat(32))
                 && input.getIndex() == 1);
+    }
+
+    @Test
+    void coinSelectionNeverPagesThroughThePinnedSeed() {
+        // I74 (ADR-072): only the pinned bootstrap spends the pinned seed, which it names explicitly; coin selection
+        // for fees, collateral or a wallet input never sees it.
+        Pair pair = pinnedPair("cc".repeat(32), 1);
+        Utxo seed = walletUtxo("cc".repeat(32), 1, 50_000_000);
+        Utxo other = walletUtxo("dd".repeat(32), 0, 900_000_000);
+        assertThat(pair.leader().notPinnedSeed(seed)).isFalse();
+        assertThat(pair.leader().notPinnedSeed(other)).isTrue();
+        assertThat(pair.leader().notPinnedSeed(walletUtxo("cc".repeat(32), 0, 50_000_000))).isTrue();
+        utxoState.put(wallet, List.of(other, seed));
+        NodeUtxoSupplier selection = new NodeUtxoSupplier(() -> utxoState, pair.leader()::notPinnedSeed);
+        assertThat(selection.getPage(wallet, 50, 0, null)).extracting(u -> u.getTxHash() + "#" + u.getOutputIndex())
+                .containsExactly("dd".repeat(32) + "#0");
+        assertThat(selection.getTxOutput("cc".repeat(32), 1)).isPresent();
+    }
+
+    @Test
+    void aWalletHoldingOnlyThePinnedSeedIsAskedForFundsAndSubmitsNothing() {
+        Pair pair = pinnedPair("cc".repeat(32), 0);
+        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
+
+        assertThatThrownBy(() -> pair.leader().bootstrap())
+                .hasStackTraceContaining("holds only the pinned seed");
+        assertThat(pair.leader().status().get("lastError")).asString().contains("reason=pinned-wallet-unfunded");
+        assertThat(submitted).isEmpty();
     }
 
     @Test
@@ -729,7 +760,8 @@ class ScriptAnchorProfileTest {
         Pair pair = pair(pinnedProfile(policy, "other".getBytes(StandardCharsets.UTF_8), scriptHash), false,
                 Optional::empty);
         pair.leader().installPinnedIdentity();
-        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
+        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000),
+                walletUtxo("fe".repeat(32), 0, 20_000_000)));
 
         assertThatThrownBy(() -> pair.leader().bootstrap())
                 .hasStackTraceContaining("the bootstrap's thread name is not the pinned thread name");
@@ -919,8 +951,10 @@ class ScriptAnchorProfileTest {
         return service;
     }
 
-    private Fixture bootstrap(Pair pair) throws Exception {
-        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
+    private Fixture bootstrap(Pair pair, Utxo... others) throws Exception {
+        List<Utxo> held = new ArrayList<>(List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
+        held.addAll(List.of(others));
+        utxoState.put(wallet, held);
         Map<String, Object> boot = pair.leader().bootstrap();
         Transaction bootstrap = Transaction.deserialize(submitted.getFirst());
         String bootstrapHash = (String) boot.get("txHash");
