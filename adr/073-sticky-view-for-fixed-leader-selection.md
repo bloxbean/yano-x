@@ -103,9 +103,9 @@ changes view.
 With `F` down, every height opens at view 0 with `F` as leader. The followers wait `T`, time out, install view 1, and
 `members[idx(F) + 1]` proposes. The next height opens at view 0 with `F` again. Every height pays at least `T`.
 With the defaults that is at least 10 s per block instead of about one `block.min-interval-ms` (2 s by default, down
-to the round trip with `0`): roughly 5× to 30× fewer blocks while `F` is down (estimate from the defaults; M0 measured 26.7× and 35.1× fewer in
-process, §7.6). Nothing recovers until `F` returns. `FixedSequencerMode`'s javadoc states the current
-position: "liveness = ops runbook if the proposer dies" (`engine/FixedSequencerMode.java:13`).
+to the round trip with `0`): roughly 5× to 30× fewer blocks while `F` is down (estimate from the defaults; M0
+measured 26.7× and 35.1× fewer in process, §7.6). Nothing recovers until `F` returns. `FixedSequencerMode`'s javadoc
+states the current position: "liveness = ops runbook if the proposer dies" (`engine/FixedSequencerMode.java:13`).
 
 The member that leads view 1 is the same at every height while `F` is down (`members[idx(F) + 1]`, if it is up). So
 the chain already depends on one backup for every height; it only pays a timeout to reach it each time.
@@ -530,17 +530,19 @@ Evidence in `qa/adr073/` of the implementation branches: `m0-baseline.md`, `m1-o
 
 **In process (M0 and M1 T3).** `FixedLeaderOutageTest` on the in-process `EngineCluster` (RocksDB ledgers, macOS),
 continuous load, `T = 5 s`, `block.interval-ms = 200`, `block.min-interval-ms = 0`, `K = 1024`. The "today" column is
-the rule before this ADR at `71bc60519` with the M0 harness; the sticky-view column is M1a, with `F` down from height
-221 to past the third hand-back height (3974).
+the rule before this ADR at `71bc60519` with the M0 harness, `F` down for 60 s after height 220; the sticky-view
+column is M1a, with `F` down from height 221 to past the third hand-back height (3974). Each run measures its own
+healthy rate over the 200 heights before `F` stops; the slowdown in §1.4 is the M0 run's healthy rate over its `F`-down
+rate.
 
-| Members | Threshold | `F` down, today (blocks/min) | `F` down, sticky view (blocks/min) | View changes with `F` down (sticky view) |
-|---|---|---:|---:|---|
-| 4 | 3 | 10.3 | 357.8 | 4: the failure and 1024, 2048, 3072 |
-| 3 | 2 | 10.8 | 542.2 | 4: the failure and 1024, 2048, 3072 |
+| Members | Threshold | Healthy, M0 run | `F` down, today | Slowdown | Healthy, M1 run | `F` down, sticky view | View changes with `F` down (sticky view) |
+|---|---|---:|---:|---:|---:|---:|---|
+| 4 | 3 | 275.1 | 10.3 | 26.7× | 305.3 | 357.8 | 4: the failure and 1024, 2048, 3072 |
+| 3 | 2 | 378.6 | 10.8 | 35.1× | 362.7 | 542.2 | 4: the failure and 1024, 2048, 3072 |
 
-Today every height with `F` down was proposed at view 1 (one `T` per height). Under the sticky view the `F`-down rate
-is above the healthy one (305.3 and 362.7 blocks/min) because the in-process cluster has one member fewer to sign,
-store and verify each block.
+Rates are blocks/min. Today every height with `F` down was proposed at view 1 (one `T` per height). Under the sticky
+view the `F`-down rate is above the healthy one because the in-process cluster has one member fewer to sign, store and
+verify each block.
 
 **DevKit (M2 V1).** Four nodes on Yaci DevKit's L1, threshold 3, `T` 10 s (default), block interval 1,000 ms,
 continuous load of about 4 messages/s; `F` stopped for 65.2 minutes; one member restarted 30 minutes into the outage;
