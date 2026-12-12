@@ -1,6 +1,7 @@
 # ADR-073 — Sticky view for the fixed leader-selection mode
 
-- **Status:** Proposed (2026-12-12, r4). r2 answers the Fable and Codex reviews of r1; r3 answers their review of r2
+- **Status:** Accepted (2026-12-12, by the maintainer; design as of r4).
+  r2 answers the Fable and Codex reviews of r1; r3 answers their review of r2
   (Fable approved r2 with nits); r4 records the numbers measured in M0, M1 and M2 (§7.6); see the revision history.
   Implemented in #201 (M0), #203 (M1a), #204 (M1b) and #207 (M2).
 - **Builds on:** core Yano ADR app-layer/005 (S1, the fixed sequencer), ADR app-layer/008.2 (§2.4: certified history is
@@ -756,3 +757,4 @@ Cluster drills (real nodes):
   DevKit drills V1 (55.9 blocks/min over a 65-minute outage against 56.0 healthy; view changes only at the failure,
   the hand-back heights and a quorum loss; hand-back at view 0) and V2 (PASS). No design change. Status stays
   Proposed; Accepted is the maintainer's call.
+- Accepted (2026-12-12): the maintainer accepted the design as of r4. No text change besides the status line.
