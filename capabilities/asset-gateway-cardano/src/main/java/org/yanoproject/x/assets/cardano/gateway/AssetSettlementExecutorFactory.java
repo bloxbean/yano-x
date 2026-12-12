@@ -1,5 +1,6 @@
 package org.yanoproject.x.assets.cardano.gateway;
 
+import org.yanoproject.x.assets.contracts.ExitManifestV1;
 import org.yanoproject.x.proofs.cbor.CborBounds;
 import com.bloxbean.cardano.client.api.TransactionEvaluator;
 import com.bloxbean.cardano.client.api.model.EvaluationResult;
@@ -124,6 +125,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         if (!settings.owner()) {
             if (!taskSettings.exitRelayer()) {
                 CosignOnly product = new CosignOnly(cosign, null, null, reconciliation);
+                product.publishManifestInputs(ExitManifestV1.inputs(config));
                 if (schedule && reconciliation != null) {
                     SettlementTasks tasks = new SettlementTasks(context.chainId());
                     tasks.every(taskSettings.reconciliationIntervalMs(), "asset reconciliation",
@@ -144,6 +146,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             DepositAcceptor acceptor = taskSettings.acceptIntervalMs() > 0
                     ? DepositAcceptor.provedOnly(node, assembly, wallet) : null;
             CosignOnly product = new CosignOnly(cosign, relayer, acceptor, reconciliation);
+            product.publishManifestInputs(ExitManifestV1.inputs(config));
             if (schedule) {
                 SettlementTasks tasks = new SettlementTasks(context.chainId());
                 tasks.every(taskSettings.exitRelayIntervalMs(), "exit relayer", relayer::runOnce);
@@ -171,6 +174,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                 ? new DepositAcceptor(node, cosign, memberKey, assembly, wallet) : null;
         ExitRelayTask relayer = taskSettings.exitRelayer() ? new ExitRelayTask(node, assembly, wallet) : null;
         executor.wire(acceptor, relayer);
+        executor.publishManifestInputs(ExitManifestV1.inputs(config));
         if (schedule && (acceptor != null || relayer != null || reconciliation != null)) {
             SettlementTasks tasks = new SettlementTasks(context.chainId());
             if (acceptor != null) tasks.every(taskSettings.acceptIntervalMs(), "deposit acceptor", acceptor::runOnce);
@@ -517,6 +521,17 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
 
         void ownTasks(AutoCloseable tasks) {
             this.tasks = tasks;
+        }
+
+        private volatile String manifestInputs;
+
+        void publishManifestInputs(String inputs) {
+            this.manifestInputs = inputs;
+        }
+
+        @Override
+        public Optional<String> publicDocument(String name) {
+            return ExitManifestV1.INPUTS_DOCUMENT.equals(name) ? Optional.ofNullable(manifestInputs) : Optional.empty();
         }
 
         @Override

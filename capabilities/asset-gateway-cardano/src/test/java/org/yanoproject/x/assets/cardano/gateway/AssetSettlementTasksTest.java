@@ -1067,6 +1067,27 @@ class AssetSettlementTasksTest {
         assertThat(acceptor.runOnce()).isEqualTo("nothing to accept");
     }
 
+    /**
+     * ADR-072 D8: every product, owner or not, publishes the settings its node's deployment manifest reads, and no
+     * owner flag, wallet key file or other local setting.
+     */
+    @Test
+    void everyProductPublishesItsManifestInputsWithoutLocalSettings() throws Exception {
+        seed();
+        anchor();
+        for (boolean owner : new boolean[] {true, false}) {
+            Node node = new Node(owner ? OWNER_SEED : MEMBER_SEED);
+            AppEffectExecutor product = product(node, owner, true);
+            String inputs = product.publicDocument(
+                    org.yanoproject.x.assets.contracts.ExitManifestV1.INPUTS_DOCUMENT).orElseThrow();
+            assertThat(inputs).isEqualTo(org.yanoproject.x.assets.contracts.ExitManifestV1.inputs(config(owner, true)))
+                    .contains("\"vaults.0.script-ref\"", "\"slot.length-ms\"", "\"anchor.thread-policy-id\"")
+                    .doesNotContain("owner", "key-file", "exit-relayer", "round-timeout-ms");
+            assertThat(product.publicDocument("other")).isEmpty();
+            product.close();
+        }
+    }
+
     // ------------------------------------------------------------------ the exit relayer
 
     @Test

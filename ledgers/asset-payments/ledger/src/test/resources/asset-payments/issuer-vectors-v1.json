@@ -353,7 +353,9 @@
       } ],
       "gateway" : {
         "ready" : true,
-        "unmet" : { }
+        "unmet" : { },
+        "depositsOffered" : true,
+        "manifest" : null
       },
       "openVault" : null,
       "exitMode" : {

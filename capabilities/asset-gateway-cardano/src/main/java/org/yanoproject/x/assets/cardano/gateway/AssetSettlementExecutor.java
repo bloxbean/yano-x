@@ -1,5 +1,6 @@
 package org.yanoproject.x.assets.cardano.gateway;
 
+import org.yanoproject.x.assets.contracts.ExitManifestV1;
 import com.bloxbean.cardano.client.api.TransactionEvaluator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -240,6 +241,18 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
     }
 
     /** Gives this product the periodic tasks it stops on close. */
+    private volatile String manifestInputs;
+
+    /** ADR-072 D8: the non-secret settings the node's deployment manifest is built from ({@link ExitManifestV1}). */
+    void publishManifestInputs(String inputs) {
+        this.manifestInputs = inputs;
+    }
+
+    @Override
+    public Optional<String> publicDocument(String name) {
+        return ExitManifestV1.INPUTS_DOCUMENT.equals(name) ? Optional.ofNullable(manifestInputs) : Optional.empty();
+    }
+
     void ownTasks(AutoCloseable tasks) {
         this.tasks = tasks;
     }

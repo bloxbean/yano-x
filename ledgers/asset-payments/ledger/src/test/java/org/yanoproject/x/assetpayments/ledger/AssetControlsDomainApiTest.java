@@ -62,6 +62,11 @@ class AssetControlsDomainApiTest {
                 return new AppQueryResult(chainId, AssetPaymentsContract.STATE_MACHINE_ID, ledger.height,
                         filled(32, 0x3c), ledger.query(path, params));
             }
+
+            @Override
+            public java.util.Optional<String> effectDocument(String chainId, String name) {
+                return java.util.Optional.of(AssetPaymentsDomainApiTest.VERIFIED_REFS);
+            }
         };
         return new AssetPaymentsDomainApi(new DomainApiContext(Map.of(), queries,
                 LocalReadModelQueryService.unavailable(), PrivilegedSystemMessageService.unavailable(),

@@ -31,8 +31,13 @@ public final class ExitManifestV1 {
     public static final String FORMAT = "yano-x-exit-manifest/v1";
     /** The domain route that serves it, under the chain's payments API. */
     public static final String PATH = "payments/deployment";
-    /** The name a settlement executor product publishes it under. */
-    public static final String DOCUMENT = "asset-gateway/exit-manifest";
+    /** The name under which a node's settlement executor publishes {@link #inputs} to the chain's domain routes. */
+    public static final String INPUTS_DOCUMENT = "asset-gateway/manifest-inputs";
+    /** The settings the manifest reads: every key under these prefixes, and the exact keys below. None is secret. */
+    static final List<String> INPUT_PREFIXES = List.of("domain.", "slot.", "anchor.", "exit-mode.", "forced-inbox.",
+            "vaults.", "open-vault.");
+    static final List<String> INPUT_KEYS = List.of("heartbeat-timeout-ms", "forced-deadline-ms", "max-pause-ms",
+            "max-mint-window-ms", "component-id", "shard-backend", "continuation-floor");
     static final String APPLICATION_ID = "asset-payments";
     static final String PROFILE_ID = "anchored-claim-vault-v1";
     static final long PROFILE_VERSION = 1;
@@ -47,6 +52,21 @@ public final class ExitManifestV1 {
 
     /** The chain's genesis data-availability settings the manifest carries. */
     public record DataAvailability(String mode, long checkpointIntervalBlocks) {
+    }
+
+    /**
+     * The settlement executor's settings the manifest reads, as canonical JSON: its derived pins, the slot clock and
+     * the reference-script outpoints, without owner flags, wallet key files or any other local setting.
+     */
+    public static String inputs(Map<String, String> settings) {
+        Map<String, Object> inputs = new TreeMap<>();
+        settings.forEach((key, value) -> {
+            if (value != null && !key.contains("key-file")
+                    && (INPUT_KEYS.contains(key) || INPUT_PREFIXES.stream().anyMatch(key::startsWith))) {
+                inputs.put(key, value);
+            }
+        });
+        return canonicalJson(inputs);
     }
 
     /**
