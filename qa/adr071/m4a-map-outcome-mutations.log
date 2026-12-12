@@ -1,4 +1,4 @@
-baseline: 6 test selections pass on the unmutated tree
+baseline: 8 test selections pass on the unmutated tree
 
 T23  KILLED        admission ignores the receipt cap  [:state-machines:stdlib:test --tests *AuthenticatedMapStateMachineTest]
 T23  KILLED        apply ignores the receipt cap (a receipt over one outcome body)  [:state-machines:stdlib:test --tests *AuthenticatedMapStateMachineTest]
@@ -15,6 +15,12 @@ T10  KILLED        the proof bundle skips its outcome proofs  [:sdk:client:test 
 T10  KILLED        the client accepts an outcome proof that fails verification  [:sdk:client:test --tests *StdlibAppChainClientTest]
 T26  KILLED        the statement digest omits deadlineHeight  [:state-machines:stdlib-contracts:test --tests *ReplayWindowStatementIdTest]
 T26  KILLED        the window id is the caller's authorization id, not the statement digest  [:state-machines:stdlib:test --tests *AuthenticatedMapCompositeAssemblyTest]
+T10  KILLED        the client accepts a record body naming another id than the one requested  [:sdk:client:test --tests *StdlibAppChainClientTest]
+T10  KILLED        the client accepts a record body applied at another height than its record  [:sdk:client:test --tests *StdlibAppChainClientTest]
+T10  KILLED        the client accepts an outcome proof from another chain  [:sdk:client:test --tests *StdlibAppChainClientTest]
+T10  KILLED        the client accepts an outcome proof under another root height than asked  [:sdk:client:test --tests *StdlibAppChainClientTest]
+T10  KILLED        the outcome routes skip the machine identity gate  [:state-machines:stdlib:test --tests *AuthenticatedMapDomainApiTest]
+D6   KILLED        direct evidence is deduplicated by authorization id, not statement digest  [:state-machines:stdlib-contracts:test --tests *AuthenticatedMapAuthorizationContractTest]
 
-15 of 15 mutations killed by their tests; 0 expected survivors; 0 unexpected
+21 of 21 mutations killed by their tests; 0 expected survivors; 0 unexpected
 EXIT=0
