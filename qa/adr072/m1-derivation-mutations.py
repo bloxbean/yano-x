@@ -6,10 +6,13 @@ shards from output 2, the open vault's shard after the dedicated vaults', the do
 address network id from the magic, the anchor thread named by the chain id, the exit-mode thread token named by the
 exit-mode validator hash) and refuses a plan sealed with another derivation digest, which covers every template (T1);
 seal refuses a draft that sets a derived key (I67), a plan no contribution reads, and a plan with authenticated
-snapshots, and seals the plan in canonical form with its digest (D2); join's re-derivation and node start compare the
-derived namespaces as a set, so a changed, added or missing key is refused (I68, T3); node start holds the runtime's
-identity to the effective identity of the non-derived settings (I66); the ledger holds the domain's genesis id to the
-context's effective genesis id (I69, T4); and the lead's join holds the sealed seed transaction to its prepare record.
+snapshots, and seals the plan in canonical form with its digest, refusing an empty value in the plan (D2); join
+re-derives every planned chain, refuses a plan or a derived key in the node-local settings and recomputes the
+configured genesis id over the settings without the derived namespaces (D4, I66); join's re-derivation and node start
+compare the derived namespaces as a set, so a changed, added or missing key is refused (I68, T3); node start holds the
+runtime's identity to the effective identity of the non-derived settings (I66); the ledger holds the domain's genesis
+id to the context's effective genesis id (I69, T4); and the lead's join holds the sealed seed transaction to its
+prepare record.
 
 The shared runner (qa/adr071/mutation_runner.py) first runs every test selection unmutated, then applies each edit,
 runs its tests and restores the file. Only a failing-test result counts as KILLED; it exits nonzero unless every
@@ -45,6 +48,8 @@ GENERIC_TEST = ":framework:api:test --tests *GenesisDerivationsTest"
 STARTUP = ":framework:core:test --tests *GenesisDerivationStartupTest"
 LEDGER_TEST = ":ledgers:asset-payments:ledger:test --tests *GatewayGenesisCheckTest"
 CLI = ":tooling:appchain-cli:test --tests *GatewayPlanCeremonyTest"
+FORMATS = ":tooling:appchain-formats:test --tests *FormatsTest"
+DRAFT = "tooling/appchain-formats/src/main/java/org/yanoproject/x/appchain/formats/Draft.java"
 
 MUTATIONS = [
     # T1, D3: the derivation's order and parameters.
@@ -89,6 +94,9 @@ MUTATIONS = [
     ("D2", "a plan no contribution reads is accepted", GENERIC,
      "            if (present && providers.stream().noneMatch(provider -> namespace.equals(provider.planNamespace())))"
      " {", "            if (false) {", GENERIC_TEST),
+    ("D2", "an empty mapping or list in the plan is dropped, not refused", DRAFT,
+     "            if (node.isNull() || node.isContainerNode() && node.isEmpty()) {", "            if (node.isNull()) {",
+     FORMATS),
     ("D2", "a plan may be written under settings:", SEAL_COMMAND,
      '            if (key.startsWith("gateway.")) {', "            if (false) {", CLI),
     ("D2", "a derivation may write outside its derived namespaces", GENERIC,
@@ -116,6 +124,16 @@ MUTATIONS = [
     ("I69", "the ledger accepts a domain genesis id that is not the context's", LEDGER,
      "        if (!java.util.Arrays.equals(settings.genesisId().bytes(), effective)) {", "        if (false) {",
      LEDGER_TEST),
+    # D4: join (review round 1).
+    ("D4", "join does not re-derive the planned chains", JOIN,
+     "        requireDerived(node, genesis, identity.name().equals(genesis.lead()));\n", "", CLI),
+    ("I66", "join does not recompute a planned chain's configured genesis id", JOIN,
+     "        if (!recomputed.equals(chain.genesisId())) {", "        if (false) {", CLI),
+    ("D4", "join accepts a plan in the node-local settings", JOIN,
+     "        if (org.yanoproject.x.devtools.AppChainGenesisDerivations.planned(chain.nodeSettings())) {",
+     "        if (false) {", CLI),
+    ("I68", "join accepts a derived key in the node-local settings", JOIN,
+     "        if (!nodeLocal.isEmpty()) {", "        if (false) {", CLI),
     # D2: the lead's seed transaction.
     ("D2", "the lead's join accepts a seed transaction it did not prepare", JOIN,
      "        if (!prepared.equals(sealedSeed)) {", "        if (false) {", CLI),
