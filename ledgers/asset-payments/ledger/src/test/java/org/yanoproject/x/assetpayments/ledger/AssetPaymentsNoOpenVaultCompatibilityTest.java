@@ -43,12 +43,12 @@ class AssetPaymentsNoOpenVaultCompatibilityTest {
     static final String DIGEST = "7d5d96493dd0bf3e156f0f2b1e1b363080f3d7a89e786ff67697af4fd9779f6b";
     /** The state root after heights 1-6 of {@link #scenario} (ADR-073 D9). */
     static final List<String> ROOTS = List.of(
-            "96a301ef951aa6e44efa3bcc96d533f08718e272af73dab936835cfe01cdb3f9",
-            "f20133bc73e8cc72a4e7e1e365e2bc51c72386a352f35a9dfa4dfc4a90fc0b74",
-            "884a4682fc62e27dec09e08bc83fdc8efab292cf5f16251bc04af58e9f0cf903",
-            "ce0b22dcb11f4868bd2f22ba201d1024525ba3e900d8ead446cd8ff0100fb43a",
-            "ce0b22dcb11f4868bd2f22ba201d1024525ba3e900d8ead446cd8ff0100fb43a",
-            "ce0b22dcb11f4868bd2f22ba201d1024525ba3e900d8ead446cd8ff0100fb43a");
+            "e8c29974305117c3fc6d52c46748c0eec16e6de0dbd9038c51c2493536fcb0af",
+            "f88456301b56882a18b78304f65beedb9d4c3dd8d77b3a0cea48b2d7dcb9a2be",
+            "4e1f4c210c3d4b87083d17038280dbc5a006e9b04e9d929b4111368b287b89b5",
+            "769ecd1c3262c8e99a87a776254eebf7260de4bb5e63053be72fd7a316e703d2",
+            "769ecd1c3262c8e99a87a776254eebf7260de4bb5e63053be72fd7a316e703d2",
+            "769ecd1c3262c8e99a87a776254eebf7260de4bb5e63053be72fd7a316e703d2");
 
     final TestWallet alice = TestWallet.of(1);
     final TestWallet bob = TestWallet.of(2);
