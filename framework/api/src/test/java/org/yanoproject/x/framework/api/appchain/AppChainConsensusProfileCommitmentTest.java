@@ -16,13 +16,21 @@ class AppChainConsensusProfileCommitmentTest {
     private static final String SIGNER_1 = "11".repeat(32);
     private static final String SIGNER_2 = "22".repeat(32);
     // Derived outside the code under test (a one-off Python encoder of the field layout + SHA-256 over the
-    // v2 domain; not kept as a script), ADR app-layer/039 D12.
-    private static final String GOLDEN_BYTES = "0000000200010000000000400000000000400000"
+    // v2 domain; not kept as a script), ADR app-layer/039 D12; the sequencer tail added by ADR-073 D9.
+    private static final String GOLDEN_BODY = "0000000200010000000000400000000000400000"
             + "0000000500000005" + "0000000000001388"
             + "07000000800000400000000000000186a000000000000186a001000002"
             + SIGNER_1 + SIGNER_2;
+    /** ADR-073 D9: the sequencer tail of a profile without a sequencer binding: no mode id, no fixed proposer. */
+    private static final String UNBOUND_TAIL = "0000";
+    private static final String GOLDEN_BYTES = GOLDEN_BODY + UNBOUND_TAIL;
     private static final String GOLDEN_DIGEST =
-            "23f28f835fde84322f122ac49debacd5bea9d22cf2c03c1f6068a82be6620c05";
+            "3e77f8da396e350bd3bcce7a0dc9726efc74e6474dffdefae1b40fc3ff425eb6";
+    private static final String FIXED_PROPOSER = "33".repeat(32);
+    /** The same profile bound to the fixed mode with F = 33..33: {@code 05 "fixed" 20 F}. */
+    private static final String FIXED_TAIL = "05" + "6669786564" + "20" + FIXED_PROPOSER;
+    private static final String FIXED_DIGEST =
+            "2610cc2b54a75de6c70685c3167d80e899201a02f4641969eb7dd08caef6382f";
 
     @Test
     void freezesCanonicalKeyBytesAndDigest() {
@@ -61,7 +69,50 @@ class AppChainConsensusProfileCommitmentTest {
         assertThatThrownBy(() -> AppChainConsensusProfileCommitment.decode(
                 java.util.Arrays.copyOf(encoded, encoded.length - 1)))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("byte length");
+                .hasMessageContaining("consensus profile");
+    }
+
+    /**
+     * ADR-073 D9: the sequencer mode id and, in the fixed mode, the fixed proposer close every profile: one length
+     * byte and the ASCII id, one length byte (0 or 32) and the key. Both are inputs of the digest.
+     */
+    @Test
+    void sequencerBindingIsTheClosingTail() {
+        AppChainConsensusProfile unbound = enabledProfile(List.of(SIGNER_1, SIGNER_2));
+        assertThat(unbound.sequencerMode()).isEmpty();
+        assertThat(unbound.fixedProposer()).isEmpty();
+        AppChainConsensusProfile fixed = unbound.withSequencer("fixed", FIXED_PROPOSER);
+        assertThat(fixed.fixedSequencer()).isTrue();
+        byte[] encoded = AppChainConsensusProfileCommitment.encode(fixed);
+        assertThat(HexUtil.encodeHexString(encoded)).isEqualTo(GOLDEN_BODY + FIXED_TAIL);
+        assertThat(HexUtil.encodeHexString(AppChainConsensusProfileCommitment.digest(fixed))).isEqualTo(FIXED_DIGEST);
+        assertThat(AppChainConsensusProfileCommitment.decode(encoded)).isEqualTo(fixed);
+
+        AppChainConsensusProfile rotating = unbound.withSequencer("rotating", "");
+        byte[] rotatingBytes = AppChainConsensusProfileCommitment.encode(rotating);
+        assertThat(HexUtil.encodeHexString(rotatingBytes))
+                .isEqualTo(GOLDEN_BODY + "08" + HexUtil.encodeHexString("rotating".getBytes(StandardCharsets.US_ASCII))
+                        + "00");
+        assertThat(AppChainConsensusProfileCommitment.decode(rotatingBytes)).isEqualTo(rotating);
+        assertThat(AppChainConsensusProfileCommitment.digest(rotating))
+                .isNotEqualTo(AppChainConsensusProfileCommitment.digest(fixed))
+                .isNotEqualTo(AppChainConsensusProfileCommitment.digest(unbound))
+                .isNotEqualTo(AppChainConsensusProfileCommitment.digest(
+                        unbound.withSequencer("fixed", "44".repeat(32))));
+
+        // The fixed mode needs F; every other mode refuses one; F is a lowercase 32-byte key.
+        assertThatThrownBy(() -> unbound.withSequencer("fixed", "")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> unbound.withSequencer("rotating", FIXED_PROPOSER))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> unbound.withSequencer("fixed", "AB".repeat(32)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> unbound.withSequencer("bad mode", "")).isInstanceOf(IllegalArgumentException.class);
+        for (String badTail : new String[] {"", "00", "05" + "6669786564" + "00", "05" + "6669786564" + "1f"
+                + "33".repeat(31), "0000" + "00", "4100"}) {
+            byte[] bad = HexUtil.decodeHexString(GOLDEN_BODY + badTail);
+            assertThatThrownBy(() -> AppChainConsensusProfileCommitment.decode(bad))
+                    .as("tail %s", badTail).isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     @Test
@@ -117,15 +168,15 @@ class AppChainConsensusProfileCommitmentTest {
 
         AppChainConsensusProfile bounded = unbounded.withBlockMaxBackwardSkewMs(30_000);
         byte[] encoded = AppChainConsensusProfileCommitment.encode(bounded);
-        String expected = GOLDEN_BYTES.substring(0, 72) + "0f" + GOLDEN_BYTES.substring(74)
-                + "0000000000007530";
+        String expected = GOLDEN_BODY.substring(0, 72) + "0f" + GOLDEN_BODY.substring(74)
+                + "0000000000007530" + UNBOUND_TAIL;
         assertThat(HexUtil.encodeHexString(encoded)).isEqualTo(expected);
         assertThat(AppChainConsensusProfileCommitment.decode(encoded)).isEqualTo(bounded);
         assertThat(AppChainConsensusProfileCommitment.digest(bounded))
                 .isNotEqualTo(AppChainConsensusProfileCommitment.digest(unbounded));
 
         byte[] zeroTail = encoded.clone();
-        java.util.Arrays.fill(zeroTail, zeroTail.length - 8, zeroTail.length, (byte) 0);
+        java.util.Arrays.fill(zeroTail, zeroTail.length - 10, zeroTail.length - 2, (byte) 0);
         assertThatThrownBy(() -> AppChainConsensusProfileCommitment.decode(zeroTail))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> AppChainConsensusProfileCommitment.decode(
@@ -167,7 +218,8 @@ class AppChainConsensusProfileCommitmentTest {
         assertThat(gated.membershipAnchorHandoff()).isTrue();
         byte[] encoded = AppChainConsensusProfileCommitment.encode(gated);
         String gateTail = "0f" + HexUtil.encodeHexString("asset-anchor-v1".getBytes(StandardCharsets.US_ASCII));
-        String expected = GOLDEN_BYTES.substring(0, 72) + "17" + GOLDEN_BYTES.substring(74) + gateTail;
+        String expected = GOLDEN_BODY.substring(0, 72) + "17" + GOLDEN_BODY.substring(74) + gateTail
+                + UNBOUND_TAIL;
         assertThat(HexUtil.encodeHexString(encoded)).isEqualTo(expected);
         assertThat(AppChainConsensusProfileCommitment.decode(encoded)).isEqualTo(gated);
         assertThat(AppChainConsensusProfileCommitment.digest(gated))
@@ -178,8 +230,8 @@ class AppChainConsensusProfileCommitmentTest {
         // Both opt-in fields together: the skew tail first, then the gate tail.
         AppChainConsensusProfile both = gated.withBlockMaxBackwardSkewMs(30_000);
         byte[] bothBytes = AppChainConsensusProfileCommitment.encode(both);
-        assertThat(HexUtil.encodeHexString(bothBytes)).isEqualTo(GOLDEN_BYTES.substring(0, 72) + "1f"
-                + GOLDEN_BYTES.substring(74) + "0000000000007530" + gateTail);
+        assertThat(HexUtil.encodeHexString(bothBytes)).isEqualTo(GOLDEN_BODY.substring(0, 72) + "1f"
+                + GOLDEN_BODY.substring(74) + "0000000000007530" + gateTail + UNBOUND_TAIL);
         assertThat(AppChainConsensusProfileCommitment.decode(bothBytes)).isEqualTo(both);
         assertThat(both.withMembershipHandoffGate("").withBlockMaxBackwardSkewMs(0)).isEqualTo(ungated);
 
@@ -190,8 +242,8 @@ class AppChainConsensusProfileCommitmentTest {
                 .isInstanceOf(IllegalArgumentException.class);
         for (String badTail : new String[] {"00", "10" + gateTail.substring(2), "0e" + gateTail.substring(2),
                 "01" + "41"}) {
-            byte[] bad = HexUtil.decodeHexString(GOLDEN_BYTES.substring(0, 72) + "17"
-                    + GOLDEN_BYTES.substring(74) + badTail);
+            byte[] bad = HexUtil.decodeHexString(GOLDEN_BODY.substring(0, 72) + "17"
+                    + GOLDEN_BODY.substring(74) + badTail + UNBOUND_TAIL);
             assertThatThrownBy(() -> AppChainConsensusProfileCommitment.decode(bad))
                     .isInstanceOf(IllegalArgumentException.class);
         }

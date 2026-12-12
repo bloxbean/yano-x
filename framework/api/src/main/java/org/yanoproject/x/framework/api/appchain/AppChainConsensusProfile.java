@@ -41,6 +41,14 @@ import java.util.regex.Pattern;
  * gate reports. Both change which blocks change the member set, so both are
  * consensus-committed; the empty string (the default, handoff off) leaves the canonical
  * profile bytes and digest exactly as before the field existed.</p>
+ *
+ * <p>{@code sequencerMode} and {@code fixedProposer} (ADR-073 D9) commit the chain's
+ * sequencer mode id ({@code sequencer.mode}, {@code fixed} for a bare
+ * {@code sequencer.proposer}, empty for a diffusion-only chain) and, in the {@code fixed}
+ * mode only, the fixed proposer's 32-byte key as lowercase hex (empty otherwise). The fixed
+ * mode's leader rule and the replay of governed removals read the proposer from here, so a
+ * member configured with another mode or proposer has another consensus context and takes no
+ * part in the chain. The proposer is fixed for the chain's life.</p>
  */
 public record AppChainConsensusProfile(
         int schemaVersion,
@@ -61,7 +69,9 @@ public record AppChainConsensusProfile(
         boolean effectsStrictReservedPrefix,
         List<String> effectResultSigners,
         long blockMaxBackwardSkewMs,
-        String membershipHandoffGate
+        String membershipHandoffGate,
+        String sequencerMode,
+        String fixedProposer
 ) {
     public static final int SCHEMA_VERSION = 2;
     /** Chain setting for {@link #blockMaxForwardSkewMs()} (ADR app-layer/039 D12). */
@@ -82,6 +92,10 @@ public record AppChainConsensusProfile(
     /** A gate id: lowercase, 1..64 characters. */
     private static final Pattern GATE_ID = Pattern.compile("[a-z0-9][a-z0-9._-]{0,63}");
     private static final Pattern MEMBER_KEY = Pattern.compile("[0-9a-f]{64}");
+    /** A sequencer mode id: 1..64 visible ASCII characters (ADR-073 D9). */
+    private static final Pattern SEQUENCER_MODE_ID = Pattern.compile("[\\x21-\\x7e]{1,64}");
+    /** The fixed sequencer mode id: the only mode that commits a fixed proposer (ADR-073 D9). */
+    public static final String FIXED_SEQUENCER_MODE = "fixed";
 
     /** A profile without the backward block-time bound (the pre-ADR-059 shape). */
     public AppChainConsensusProfile(int schemaVersion, int maxMessageBytes, int maxBlockMessages,
@@ -98,7 +112,7 @@ public record AppChainConsensusProfile(
                 effectsMaxPerBlock, effectsMaxPayloadBytes, effectsMaxExpiryBlocks,
                 effectsResultWindowBlocks, effectsDefaultGate, effectsOutcomeCommitment,
                 effectsStrictReservedPrefix, effectResultSigners,
-                DISABLED_BLOCK_MAX_BACKWARD_SKEW_MS, "");
+                DISABLED_BLOCK_MAX_BACKWARD_SKEW_MS, "", "", "");
     }
 
     /** A profile with the backward block-time bound and without the membership handoff gate. */
@@ -115,7 +129,26 @@ public record AppChainConsensusProfile(
                 epochStabilityDepth, blockMaxForwardSkewMs, enforceSenderSeq, effectsEnabled,
                 effectsMaxPerBlock, effectsMaxPayloadBytes, effectsMaxExpiryBlocks,
                 effectsResultWindowBlocks, effectsDefaultGate, effectsOutcomeCommitment,
-                effectsStrictReservedPrefix, effectResultSigners, blockMaxBackwardSkewMs, "");
+                effectsStrictReservedPrefix, effectResultSigners, blockMaxBackwardSkewMs, "", "", "");
+    }
+
+    /** A profile without a sequencer binding (a diffusion-only chain, or a profile built for tooling). */
+    public AppChainConsensusProfile(int schemaVersion, int maxMessageBytes, int maxBlockMessages,
+                                    long maxBlockBytes, int l1StabilityDepth, int epochStabilityDepth,
+                                    long blockMaxForwardSkewMs, boolean enforceSenderSeq,
+                                    boolean effectsEnabled, int effectsMaxPerBlock,
+                                    int effectsMaxPayloadBytes, long effectsMaxExpiryBlocks,
+                                    long effectsResultWindowBlocks, FinalityGate effectsDefaultGate,
+                                    EffectOutcomeCommitment effectsOutcomeCommitment,
+                                    boolean effectsStrictReservedPrefix,
+                                    List<String> effectResultSigners, long blockMaxBackwardSkewMs,
+                                    String membershipHandoffGate) {
+        this(schemaVersion, maxMessageBytes, maxBlockMessages, maxBlockBytes, l1StabilityDepth,
+                epochStabilityDepth, blockMaxForwardSkewMs, enforceSenderSeq, effectsEnabled,
+                effectsMaxPerBlock, effectsMaxPayloadBytes, effectsMaxExpiryBlocks,
+                effectsResultWindowBlocks, effectsDefaultGate, effectsOutcomeCommitment,
+                effectsStrictReservedPrefix, effectResultSigners, blockMaxBackwardSkewMs,
+                membershipHandoffGate, "", "");
     }
 
     /** This profile with the backward block-time bound set ({@code 0} disables it). */
@@ -125,7 +158,7 @@ public record AppChainConsensusProfile(
                 enforceSenderSeq, effectsEnabled, effectsMaxPerBlock, effectsMaxPayloadBytes,
                 effectsMaxExpiryBlocks, effectsResultWindowBlocks, effectsDefaultGate,
                 effectsOutcomeCommitment, effectsStrictReservedPrefix, effectResultSigners, value,
-                membershipHandoffGate);
+                membershipHandoffGate, sequencerMode, fixedProposer);
     }
 
     /**
@@ -138,7 +171,25 @@ public record AppChainConsensusProfile(
                 enforceSenderSeq, effectsEnabled, effectsMaxPerBlock, effectsMaxPayloadBytes,
                 effectsMaxExpiryBlocks, effectsResultWindowBlocks, effectsDefaultGate,
                 effectsOutcomeCommitment, effectsStrictReservedPrefix, effectResultSigners,
-                blockMaxBackwardSkewMs, gateId);
+                blockMaxBackwardSkewMs, gateId, sequencerMode, fixedProposer);
+    }
+
+    /**
+     * This profile bound to the sequencer {@code mode} and, in the {@code fixed} mode, its fixed proposer key
+     * (ADR-073 D9); {@code fixedProposer} must be empty for every other mode.
+     */
+    public AppChainConsensusProfile withSequencer(String mode, String fixedProposer) {
+        return new AppChainConsensusProfile(schemaVersion, maxMessageBytes, maxBlockMessages,
+                maxBlockBytes, l1StabilityDepth, epochStabilityDepth, blockMaxForwardSkewMs,
+                enforceSenderSeq, effectsEnabled, effectsMaxPerBlock, effectsMaxPayloadBytes,
+                effectsMaxExpiryBlocks, effectsResultWindowBlocks, effectsDefaultGate,
+                effectsOutcomeCommitment, effectsStrictReservedPrefix, effectResultSigners,
+                blockMaxBackwardSkewMs, membershipHandoffGate, mode, fixedProposer);
+    }
+
+    /** True when the chain runs the {@code fixed} sequencer mode, with {@link #fixedProposer()} as F. */
+    public boolean fixedSequencer() {
+        return FIXED_SEQUENCER_MODE.equals(sequencerMode);
     }
 
     /** True when governed membership changes wait for an L1 anchor handoff (ADR-059 D8b). */
@@ -189,6 +240,16 @@ public record AppChainConsensusProfile(
                     + MIN_BLOCK_MAX_BACKWARD_SKEW_MS + ", " + MAX_BLOCK_MAX_BACKWARD_SKEW_MS + "]");
         }
         membershipHandoffGate = membershipHandoffGate == null ? "" : membershipHandoffGate;
+        sequencerMode = sequencerMode == null ? "" : sequencerMode;
+        if (!sequencerMode.isEmpty() && !SEQUENCER_MODE_ID.matcher(sequencerMode).matches()) {
+            throw new IllegalArgumentException("sequencerMode must be 1..64 visible ASCII characters");
+        }
+        fixedProposer = fixedProposer == null ? "" : fixedProposer;
+        if (FIXED_SEQUENCER_MODE.equals(sequencerMode)
+                ? !MEMBER_KEY.matcher(fixedProposer).matches() : !fixedProposer.isEmpty()) {
+            throw new IllegalArgumentException("fixedProposer must be a 32-byte lowercase hex key in the fixed "
+                    + "sequencer mode and empty in every other mode");
+        }
         if (!membershipHandoffGate.isEmpty() && !GATE_ID.matcher(membershipHandoffGate).matches()) {
             throw new IllegalArgumentException("membershipHandoffGate must be a lowercase id of 1..64 "
                     + "characters [a-z0-9._-]");

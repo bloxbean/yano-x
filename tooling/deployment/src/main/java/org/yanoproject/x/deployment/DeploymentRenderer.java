@@ -843,8 +843,11 @@ final class DeploymentRenderer {
                     .append(document.anchorMaxIntervalMinutes()).append('\n')
                     .append("{% endif %}\n");
         }
+        // ADR-073 D9: the generated geneses commit the deployment's sequencer mode and fixed proposer.
         properties.append(profileCompiler.compile(artifact,
-                validators.stream().map(DeploymentDocument.Node::memberPublicKey).toList(), document.threshold()));
+                validators.stream().map(DeploymentDocument.Node::memberPublicKey).toList(), document.threshold(),
+                document.sequencerMode(),
+                "fixed".equals(document.sequencerMode()) ? document.sequencerProposerPublicKey() : ""));
         if (!document.cardanoHistoryGenesisId().isBlank()) {
             int historyIndex = activeChains.indexOf(CARDANO_HISTORY_CHAIN);
             if (historyIndex < 0) {
@@ -2829,7 +2832,7 @@ final class DeploymentRenderer {
 
     @FunctionalInterface
     interface ProfileGenerator {
-        String compile(ShowcaseArtifact.Metadata artifact, List<String> memberPublicKeys, int threshold)
-                throws IOException;
+        String compile(ShowcaseArtifact.Metadata artifact, List<String> memberPublicKeys, int threshold,
+                       String sequencerMode, String fixedProposerPublicKey) throws IOException;
     }
 }
