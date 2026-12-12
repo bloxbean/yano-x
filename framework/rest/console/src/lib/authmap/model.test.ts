@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   assertAuthMapEnvelope, assertOutcomeEnvelope, assertPendingEnvelope, authorizationLabel, decodeCbor,
-  decodeEntryRecordValue, directSubmitAllowed, encodeBasicEnvelopeHex, encodeCommandHex,
+  decodeEntryRecordValue, directConsumptionLookupKey, directSubmitAllowed, encodeBasicEnvelopeHex,
+  encodeCommandHex, receiptLookupKey,
   governedCliHint,
   hexToBytes, isAuthenticatedMapChain, OP_COMPARE_AND_SET, OP_PUT, OP_REVOKE,
   OP_TRANSFER_CONTROLLER, preflightMutation, receiptErrorLabel, utf8ToHex
@@ -125,13 +126,21 @@ describe('authenticated-map envelope identity gates', () => {
       outcomeProof: { height: 5, ordinal: 0, recordCborHex: '01', count: 1, merklePath: [],
         blockEntryCborHex: '02', stateHeight: 7, stateRootHex: 'aa'.repeat(32), stateProofWireHex: '03' }
     };
-    expect(() => assertOutcomeEnvelope(outcome, 'map-chain')).not.toThrow();
-    expect(() => assertOutcomeEnvelope({ ...outcome, chainId: 'other' }, 'map-chain')).toThrow();
-    expect(() => assertOutcomeEnvelope({ ...outcome, source: 'domain-actors' }, 'map-chain')).toThrow();
-    expect(() => assertOutcomeEnvelope({ ...outcome, outcomeProof: undefined }, 'map-chain')).toThrow();
+    const key = receiptLookupKey('44'.repeat(32));
+    expect(() => assertOutcomeEnvelope(outcome, 'map-chain', key)).not.toThrow();
+    expect(() => assertOutcomeEnvelope(outcome, 'map-chain', receiptLookupKey('45'.repeat(32)))).toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, chainId: 'other' }, 'map-chain', key)).toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, source: 'domain-actors' }, 'map-chain', key)).toThrow();
+    expect(() => assertOutcomeEnvelope({ ...outcome, outcomeProof: undefined }, 'map-chain', key)).toThrow();
     expect(() => assertOutcomeEnvelope({ ...outcome, verificationLevel: 'authenticated-record' },
-      'map-chain')).toThrow();
-    expect(() => assertOutcomeEnvelope(envelope, 'map-chain')).toThrow();
+      'map-chain', key)).toThrow();
+    expect(() => assertOutcomeEnvelope(envelope, 'map-chain', key)).toThrow();
+  });
+
+  it('derives the outcome lookup keys the map emits', () => {
+    expect(receiptLookupKey('AB'.repeat(32))).toBe('ab'.repeat(32));
+    // "direct/" followed by the digest: the same 39-byte key as AuthenticatedMapContract.directConsumptionOutcomeKey.
+    expect(directConsumptionLookupKey('07'.repeat(32))).toBe('6469726563742f' + '07'.repeat(32));
   });
 
   it('requires the derived label and source index key on pending pages', () => {

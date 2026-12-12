@@ -98,17 +98,28 @@ export function assertAuthMapEnvelope(
  * proof rather than a state proof key.
  */
 export function assertOutcomeEnvelope(
-  envelope: AuthMapEnvelope<unknown>, chainId: string
+  envelope: AuthMapEnvelope<unknown>, chainId: string, lookupKey: string
 ): void {
   if (envelope.chainId !== chainId
     || envelope.stateMachineId !== AUTHMAP_STATE_MACHINE_ID
     || envelope.apiVersion !== AUTHMAP_API_VERSION
     || envelope.verificationLevel !== OUTCOME_RECORD
     || envelope.source !== AUTHMAP_STATE_MACHINE_ID
-    || !isHex(envelope.lookupKey) || !envelope.outcomeProof
+    || !isHex(envelope.lookupKey) || envelope.lookupKey !== lookupKey.toLowerCase()
+    || !envelope.outcomeProof
     || envelope.proofKey !== undefined) {
-    throw new Error('Outcome-record response identity does not match the selected chain');
+    throw new Error('Outcome-record response identity does not match the selected chain and lookup key');
   }
+}
+
+/** ADR-071 D2: a receipt's outcome lookup key is its 32-byte message id. */
+export function receiptLookupKey(messageIdHex: string): string {
+  return messageIdHex.toLowerCase();
+}
+
+/** ADR-071 D6: a direct consumption's outcome lookup key is {@code "direct/"} followed by the statement digest. */
+export function directConsumptionLookupKey(statementDigestHex: string): string {
+  return utf8ToHex('direct/') + statementDigestHex.toLowerCase();
 }
 
 /** Identity gate for bounded pending pages, which are derived projections. */
