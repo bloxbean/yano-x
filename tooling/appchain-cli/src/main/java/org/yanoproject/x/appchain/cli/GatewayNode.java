@@ -21,6 +21,7 @@ import java.util.TreeMap;
 final class GatewayNode {
     static final String EXECUTOR = "effects.executors.asset-settlement.";
     static final String SEED_TX = "gateway.seed-tx";
+    static final String EXECUTOR_ENABLED = "effects.executor.enabled";
     private static final ObjectMapper JSON = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT)
             .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
 
@@ -40,6 +41,9 @@ final class GatewayNode {
                                              SealedApp.ChainGenesis chain) {
         Map<String, String> settings = new TreeMap<>();
         if (!planned(chain)) return settings;
+        // ADR-072 D5: every member runs the settlement executor from the start: it co-signs, runs the forced-inbox
+        // guard and reconciliation, and settles once gateway verify or gateway role has written its outpoints.
+        settings.put(EXECUTOR_ENABLED, "true");
         slotClock(node, network).forEach((key, value) -> settings.put(EXECUTOR + key, value));
         stored(node, app, chain.id()).forEach((key, value) -> settings.put(EXECUTOR + key, value));
         return settings;

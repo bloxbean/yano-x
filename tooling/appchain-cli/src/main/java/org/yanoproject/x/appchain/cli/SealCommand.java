@@ -264,6 +264,9 @@ final class SealCommand {
             // ADR-072 D3: a gateway pins a script anchor, so a gateway chain anchors in script mode by default.
             values.put("anchor.mode", "script");
         }
+        // ADR-072 D5: every member runs the settlement executor (co-signing, the forced-inbox guard, reconciliation)
+        // on the execution plane, which needs the chain's effects turned on.
+        if (chain.gateway() != null) values.put("effects.enabled", "true");
         for (String key : chain.settings().keySet()) {
             if (RESERVED.contains(key) || key.startsWith("sequencer.") || key.startsWith("membership.")
                     || key.startsWith("consensus.")) {
