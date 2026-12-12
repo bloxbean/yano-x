@@ -241,8 +241,12 @@ final class AppChainProjectResolver {
                     chain, consensus, nodeTemplate, prefix,
                     pluginsDirectory(blueprint, false));
         }
+        List<String> planned = prepareGenesisDerivations(blueprint, chain.chainId(), consensus, prefix);
         materializeStateCommitmentIdentity(
                 blueprint.metadata().name(), chain, sortedCapabilities, consensus, prefix);
+        if (!planned.isEmpty()) {
+            expandGenesisDerivations(blueprint, chain.chainId(), planned, consensus, prefix);
+        }
 
         Map<String, String> bindingDigests = chain.composite() == null ? Map.of()
                 : materializeBindings(blueprint, chain, consensus, prefix, memberKeys, threshold);
@@ -321,6 +325,64 @@ final class AppChainProjectResolver {
     }
 
     /**
+     * ADR-072 D1, I67: a chain whose draft carries a plan (a {@code gateway:} block) is checked and its plan sealed
+     * before the genesis id is computed; the derived namespaces are not genesis-id inputs. Returns the planned
+     * derivations' names, empty for a chain without a plan.
+     */
+    private List<String> prepareGenesisDerivations(AppChainProjectModel.Blueprint blueprint, String chainId,
+                                                   Map<String, String> consensus, String prefix) {
+        Map<String, String> settings = suffix(consensus, prefix);
+        if (hooks == null || !AppChainGenesisDerivations.planned(settings)) return List.of();
+        List<String> draftKeys = new ArrayList<>(hooks.overrides(chainId).keySet());
+        draftKeys.addAll(hooks.nodeSettings(chainId).keySet());
+        try (BindingPluginEnvironment environment = derivationPlugins(blueprint, chainId)) {
+            var planned = AppChainGenesisDerivations.prepare(chainId, blueprint.spec().network(), settings, draftKeys,
+                    environment.providers());
+            consensus.keySet().removeIf(key -> key.startsWith(prefix));
+            settings.forEach((key, value) -> consensus.put(prefix + key, value));
+            return planned.stream().map(provider -> provider.id()).toList();
+        }
+    }
+
+    /**
+     * ADR-072 D3: computes the chain's effective genesis id over its non-derived settings with the shared settings-only
+     * fold, derives every planned namespace from it and writes them into the sealed settings.
+     */
+    private void expandGenesisDerivations(AppChainProjectModel.Blueprint blueprint, String chainId,
+                                          List<String> plannedIds, Map<String, String> consensus, String prefix) {
+        try (BindingPluginEnvironment environment = derivationPlugins(blueprint, chainId)) {
+            var planned = AppChainGenesisDerivations.providers(environment.providers()).stream()
+                    .filter(provider -> plannedIds.contains(provider.id())).toList();
+            long magic = AppChainGenesisDerivations.networkMagic(blueprint.spec().network()).orElseThrow();
+            var expansion = AppChainGenesisDerivations.expand(planned, chainId, magic, suffix(consensus, prefix));
+            expansion.consensus().forEach((key, value) -> consensus.put(prefix + key, value));
+            expansion.summaries().forEach((name, summary) -> hooks.derived(chainId, name, summary));
+        }
+    }
+
+    private BindingPluginEnvironment derivationPlugins(AppChainProjectModel.Blueprint blueprint, String chainId) {
+        Path plugins = pluginsDirectory(blueprint, false);
+        if (plugins == null) {
+            throw new IllegalArgumentException("chain " + chainId + ": a plan is derived by the distribution's plugins,"
+                    + " and this seal has none");
+        }
+        try {
+            return BindingPluginEnvironment.open(plugins);
+        } catch (IOException | IllegalArgumentException unreadable) {
+            throw new IllegalArgumentException("chain " + chainId + ": a plan is derived by the distribution's plugins,"
+                    + " and those in " + plugins + " cannot be used: " + unreadable.getMessage(), unreadable);
+        }
+    }
+
+    private static Map<String, String> suffix(Map<String, String> consensus, String prefix) {
+        Map<String, String> settings = new TreeMap<>();
+        consensus.forEach((key, value) -> {
+            if (key.startsWith(prefix)) settings.put(key.substring(prefix.length()), value);
+        });
+        return settings;
+    }
+
+    /**
      * Constructs a custom-plugin chain's state machine from the distribution's plugins with the chain's settings, as
      * every node does at start, so a setting the machine refuses fails here instead of after every member joined.
      * This runs the installed plugin's trusted code; it is not a sandbox.
@@ -341,6 +403,9 @@ final class AppChainProjectResolver {
         var config = AppChainConfigParser.parse(suffix);
         var profile = AppChainEffectsConfig.fromSettings(config.pluginSettings()).consensusProfile(config);
         var identity = StateCommitmentIdentity.fromSettings(config.pluginSettings());
+        // ADR-072 D3: the machine context reports the effective identity, as the runtime's does.
+        var effective = org.yanoproject.x.framework.api.appchain.genesis.EffectiveStateIdentity.of(
+                config.pluginSettings(), config.stateMachineId(), profile.maxBlockMessages());
         var context = new BindingCatalogSession.ContextInput(chainId, identity.settings(), profile,
                 new AppChainMembershipEpoch(0, members, threshold));
         String machine = config.stateMachineId();
@@ -352,7 +417,7 @@ final class AppChainProjectResolver {
             return;
         }
         try (environment) {
-            var session = new BindingCatalogSession(environment.providers(), context);
+            var session = new BindingCatalogSession(environment.providers(), context, effective);
             if (!session.selectors().contains(machine)) {
                 throw new IllegalArgumentException("chain " + chainId + ": no plugin in " + plugins
                         + " provides state machine " + machine);

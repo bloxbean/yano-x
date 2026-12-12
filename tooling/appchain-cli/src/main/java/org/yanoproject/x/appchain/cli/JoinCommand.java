@@ -127,6 +127,7 @@ final class JoinCommand {
         if (!genesis.yanoXVersion().equals(distribution.yanoXVersion())) {
             terminal.warn("Sealed with Yano X " + genesis.yanoXVersion() + "; this is " + distribution.yanoXVersion());
         }
+        requireDerived(node, genesis, identity.name().equals(genesis.lead()));
 
         Map<String, String> overrides = new TreeMap<>(local == null ? Map.of() : local.peerOverrides());
         for (String peer : args.values("peer")) {
@@ -173,6 +174,59 @@ final class JoinCommand {
                 later ? "then the existing operators run  yano.sh appchain approve " + identity.name() + ".member"
                         : "then  yano.sh appchain status " + genesis.name() + node.flag());
         return 0;
+    }
+
+    /**
+     * ADR-072 D4: every planned chain's derived settings are re-derived offline from its sealed plan with this
+     * distribution's bundles and must equal the sealed ones exactly; on the lead, the sealed seed transaction must be
+     * the one its prepare record holds.
+     */
+    void requireDerived(NodeDir node, SealedApp.Genesis genesis, boolean lead) {
+        for (SealedApp.ChainGenesis chain : genesis.chains()) {
+            org.yanoproject.x.devtools.AppChainGenesisDerivations.Expansion expansion;
+            try {
+                expansion = org.yanoproject.x.devtools.AppChainGenesisDerivations.requireSealed(distribution.plugins(),
+                        chain.id(), genesis.network(), chain.settings());
+            } catch (IllegalArgumentException | IllegalStateException | java.io.IOException refused) {
+                throw CliException.failure("Not joined: " + refused.getMessage());
+            }
+            if (expansion == null) continue;
+            expansion.summaries().forEach((name, summary) -> {
+                terminal.say("  " + chain.id() + " gateway (derived here, compare with the others):");
+                summary.forEach(line -> terminal.say("    " + line));
+            });
+            String seed = chain.settings().get(SEED_TX);
+            if (lead && seed != null) requirePrepared(node, genesis.name(), chain.id(), seed);
+        }
+    }
+
+    static final String SEED_TX = "gateway.seed-tx";
+
+    /** The prepare record {@code gateway prepare} keeps in the lead's node directory (ADR-072 D2). */
+    static Path prepareRecord(NodeDir node, String application, String chainId) {
+        return node.path("gateway", application, chainId + ".prepare.json");
+    }
+
+    /** The lead's join refuses a sealed {@code seed-tx} that is not its prepare record's seed transaction. */
+    static void requirePrepared(NodeDir node, String application, String chainId, String sealedSeed) {
+        Path record = prepareRecord(node, application, chainId);
+        if (!Files.isRegularFile(record)) {
+            throw CliException.failure("Not joined: chain " + chainId + " carries a gateway plan, and this lead node"
+                    + " has no prepare record " + record + "; the seed transaction is prepared on the lead");
+        }
+        String prepared;
+        try {
+            prepared = new com.fasterxml.jackson.databind.ObjectMapper().readTree(NodeDir.read(record))
+                    .path("seedTx").asText("");
+        } catch (java.io.IOException unreadable) {
+            throw CliException.failure("Not joined: the prepare record " + record + " cannot be read: "
+                    + unreadable.getMessage());
+        }
+        if (!prepared.equals(sealedSeed)) {
+            throw CliException.failure("Not joined: chain " + chainId + " was sealed with seed transaction "
+                    + sealedSeed + ", but this lead prepared " + (prepared.isEmpty() ? "none" : prepared)
+                    + "; ask the coordinator to seal the draft with this node's seed-tx");
+        }
     }
 
     static Path requestRecord(NodeDir node, SealedApp.Genesis genesis) {
