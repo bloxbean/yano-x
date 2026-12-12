@@ -148,7 +148,6 @@ consensus:
   threshold: 4
   sequencer:
     mode: rotating
-    windowSlots: 60
 ```
 
 The sequencer mode and the fixed proposer are part of each chain's consensus

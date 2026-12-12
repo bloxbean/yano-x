@@ -136,8 +136,6 @@ final class DeploymentRenderer {
         if ("fixed".equals(document.sequencerMode())) {
             sequencer.put("proposerNode", document.sequencerProposerNode());
             sequencer.put("proposerPublicKey", document.sequencerProposerPublicKey());
-        } else {
-            sequencer.put("windowSlots", document.sequencerWindowSlots());
         }
         lock.put("consensus", Map.of(
                 "threshold", document.threshold(),
@@ -523,7 +521,6 @@ final class DeploymentRenderer {
                 .append(yamlQuote(document.sequencerProposerNode())).append('\n')
                 .append("    sequencer_proposer_public_key: ")
                 .append(yamlQuote(document.sequencerProposerPublicKey())).append('\n')
-                .append("    sequencer_window_slots: ").append(document.sequencerWindowSlots()).append('\n')
                 .append("    validator_count: ").append(document.validators().size()).append('\n')
                 .append("    locked_chain_count: ").append(artifact.chains().size())
                 .append('\n')
@@ -805,9 +802,6 @@ final class DeploymentRenderer {
             if ("fixed".equals(document.sequencerMode())) {
                 properties.append(prefix).append("sequencer.proposer=")
                         .append(document.sequencerProposerPublicKey()).append('\n');
-            } else {
-                properties.append(prefix).append("sequencer.window-slots=")
-                        .append(document.sequencerWindowSlots()).append('\n');
             }
             if (observerChains.contains(activeChains.get(index))) {
                 properties.append(prefix).append("observation.l1-network-genesis-id=")

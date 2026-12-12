@@ -492,7 +492,7 @@ class DeploymentRendererTest {
         writeApplicationSecrets(secrets);
         Files.writeString(cluster.resolve("deployment.yaml"), manifest().replace(
                 "sequencer: {mode: fixed, proposerNode: node-0}",
-                "sequencer: {mode: rotating, windowSlots: 120}"));
+                "sequencer: {mode: rotating}"));
         DeploymentDocument document = new DeploymentLoader().load(cluster);
         assertThat(document.validate(false)).isEmpty();
         new ShowcaseArtifact().importInto(document, fixtureArchive(temporary.resolve("showcase.zip")));
@@ -504,10 +504,20 @@ class DeploymentRendererTest {
                 .render(document, output);
 
         assertThat(Files.readString(output.resolve("ansible/templates/node.properties.j2")))
-                .contains("sequencer.mode=rotating", "sequencer.window-slots=120")
-                .doesNotContain("sequencer.proposer=");
+                .contains("sequencer.mode=rotating")
+                .doesNotContain("sequencer.proposer=", "sequencer.window-slots");
         assertThat(Files.readString(output.resolve("deployment.lock.json")))
-                .contains("\"mode\" : \"rotating\"", "\"windowSlots\" : 120");
+                .contains("\"mode\" : \"rotating\"").doesNotContain("windowSlots");
+    }
+
+    /** ADR-073 D7: the rotating window rule and its setting are gone. */
+    @Test
+    void rejectsTheRemovedWindowSlots(@TempDir Path temporary) throws Exception {
+        Files.writeString(temporary.resolve("deployment.yaml"), manifest().replace(
+                "sequencer: {mode: fixed, proposerNode: node-0}", "sequencer: {mode: rotating, windowSlots: 120}"));
+
+        assertThat(new DeploymentLoader().load(temporary).validate(false))
+                .contains("consensus sequencer windowSlots is no longer a setting");
     }
 
     /** ADR-073 D9: the generated geneses are built for the deployment's sequencer mode and selected proposer. */
