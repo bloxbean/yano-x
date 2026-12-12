@@ -852,7 +852,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
     /** D6 gates whose deposit is held as PENDING_LISTING (D7) and can still become creditable. */
     private static final Set<String> HOLDING_GATES = Set.of("LANE_NOT_LISTED", "LANE_NOT_FUNDED", "NOT_BOOTSTRAPPED",
-            "NOT_ANCHORED");
+            "NOT_ANCHORED", "THREAD_NOT_PLACED");
 
     /**
      * What the ledger would record for a deposit of {@code amount} and {@code lovelace} now ({@code exact}: those

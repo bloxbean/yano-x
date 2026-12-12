@@ -221,10 +221,11 @@ also re-derives `h` and `e` from the manifest's pins. A CIP-113 vault therefore 
 was derived for that deployment's domain. The drill's fixture vault is derived for the drill's own domain
 (`exit-manifest-vault` prints the domain id), so it does not fit a `gw` deployment's manifest.
 [`builder/src/test/resources/devnet-exit-manifest.json`](builder/src/test/resources/devnet-exit-manifest.json) is
-the manifest of DevKit chain `ov-devkit-forced-1` with its scripts re-derived from the same parameters for the julc
-0.1.0-pre22 artifacts: the forced inbox policy id, every script hash, delegate hash and script address follow from the
-committed templates, while the anchor, the thread and shard policy ids and the reference-script outpoints are that
-chain's.
+the manifest of DevKit chain `ov-devkit-forced-1` with its scripts re-derived from the same parameters for the current
+artifacts: the forced inbox policy id, every script hash, delegate hash and script address follow from the committed
+templates, while the anchor and thread policy ids and the reference-script outpoints are that chain's. A shard script
+is its own thread policy (carrier-token provenance), so each shard's policy id is its script hash, derived from a
+stand-in seed (the chain's former shard policy id, zero-padded to 32 bytes).
 
 ## Manifest (`yano-x-exit-manifest/v1`)
 
@@ -241,7 +242,7 @@ Byte values are lowercase hex. Addresses are bech32. Amounts are decimal strings
 | `forcedInbox` | `{policyId, address, maxMintWindowMs, referenceScript?}`. |
 | `keys` | `{claimPrefix, depositPrefix, exitPrefix, domainStatusKey, forcedPrefix, componentId?}`. `componentId` names the `asset-payments` component of a composite chain and is absent for a standalone ledger; every prefix must be the one derived for it (`ProofKeyLayout`, ADR-066 D8): the ledger's local `ap/...` keys standalone, the component's physical keys otherwise. The builder then reads the ledger through the component's scoped queries (`components/<id>/...`). |
 | `profile` | `{maxSettleBatch, maxExitBatch, exitDelayFloorMs, exitDelayCeilingMs, shardBackend}`. |
-| `dedicatedVaults[]` | `{index, unit, vaultId, scriptHash, address, continuationFloor, shard {policyId, scriptHash, address}, referenceScripts {vault, shard}}`. |
+| `dedicatedVaults[]` | `{index, unit, vaultId, scriptHash, address, continuationFloor, shard {policyId, scriptHash, address, seed}, referenceScripts {vault, shard}}`. A shard is its own thread policy: `policyId` equals `scriptHash`, which must be the profile's `shardBackend` shard of `seed` (`txHash#index`; the CIP-113 variant for a `cip113Vaults[]` entry). |
 | `openVault` | `{vaultId, backend, scriptHash, address, exitDelegateHash, continuationFloor, shard, referenceScripts {vault, shard, delegate}, lanes [{unit, laneId}]}` or absent. |
 | `dataAvailability` | `{mode, checkpointIntervalBlocks?, notices?}`, optional: the chain's genesis `data-availability.mode` (`published`, `member-retention` or `none`), its checkpoint interval (default 86,400, at least 1,000), and the store notices of the chain's trust label (`info.trust.dataAvailability.notices`, such as `local files only (demo)` and `no independent store declared`; at most 8). The trust label shows the mode and the notices in plain words, and a file-only demo is never described as surviving the operators; without the field the page shows `UNSTATED`. |
 | `cip113Vaults[]` | `{index, unit, vaultId, ordinal, backend, scriptHash (h), exitDelegateHash (e), address (the smart wallet), continuationFloor, maxInlineDatumBytes, shard, referenceScripts {vault, shard, delegate?}, deployment {plbHash, paramsPolicy, registryNodePolicy, paramsUtxoAt, registryUtxosAt, substandard, referenceScripts [], hookScriptHashes []}, approvedTuples [{dispatcher, issuanceLogic, transfer, thirdParty, keys, transferDelegate, thirdPartyDelegate, unfrackingDelegate}]}`. |
