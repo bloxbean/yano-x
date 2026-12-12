@@ -1233,7 +1233,7 @@ final class ScriptAnchorService {
         return null;
     }
 
-    /** A rule name kept to identifier characters and 64 of them; anything else becomes '?'. */
+    /** A rule name kept to identifier characters (anything else becomes '?'): its first 64, then "..." if longer. */
     private static String ruleIdentifier(Object rule) {
         String text = String.valueOf(rule);
         StringBuilder out = new StringBuilder(Math.min(text.length(), 67));
