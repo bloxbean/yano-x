@@ -1,0 +1,988 @@
+<!DOCTYPE html><html lang="en" dir="ltr" data-theme="dark" data-has-toc data-has-sidebar class="astro-bguv2lll"> <head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Payments gateway runbook: public networks | Yano X</title><link rel="canonical" href="https://yano-x.io/deployment/payments-gateway-runbook/"/><link rel="sitemap" href="/sitemap-index.xml"/><link rel="shortcut icon" href="/favicon.svg" type="image/svg+xml"/><meta name="generator" content="Astro v6.4.8"/><meta name="generator" content="Starlight v0.38.5"/><meta property="og:title" content="Payments gateway runbook: public networks"/><meta property="og:type" content="article"/><meta property="og:url" content="https://yano-x.io/deployment/payments-gateway-runbook/"/><meta property="og:locale" content="en"/><meta property="og:description" content="A rehearsed deployment with its evidence recorded, the monitoring an operator keeps on it, and the recovery, membership, user-exit and mainnet procedures…"/><meta property="og:site_name" content="Yano X"/><meta name="twitter:card" content="summary_large_image"/><meta name="description" content="A rehearsed deployment with its evidence recorded, the monitoring an operator keeps on it, and the recovery, membership, user-exit and mainnet procedures…"/><script type="module" src="/_astro/Head.astro_astro_type_script_index_0_lang.BSI5pRXx.js"></script><script>
+	window.StarlightThemeProvider = (() => {
+		const storedTheme =
+			typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
+		const theme =
+			storedTheme ||
+			(window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+		document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
+		return {
+			updatePickers(theme = storedTheme || 'auto') {
+				document.querySelectorAll('starlight-theme-select').forEach((picker) => {
+					const select = picker.querySelector('select');
+					if (select) select.value = theme;
+					/** @type {HTMLTemplateElement | null} */
+					const tmpl = document.querySelector(`#theme-icons`);
+					const newIcon = tmpl && tmpl.content.querySelector('.' + theme);
+					if (newIcon) {
+						const oldIcon = picker.querySelector('svg.label-icon');
+						if (oldIcon) {
+							oldIcon.replaceChildren(...newIcon.cloneNode(true).childNodes);
+						}
+					}
+				});
+			},
+		};
+	})();
+</script><template id="theme-icons"><svg aria-hidden="true" class="light astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M5 12a1 1 0 0 0-1-1H3a1 1 0 0 0 0 2h1a1 1 0 0 0 1-1Zm.64 5-.71.71a1 1 0 0 0 0 1.41 1 1 0 0 0 1.41 0l.71-.71A1 1 0 0 0 5.64 17ZM12 5a1 1 0 0 0 1-1V3a1 1 0 0 0-2 0v1a1 1 0 0 0 1 1Zm5.66 2.34a1 1 0 0 0 .7-.29l.71-.71a1 1 0 1 0-1.41-1.41l-.66.71a1 1 0 0 0 0 1.41 1 1 0 0 0 .66.29Zm-12-.29a1 1 0 0 0 1.41 0 1 1 0 0 0 0-1.41l-.71-.71a1.004 1.004 0 1 0-1.43 1.41l.73.71ZM21 11h-1a1 1 0 0 0 0 2h1a1 1 0 0 0 0-2Zm-2.64 6A1 1 0 0 0 17 18.36l.71.71a1 1 0 0 0 1.41 0 1 1 0 0 0 0-1.41l-.76-.66ZM12 6.5a5.5 5.5 0 1 0 5.5 5.5A5.51 5.51 0 0 0 12 6.5Zm0 9a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Zm0 3.5a1 1 0 0 0-1 1v1a1 1 0 0 0 2 0v-1a1 1 0 0 0-1-1Z"/></svg><svg aria-hidden="true" class="dark astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M21.64 13a1 1 0 0 0-1.05-.14 8.049 8.049 0 0 1-3.37.73 8.15 8.15 0 0 1-8.14-8.1 8.59 8.59 0 0 1 .25-2A1 1 0 0 0 8 2.36a10.14 10.14 0 1 0 14 11.69 1 1 0 0 0-.36-1.05Zm-9.5 6.69A8.14 8.14 0 0 1 7.08 5.22v.27a10.15 10.15 0 0 0 10.14 10.14 9.784 9.784 0 0 0 2.1-.22 8.11 8.11 0 0 1-7.18 4.32v-.04Z"/></svg><svg aria-hidden="true" class="auto astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M21 14h-1V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v7H3a1 1 0 0 0-1 1v2a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-2a1 1 0 0 0-1-1ZM6 7a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v7H6V7Zm14 10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-1h16v1Z"/></svg></template><link rel="stylesheet" href="/_astro/print.DNXP8c50.css" media="print"><link rel="stylesheet" href="/_astro/common.B00zNv3I.css"><style>@import"https://fonts.googleapis.com/css2?family=DM+Sans:wght@500&family=Space+Grotesk:wght@400;700&display=swap";.status-banner:where(.astro-waczuyyp){--status-accent: #9af0d4;--status-ink: #dbe6ea;--status-bg: #12302a;--status-line: #2f6b5b;border:1px solid var(--status-line);border-radius:10px;background:var(--status-bg);color:var(--status-ink);font-size:.85rem;line-height:1.5}:root[data-theme=light] .status-banner--docs:where(.astro-waczuyyp){--status-accent: #12694f;--status-ink: #17242c;--status-bg: #e3f6ee;--status-line: #a9dcc8}.status-banner:where(.astro-waczuyyp) p:where(.astro-waczuyyp){display:flex;flex-wrap:wrap;align-items:baseline;gap:.25rem .75rem;margin:0;padding:.6rem .9rem}.status-banner__label:where(.astro-waczuyyp){color:var(--status-accent);font-family:var(--sl-font-system-mono, ui-monospace, monospace);font-size:.7rem;font-weight:700;letter-spacing:.09em;text-transform:uppercase;white-space:nowrap}.status-banner:where(.astro-waczuyyp) p:where(.astro-waczuyyp)>span:where(.astro-waczuyyp){flex:1 1 22rem;min-width:0}.status-banner__link:where(.astro-waczuyyp){color:var(--status-accent);font-weight:600;text-decoration:none;white-space:nowrap}.status-banner__link:where(.astro-waczuyyp):hover{text-decoration:underline}.status-banner__link:where(.astro-waczuyyp):focus-visible{outline:2px solid var(--status-accent);outline-offset:2px;border-radius:2px}.status-banner--docs:where(.astro-waczuyyp){margin-bottom:1.5rem}.status-banner--landing:where(.astro-waczuyyp){--status-accent: #12694f;--status-ink: #14211b;--status-bg: #e3f6ee;--status-line: #a9dcc8;border-width:0 0 1px;border-radius:0}.status-banner--landing:where(.astro-waczuyyp) p:where(.astro-waczuyyp){width:min(1280px,calc(100% - 96px));margin-inline:auto;padding-inline:0}@media(max-width:720px){.status-banner--landing:where(.astro-waczuyyp) p:where(.astro-waczuyyp){width:calc(100% - 32px)}}.yano-brand:where(.astro-jmtqbhzu){display:flex;min-width:0;align-items:center;gap:10px;color:inherit;text-decoration:none;white-space:nowrap}.mark:where(.astro-jmtqbhzu){width:38px;height:38px;flex:0 0 auto}.wing:where(.astro-jmtqbhzu){fill:var(--yano-mark-wing, #f2f5ef)}.fin:where(.astro-jmtqbhzu){fill:#9af0d4}:root[data-theme=light] .mark:where(.astro-jmtqbhzu){--yano-mark-wing: #17242c}.wordmark:where(.astro-jmtqbhzu){font-family:Space Grotesk,system-ui,sans-serif;font-size:2rem;font-weight:700;line-height:1;letter-spacing:-2px}.extension:where(.astro-jmtqbhzu){display:inline-block;margin-left:5px;color:var(--sl-color-accent-high, #9af0d4)}.slash:where(.astro-jmtqbhzu){padding-inline:8px;color:var(--sl-color-gray-4, #536b76);font:400 2rem/1 Space Grotesk,system-ui,sans-serif}.caption:where(.astro-jmtqbhzu){color:var(--sl-color-gray-3, #a7bac3);font:500 .625rem/1.4 DM Sans,system-ui,sans-serif;letter-spacing:1.5px}@media(max-width:80rem){.slash:where(.astro-jmtqbhzu),.caption:where(.astro-jmtqbhzu){display:none}}
+</style><script type="module" src="/_astro/page.B_tncCx8.js"></script></head> <body class="astro-bguv2lll"> <a href="#_top" class="astro-7q3lir66">Skip to content</a> <div class="page sl-flex astro-vrdttmbt"> <header class="header astro-vrdttmbt"><div class="header astro-kmkmnagf"> <div class="title-wrapper sl-flex astro-kmkmnagf"> <a class="yano-brand astro-jmtqbhzu" href="/" aria-label="Yano X home"> <!-- The mark from public/logo.svg, inlined so its colours follow the theme. --> <svg class="mark astro-jmtqbhzu" viewBox="-0.1 4.1 96 96" width="38" height="38" aria-hidden="true" focusable="false"> <polygon class="wing astro-jmtqbhzu" points="79.25,14.11 11.45,46.01 37.37,55.98"></polygon> <polygon class="wing astro-jmtqbhzu" points="85.89,20.75 53.99,88.55 44.02,62.63"></polygon> <polygon class="fin astro-jmtqbhzu" points="24.44,73.77 3.26,77.50 4.17,82.62 25.34,78.89"></polygon> <polygon class="fin astro-jmtqbhzu" points="21.11,74.66 17.38,95.83 22.50,96.74 26.23,75.56"></polygon> <polygon class="fin astro-jmtqbhzu" points="92.54,7.46 89.05,14.61 25.24,78.42 21.58,74.76 85.39,10.95"></polygon> </svg> <span class="wordmark astro-jmtqbhzu" translate="no">yano<span class="extension astro-jmtqbhzu">x</span></span> <span class="slash astro-jmtqbhzu" aria-hidden="true">/</span><span class="caption astro-jmtqbhzu">BUILD SHARED TRUST</span> </a> </div> <div class="sl-flex print:hidden astro-kmkmnagf"> <site-search class="astro-kmkmnagf astro-v37mnknz" data-translations="{&quot;placeholder&quot;:&quot;Search&quot;}"> <button data-open-modal disabled aria-label="Search" aria-keyshortcuts="Control+K" class="astro-v37mnknz"> <svg aria-hidden="true" class="astro-v37mnknz astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M21.71 20.29 18 16.61A9 9 0 1 0 16.61 18l3.68 3.68a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.39ZM11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z"/></svg> <span class="sl-hidden md:sl-block astro-v37mnknz" aria-hidden="true">Search</span> <kbd class="sl-hidden md:sl-flex astro-v37mnknz" style="display: none;"> <kbd class="astro-v37mnknz">Ctrl</kbd><kbd class="astro-v37mnknz">K</kbd> </kbd> </button> <dialog style="padding:0" aria-label="Search" class="astro-v37mnknz"> <div class="dialog-frame sl-flex astro-v37mnknz">  <button data-close-modal class="sl-flex md:sl-hidden astro-v37mnknz"> Cancel </button> <div class="search-container astro-v37mnknz"> <div id="starlight__search" class="astro-v37mnknz"></div> </div> </div> </dialog> </site-search>  <script>
+	(() => {
+		const openBtn = document.querySelector('button[data-open-modal]');
+		const shortcut = openBtn?.querySelector('kbd');
+		if (!openBtn || !(shortcut instanceof HTMLElement)) return;
+		const platformKey = shortcut.querySelector('kbd');
+		if (platformKey && /(Mac|iPhone|iPod|iPad)/i.test(navigator.platform)) {
+			platformKey.textContent = '⌘';
+			openBtn.setAttribute('aria-keyshortcuts', 'Meta+K');
+		}
+		shortcut.style.display = '';
+	})();
+</script> <script type="module" src="/_astro/Search.astro_astro_type_script_index_0_lang.CZEeVnww.js"></script>  </div> <div class="sl-hidden md:sl-flex print:hidden right-group astro-kmkmnagf"> <div class="sl-flex social-icons astro-kmkmnagf"> <a href="https://github.com/bloxbean/yano-x" rel="me" class="sl-flex astro-wy4te6ga"><span class="sr-only astro-wy4te6ga">GitHub</span><svg aria-hidden="true" class="astro-wy4te6ga astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M12 .3a12 12 0 0 0-3.8 23.38c.6.12.83-.26.83-.57L9 21.07c-3.34.72-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.08-.74.09-.73.09-.73 1.2.09 1.83 1.24 1.83 1.24 1.08 1.83 2.81 1.3 3.5 1 .1-.78.42-1.31.76-1.61-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.14-.3-.54-1.52.1-3.18 0 0 1-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.28-1.55 3.29-1.23 3.29-1.23.64 1.66.24 2.88.12 3.18a4.65 4.65 0 0 1 1.23 3.22c0 4.61-2.8 5.63-5.48 5.92.42.36.81 1.1.81 2.22l-.01 3.29c0 .31.2.69.82.57A12 12 0 0 0 12 .3Z"/></svg></a> </div> <starlight-theme-select>  <label style="--sl-select-width: 6.25em" class="astro-4yphtoen"> <span class="sr-only astro-4yphtoen">Select theme</span> <svg aria-hidden="true" class="icon label-icon astro-4yphtoen astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M21 14h-1V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v7H3a1 1 0 0 0-1 1v2a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-2a1 1 0 0 0-1-1ZM6 7a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v7H6V7Zm14 10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-1h16v1Z"/></svg> <select autocomplete="off" class="astro-4yphtoen"> <option value="dark" class="astro-4yphtoen">Dark</option><option value="light" class="astro-4yphtoen">Light</option><option value="auto" selected class="astro-4yphtoen">Auto</option> </select> <svg aria-hidden="true" class="icon caret astro-4yphtoen astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M17 9.17a1 1 0 0 0-1.41 0L12 12.71 8.46 9.17a1 1 0 1 0-1.41 1.42l4.24 4.24a1.002 1.002 0 0 0 1.42 0L17 10.59a1.002 1.002 0 0 0 0-1.42Z"/></svg> </label> </starlight-theme-select>  <script>
+	StarlightThemeProvider.updatePickers();
+</script> <script type="module">const r="starlight-theme",o=e=>e==="auto"||e==="dark"||e==="light"?e:"auto",c=()=>o(typeof localStorage<"u"&&localStorage.getItem(r));function n(e){typeof localStorage<"u"&&localStorage.setItem(r,e==="light"||e==="dark"?e:"")}const l=()=>matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";function t(e){StarlightThemeProvider.updatePickers(e),document.documentElement.dataset.theme=e==="auto"?l():e,n(e)}matchMedia("(prefers-color-scheme: light)").addEventListener("change",()=>{c()==="auto"&&t("auto")});class s extends HTMLElement{constructor(){super(),t(c()),this.querySelector("select")?.addEventListener("change",a=>{a.currentTarget instanceof HTMLSelectElement&&t(o(a.currentTarget.value))})}}customElements.define("starlight-theme-select",s);</script> <script type="module">class s extends HTMLElement{constructor(){super();const e=this.querySelector("select");e&&(e.addEventListener("change",t=>{t.currentTarget instanceof HTMLSelectElement&&(window.location.pathname=t.currentTarget.value)}),window.addEventListener("pageshow",t=>{if(!t.persisted)return;const n=e.querySelector("option[selected]")?.index;n!==e.selectedIndex&&(e.selectedIndex=n??0)}))}}customElements.define("starlight-lang-select",s);</script> </div> </div></header> <nav class="sidebar print:hidden astro-vrdttmbt" aria-label="Main"> <starlight-menu-button class="print:hidden astro-jif73yzw"> <button aria-expanded="false" aria-label="Menu" aria-controls="starlight__sidebar" class="sl-flex md:sl-hidden astro-jif73yzw"> <svg aria-hidden="true" class="open-menu astro-jif73yzw astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M3 8h18a1 1 0 1 0 0-2H3a1 1 0 0 0 0 2Zm18 8H3a1 1 0 0 0 0 2h18a1 1 0 0 0 0-2Zm0-5H3a1 1 0 0 0 0 2h18a1 1 0 0 0 0-2Z"/></svg> <svg aria-hidden="true" class="close-menu astro-jif73yzw astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="m13.41 12 6.3-6.29a1.004 1.004 0 1 0-1.42-1.42L12 10.59l-6.29-6.3a1.004 1.004 0 0 0-1.42 1.42l6.3 6.29-6.3 6.29a1 1 0 0 0 0 1.42.998.998 0 0 0 1.42 0l6.29-6.3 6.29 6.3a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.42L13.41 12Z"/></svg> </button> </starlight-menu-button> <script type="module">class s extends HTMLElement{constructor(){super(),this.btn=this.querySelector("button"),this.btn.addEventListener("click",()=>this.toggleExpanded());const t=this.closest("nav");t&&t.addEventListener("keyup",e=>this.closeOnEscape(e))}setExpanded(t){this.setAttribute("aria-expanded",String(t)),document.body.toggleAttribute("data-mobile-menu-expanded",t)}toggleExpanded(){this.setExpanded(this.getAttribute("aria-expanded")!=="true")}closeOnEscape(t){t.code==="Escape"&&(this.setExpanded(!1),this.btn.focus())}}customElements.define("starlight-menu-button",s);</script>  <div id="starlight__sidebar" class="sidebar-pane astro-vrdttmbt"> <div class="sidebar-content sl-flex astro-vrdttmbt"> <sl-sidebar-state-persist data-hash="03xjvvg" class="astro-kku4brbg"> <script aria-hidden="true">
+		(() => {
+			try {
+				if (!matchMedia('(min-width: 50em)').matches) return;
+				/** @type {HTMLElement | null} */
+				const target = document.querySelector('sl-sidebar-state-persist');
+				const state = JSON.parse(sessionStorage.getItem('sl-sidebar-state') || '0');
+				if (!target || !state || target.dataset.hash !== state.hash) return;
+				window._starlightScrollRestore = state.scroll;
+				customElements.define(
+					'sl-sidebar-restore',
+					class SidebarRestore extends HTMLElement {
+						connectedCallback() {
+							try {
+								const idx = parseInt(this.dataset.index || '');
+								const details = this.closest('details');
+								if (details && typeof state.open[idx] === 'boolean') details.open = state.open[idx];
+							} catch {}
+						}
+					}
+				);
+			} catch {}
+		})();
+	</script>  <ul class="top-level astro-3ii7xxms"> <li class="astro-3ii7xxms"> <details open class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Start here</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="0"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/start-here/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Your learning path</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/start-here/what-is-an-app-ledger/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">What is an app ledger?</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/start-here/why-yano-x/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Why Yano X</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/start-here/quickstart/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Local showcase</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/start-here/release-downloads/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Release downloads</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/start-here/build-from-source/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Build from source</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/start-here/use-cases/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Use cases</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/start-here/faq/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">FAQ</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Learn</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="1"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/concepts/architecture/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Architecture</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/consensus-and-finality/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Consensus and finality</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/chain-identity/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Chain identity</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/state-and-proofs/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">State and proofs</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/where-data-lives/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Where data lives</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/recovery/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Restart and recovery</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/effects/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Effects</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/observations/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">External observations</span> <span class="sl-badge note small  astro-3ii7xxms astro-avdet4wd">Preview</span> </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/anchoring/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Cardano anchoring</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/trust-model/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Keys and trust</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/topic-policies/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Topic policies and sessions</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/concepts/determinism-rules/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Determinism rules</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Tutorials</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="2"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/tutorials/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">App Ledger Tutorials</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/tutorials/01-first-app-chain/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Tutorial 1 — Your First App Ledger</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/tutorials/02-registry-and-proofs/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Tutorial 2 — A Provable Shared Registry</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/tutorials/03-stock-state-machines/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Tutorial 3 — Choose a Stock State Machine</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/tutorials/04-evidence-publication/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Tutorial 4 — Publish and Verify Immutable Evidence</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/tutorials/05-domain-role-approvals/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Tutorial 5 — Generic Domain Actors and Role-Aware Approval</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/tutorials/06-webhook-effects/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Tutorial 6 — Invoke an External HTTP Endpoint Safely</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/tutorials/07-anchors-and-verification/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Tutorial 7 — Connect an App Proof to Cardano</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/tutorials/08-plugins-and-composites/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Tutorial 8 — Extend Yano Without Forking It</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/tutorials/09-from-demo-to-pilot/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Tutorial 9 — From Local Demo to a Permissioned Pilot</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">State machines</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="3"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/state-machines/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">State machines</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/state-machines/approvals/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">approvals</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/state-machines/authenticated-map/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">authenticated-map</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/state-machines/authenticated-map-validation/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">authenticated-map value validation</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/state-machines/balances/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">balances</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/state-machines/doc-trail/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">doc-trail</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/state-machines/kv-registry/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">kv-registry</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/state-machines/ordered-log/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">ordered-log</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/state-machines/role-approvals/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">role-approvals</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Recipes</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="4"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/recipes/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Recipe catalog</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/recipes/choosing-a-recipe/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Choosing a recipe</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/recipes/topics-getting-started/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Get started with topics</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/recipes/topic-session-keys/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Protect a topic with session keys</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Declarative bindings</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="5"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/bindings/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Learning path</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/bindings/first-workflow/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">1. Your first workflow</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/bindings/conditions-and-mappings/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">2. Conditions and mappings</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/bindings/approval-workflows/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">3. Approval workflows</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/bindings/java-integration/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">4. Java integration</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/bindings/operations-and-upgrades/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">5. Operations and upgrades</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/bindings/guided-editor/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">6. Studio editor</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/bindings/admission-rules/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">7. Admission rules</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/bindings/typed-views/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">8. Typed views</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Plugin framework</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="6"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/plugins/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">The extension ladder</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/plugins/scaffold-sign-install/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Scaffold, sign, install</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/plugins/spi-and-manifest/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">SPI and manifest</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/plugins/how-plugins-load/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">How plugins load</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/plugins/consensus-rules/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Consensus rules</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/plugins/testing-and-deployment/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Testing and deployment</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details open class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Deployment</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="7"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/deployment/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Deploy Yano X</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/add-chain/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Grow and change your application</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/configure/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Set up an application with other operators</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/connectors/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Optional first-party connectors</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/operators/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Run your node on a server</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/payments-chain/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Run a payments chain</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/payments-gateway-runbook/" aria-current="page" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Payments gateway runbook: public networks</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/production/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">From demonstration to production</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/profile-governance/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Composite profile governance</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/sizing/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Sizing and performance</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/deployment/troubleshooting/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Troubleshooting</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Products</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="8"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/products/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Overview</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/products/evidence/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Evidence</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/products/cardano-history/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Cardano History</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/products/eutxo/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">eUTxO ledger</span> <span class="sl-badge caution small  astro-3ii7xxms astro-avdet4wd">Experimental</span> </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">AI agents</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="9"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/ai/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Using Yano X with AI</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/ai/starter-pack/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">AI Starter Pack</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Reference</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="10"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/reference/cli/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">CLI</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/declarative-bindings/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Declarative bindings</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/declarative-bindings-cli/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Bindings authoring CLI</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/declarative-bindings-upgrades/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Bindings upgrade preflight</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/rest-api/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">REST API</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/capabilities/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Capability catalog</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/configuration/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Configuration</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/modules/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Modules and artifacts</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/migration-adr-064/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Migrating to ADR-064</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/shelf/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Reference shelf</span>  </a> </li><li class="astro-3ii7xxms"> <a href="/reference/glossary/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Glossary</span>  </a> </li> </ul> </details> </li><li class="astro-3ii7xxms"> <details class="astro-3ii7xxms"> <summary class="astro-3ii7xxms"> <span class="group-label astro-3ii7xxms"> <span class="large astro-3ii7xxms">Contributing</span>  </span> <svg aria-hidden="true" class="caret astro-3ii7xxms astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg> </summary> <sl-sidebar-restore data-index="11"></sl-sidebar-restore> <ul class="astro-3ii7xxms"> <li class="astro-3ii7xxms"> <a href="/contributing/" class="astro-3ii7xxms"> <span class="astro-3ii7xxms">Developing Yano X</span>  </a> </li> </ul> </details> </li> </ul>  <script aria-hidden="true">
+		(() => {
+			const scroller = document.getElementById('starlight__sidebar');
+			if (!window._starlightScrollRestore || !scroller) return;
+			scroller.scrollTop = window._starlightScrollRestore;
+			delete window._starlightScrollRestore;
+		})();
+	</script> </sl-sidebar-state-persist> <div class="md:sl-hidden"> <div class="mobile-preferences sl-flex astro-wu23bvmt"> <div class="social-icons astro-wu23bvmt"> <a href="https://github.com/bloxbean/yano-x" rel="me" class="sl-flex astro-wy4te6ga"><span class="sr-only astro-wy4te6ga">GitHub</span><svg aria-hidden="true" class="astro-wy4te6ga astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M12 .3a12 12 0 0 0-3.8 23.38c.6.12.83-.26.83-.57L9 21.07c-3.34.72-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.08-.74.09-.73.09-.73 1.2.09 1.83 1.24 1.83 1.24 1.08 1.83 2.81 1.3 3.5 1 .1-.78.42-1.31.76-1.61-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.14-.3-.54-1.52.1-3.18 0 0 1-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.28-1.55 3.29-1.23 3.29-1.23.64 1.66.24 2.88.12 3.18a4.65 4.65 0 0 1 1.23 3.22c0 4.61-2.8 5.63-5.48 5.92.42.36.81 1.1.81 2.22l-.01 3.29c0 .31.2.69.82.57A12 12 0 0 0 12 .3Z"/></svg></a> </div> <starlight-theme-select>  <label style="--sl-select-width: 6.25em" class="astro-4yphtoen"> <span class="sr-only astro-4yphtoen">Select theme</span> <svg aria-hidden="true" class="icon label-icon astro-4yphtoen astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M21 14h-1V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v7H3a1 1 0 0 0-1 1v2a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-2a1 1 0 0 0-1-1ZM6 7a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v7H6V7Zm14 10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-1h16v1Z"/></svg> <select autocomplete="off" class="astro-4yphtoen"> <option value="dark" class="astro-4yphtoen">Dark</option><option value="light" class="astro-4yphtoen">Light</option><option value="auto" selected class="astro-4yphtoen">Auto</option> </select> <svg aria-hidden="true" class="icon caret astro-4yphtoen astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;"><path d="M17 9.17a1 1 0 0 0-1.41 0L12 12.71 8.46 9.17a1 1 0 1 0-1.41 1.42l4.24 4.24a1.002 1.002 0 0 0 1.42 0L17 10.59a1.002 1.002 0 0 0 0-1.42Z"/></svg> </label> </starlight-theme-select>  <script>
+	StarlightThemeProvider.updatePickers();
+</script>   </div> </div> </div> </div> </nav> <div class="main-frame astro-vrdttmbt">  <script type="module">const a=document.getElementById("starlight__sidebar"),n=a?.querySelector("sl-sidebar-state-persist"),o="sl-sidebar-state",i=()=>{let t=[];const e=n?.dataset.hash||"";try{const s=sessionStorage.getItem(o),r=JSON.parse(s||"{}");Array.isArray(r.open)&&r.hash===e&&(t=r.open)}catch{}return{hash:e,open:t,scroll:a?.scrollTop||0}},c=t=>{try{sessionStorage.setItem(o,JSON.stringify(t))}catch{}},d=()=>c(i()),l=(t,e)=>{const s=i();s.open[e]=t,c(s)};n?.addEventListener("click",t=>{if(!(t.target instanceof Element))return;const e=t.target.closest("summary")?.closest("details");if(!e)return;const s=e.querySelector("sl-sidebar-restore"),r=parseInt(s?.dataset.index||"");isNaN(r)||l(!e.open,r)});addEventListener("visibilitychange",()=>{document.visibilityState==="hidden"&&d()});addEventListener("pageHide",d);</script> <div class="lg:sl-flex astro-67yu43on"> <aside class="right-sidebar-container print:hidden astro-67yu43on"> <div class="right-sidebar astro-67yu43on"> <div class="lg:sl-hidden astro-pb3aqygn"><mobile-starlight-toc data-min-h="2" data-max-h="3" class="astro-doynk5tl"><nav aria-labelledby="starlight__on-this-page--mobile" class="astro-doynk5tl"><details id="starlight__mobile-toc" class="astro-doynk5tl"><summary id="starlight__on-this-page--mobile" class="sl-flex astro-doynk5tl"><span class="toggle sl-flex astro-doynk5tl">On this page<svg aria-hidden="true" class="caret astro-doynk5tl astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1rem;"><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></span><span class="display-current astro-doynk5tl"></span></summary><div class="dropdown astro-doynk5tl"><ul class="isMobile astro-gnoq344e" style="--depth: 0;"> <li class="astro-gnoq344e" style="--depth: 0;"> <a href="#_top" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">Overview</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#1-what-changes-on-a-public-network" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">1. What changes on a public network</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#2-who-holds-what" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">2. Who holds what</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#3-pre-flight" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">3. Pre-flight</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#4-budget" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">4. Budget</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#5-the-ceremony-on-preprod-as-a-rehearsal" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">5. The ceremony on preprod, as a rehearsal</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#6-interruptions-restarts-and-recovery" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">6. Interruptions, restarts and recovery</span> </a> <ul class="isMobile astro-gnoq344e" style="--depth: 1;"> <li class="astro-gnoq344e" style="--depth: 1;"> <a href="#every-step-is-safe-to-run-again" class="astro-gnoq344e" style="--depth: 1;"> <span class="astro-gnoq344e" style="--depth: 1;">Every step is safe to run again</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 1;"> <a href="#lost-files" class="astro-gnoq344e" style="--depth: 1;"> <span class="astro-gnoq344e" style="--depth: 1;">Lost files</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 1;"> <a href="#what-needs-a-new-ceremony" class="astro-gnoq344e" style="--depth: 1;"> <span class="astro-gnoq344e" style="--depth: 1;">What needs a new ceremony</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 1;"> <a href="#restart-behaviour" class="astro-gnoq344e" style="--depth: 1;"> <span class="astro-gnoq344e" style="--depth: 1;">Restart behaviour</span> </a>  </li> </ul> </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#7-members-and-roles" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">7. Members and roles</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#8-users-deposits-exits-and-the-forced-inbox" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">8. Users: deposits, exits and the forced inbox</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#9-monitoring-and-verification-checks" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">9. Monitoring and verification checks</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#10-troubleshooting" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">10. Troubleshooting</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#11-mainnet-gates" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">11. Mainnet gates</span> </a>  </li> </ul></div></details></nav></mobile-starlight-toc><script type="module" src="/_astro/MobileTableOfContents.astro_astro_type_script_index_0_lang.hwBsy0Mo.js"></script></div><div class="right-sidebar-panel sl-hidden lg:sl-block astro-pb3aqygn"><div class="sl-container astro-pb3aqygn"><starlight-toc data-min-h="2" data-max-h="3"><nav aria-labelledby="starlight__on-this-page"><h2 id="starlight__on-this-page">On this page</h2><ul class="astro-gnoq344e" style="--depth: 0;"> <li class="astro-gnoq344e" style="--depth: 0;"> <a href="#_top" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">Overview</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#1-what-changes-on-a-public-network" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">1. What changes on a public network</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#2-who-holds-what" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">2. Who holds what</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#3-pre-flight" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">3. Pre-flight</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#4-budget" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">4. Budget</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#5-the-ceremony-on-preprod-as-a-rehearsal" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">5. The ceremony on preprod, as a rehearsal</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#6-interruptions-restarts-and-recovery" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">6. Interruptions, restarts and recovery</span> </a> <ul class="astro-gnoq344e" style="--depth: 1;"> <li class="astro-gnoq344e" style="--depth: 1;"> <a href="#every-step-is-safe-to-run-again" class="astro-gnoq344e" style="--depth: 1;"> <span class="astro-gnoq344e" style="--depth: 1;">Every step is safe to run again</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 1;"> <a href="#lost-files" class="astro-gnoq344e" style="--depth: 1;"> <span class="astro-gnoq344e" style="--depth: 1;">Lost files</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 1;"> <a href="#what-needs-a-new-ceremony" class="astro-gnoq344e" style="--depth: 1;"> <span class="astro-gnoq344e" style="--depth: 1;">What needs a new ceremony</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 1;"> <a href="#restart-behaviour" class="astro-gnoq344e" style="--depth: 1;"> <span class="astro-gnoq344e" style="--depth: 1;">Restart behaviour</span> </a>  </li> </ul> </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#7-members-and-roles" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">7. Members and roles</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#8-users-deposits-exits-and-the-forced-inbox" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">8. Users: deposits, exits and the forced inbox</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#9-monitoring-and-verification-checks" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">9. Monitoring and verification checks</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#10-troubleshooting" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">10. Troubleshooting</span> </a>  </li><li class="astro-gnoq344e" style="--depth: 0;"> <a href="#11-mainnet-gates" class="astro-gnoq344e" style="--depth: 0;"> <span class="astro-gnoq344e" style="--depth: 0;">11. Mainnet gates</span> </a>  </li> </ul></nav></starlight-toc><script type="module" src="/_astro/TableOfContents.astro_astro_type_script_index_0_lang.FuRcXuRY.js"></script></div></div> </div> </aside> <div class="main-pane astro-67yu43on">  <main data-pagefind-body class="astro-bguv2lll" lang="en" dir="ltr">  <div class="status-banner-frame astro-6picfro5"> <aside class="status-banner status-banner--docs astro-waczuyyp" aria-label="Project status" data-pagefind-ignore> <p class="astro-waczuyyp"> <strong class="status-banner__label astro-waczuyyp">Active development</strong> <span class="astro-waczuyyp">
+Yano X is working toward its first developer preview. Until then, explore the docs to learn the
+      ideas behind Yano X and what it makes possible.
+</span> <a class="status-banner__link astro-waczuyyp" href="https://github.com/bloxbean/yano-x">Follow on GitHub ↗</a> </p> </aside> </div>   <div class="content-panel astro-7nkwcw3z"> <div class="sl-container astro-7nkwcw3z"> <h1 id="_top" class="astro-j6tvhyss">Payments gateway runbook: public networks</h1> </div> </div> <div class="content-panel astro-7nkwcw3z"> <div class="sl-container astro-7nkwcw3z"> <div class="sl-markdown-content"> <ul>
+<li><strong>Goal:</strong> set up, check and run an <code dir="auto">asset-payments</code> chain and its Cardano
+gateway on preview or preprod, with operators on separate machines, and know
+what must hold before any mainnet use.</li>
+<li><strong>Before you start:</strong> run the DevKit walk-through in
+<a href="/deployment/payments-chain/">run a payments chain</a> once; this page uses the same
+commands and does not repeat what they print. Each operator runs their node
+on their own server, as in <a href="/deployment/operators/">run your node on a server</a>.</li>
+<li><strong>Outcome:</strong> a rehearsed deployment with its evidence recorded, the
+monitoring an operator keeps on it, and the recovery, membership, user-exit
+and mainnet procedures in one place.</li>
+</ul>
+<p>Yano is pre-release. The payments ledger and its Cardano gateway are under
+active development, and their scripts have not been audited: a deployment must
+not hold material funds. Nothing on this page has been run on a public
+network yet. Its commands, flags, files and messages are those of the current
+release, which the DevKit walk-through exercises. The project’s own preprod
+rehearsal of this runbook is authorized by the Yano X maintainer, and
+<a href="#11-mainnet-gates">the mainnet gates</a> apply before any mainnet use.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="1-what-changes-on-a-public-network">1. What changes on a public network</h2><a class="sl-anchor-link" href="#1-what-changes-on-a-public-network"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “1. What changes on a public network”</span></a></div>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th></th><th>DevKit</th><th>preview, preprod</th><th>mainnet</th></tr></thead><tbody><tr><td><code dir="auto">new --network</code></td><td><code dir="auto">devkit</code></td><td><code dir="auto">preview</code>, <code dir="auto">preprod</code></td><td><code dir="auto">mainnet</code></td></tr><tr><td>Funding</td><td>DevKit’s faucet, automatic</td><td>each command prints an address and waits for the operator’s funds</td><td>as preprod</td></tr><tr><td>L1 API for <code dir="auto">gateway prepare</code> and <code dir="auto">gateway deploy</code></td><td>DevKit’s, found for you</td><td><code dir="auto">--l1 &#x3C;url></code>, required</td><td>as preprod</td></tr><tr><td>L1 API for <code dir="auto">gateway verify</code></td><td>this node’s own</td><td>this node’s own</td><td>this node’s own</td></tr><tr><td>L1 API for <code dir="auto">gateway role</code></td><td>DevKit’s</td><td>this node’s own, or <code dir="auto">--l1 &#x3C;url></code></td><td>as preprod</td></tr><tr><td>L1 stability depth</td><td>2 blocks</td><td>36 blocks (sealed by <code dir="auto">seal</code>; <code dir="auto">gateway prepare</code> always waits 36)</td><td>36 blocks</td></tr><tr><td>Validity window of each gateway step</td><td>150 slots</td><td>7,200 slots (2 hours)</td><td>7,200 slots</td></tr><tr><td>Paying steps</td><td>no prompt</td><td>the cost is shown and confirmed; <code dir="auto">--yes</code> confirms in scripts</td><td>the operator types <code dir="auto">mainnet</code>; <code dir="auto">--yes</code> never confirms it</td></tr><tr><td>Exit by proof</td><td>after <code dir="auto">exit-delay-ms</code>, on the wall clock</td><td>after <code dir="auto">exit-delay-ms</code>, on the wall clock</td><td>not drilled</td></tr></tbody></table>
+<p>At about 20 seconds per block, 36 blocks are about 12 minutes, so every L1
+step on a public network takes that long to become stable. The gateway
+commands give up after <code dir="auto">--timeout</code> seconds (900 by default; <code dir="auto">anchor</code> 600).
+Pass <code dir="auto">--timeout 3600</code> on a public network. Running a command again after a
+timeout is always safe (section 6).</p>
+<p><strong>The <code dir="auto">--l1</code> endpoint.</strong> <code dir="auto">gateway prepare</code> runs before any node exists, so the
+lead needs a Blockfrost-compatible API on the application’s network. The
+command sends no usable provider key, so a hosted Blockfrost project refuses
+it: use an endpoint that accepts requests without one, for example a Yaci Store
+or another Yano node that you run against preprod. The command reads the
+endpoint’s network magic first and refuses an endpoint on another network
+before it reads, signs or pays anything. The L1 API is not trusted for the
+deployment’s correctness: every operator checks the result through their own
+node at <code dir="auto">gateway verify</code>. The lead’s own payments rely on what it reports
+(whether a transaction is on L1 and stable decides whether a step is
+confirmed or replaced), so the lead runs it or trusts whoever does.</p>
+<p><strong>This release deploys dedicated vaults only.</strong> <code dir="auto">gateway prepare</code> refuses a
+plan with an open vault, and CIP-113 vaults and issuer controls are not part of
+the plan. The vault set is fixed at genesis: adding a vault later needs a new
+application.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="2-who-holds-what">2. Who holds what</h2><a class="sl-anchor-link" href="#2-who-holds-what"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “2. Who holds what”</span></a></div>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Role</th><th>Who</th><th>Holds, in their node directory</th><th>Pays for</th></tr></thead><tbody><tr><td>Coordinator</td><td>runs <code dir="auto">new</code> and <code dir="auto">seal</code>; usually an operator</td><td>the draft and the sealed <code dir="auto">.chain</code> file (public), in the directory where <code dir="auto">new</code> ran (or its <code dir="auto">--output</code>); <code dir="auto">seal</code> writes the sealed file beside the draft</td><td>nothing</td></tr><tr><td>Lead (deployer)</td><td>the first operator in <code dir="auto">--operators</code></td><td><code dir="auto">secrets/gateway.key</code> (deployer wallet), <code dir="auto">secrets/anchor.key</code> (anchor wallet), <code dir="auto">gateway/&#x3C;app>/&#x3C;chain>.prepare.json</code>, <code dir="auto">gateway/&#x3C;app>/&#x3C;chain>.journal.json</code></td><td>the seed transaction, the gateway deployment, the anchor bootstrap and anchors</td></tr><tr><td>Operators</td><td>every member</td><td><code dir="auto">secrets/</code> (member key, API key), <code dir="auto">gateway/&#x3C;app>/&#x3C;chain>.node.json</code> (written by <code dir="auto">gateway verify</code> and <code dir="auto">gateway role</code>)</td><td>nothing; every member co-signs anchors and <code dir="auto">Settle</code></td></tr><tr><td>Settlement owner</td><td>exactly one member</td><td><code dir="auto">secrets/settlement-fee.key</code></td><td><code dir="auto">Settle</code> and <code dir="auto">Accept</code> fees and collateral</td></tr><tr><td>Exit relayer</td><td>one or more members</td><td><code dir="auto">secrets/settlement-fee.key</code></td><td>relayed <code dir="auto">Exit</code> and proved <code dir="auto">Accept</code> fees</td></tr><tr><td>Users</td><td>anyone with a CIP-30 wallet</td><td>their own keys</td><td>their own deposits, forced requests and exits</td></tr></tbody></table>
+<p>No key is sealed, printed or sent; only public files travel: the draft, member
+cards, the sealed file, the deploy record <code dir="auto">&#x3C;app>.&#x3C;chain>.gateway.json</code> and the
+manifest <code dir="auto">&#x3C;app>.&#x3C;chain>.exit-manifest.json</code>. The prepare record and the deploy
+journal hold signed transactions, never keys.</p>
+<p><strong>Back up</strong> each node directory as <a href="/deployment/operators/#what-to-back-up-and-monitor">run your node on a server</a>
+says, with these files in it, and the coordinator’s draft and sealed file from
+the directory where <code dir="auto">new</code> ran (a joined node keeps its own copy of the sealed
+file at <code dir="auto">yano-node/apps/paydemo.chain</code>). The lead’s member key matters for the
+application’s whole life: with the default fixed sequencing the lead is the
+chain’s fixed proposer, which cannot be removed, so losing that key means a
+new application, even after the gateway is ready
+(<a href="/deployment/add-chain/#recover-from-a-lost-key">add-chain</a>). The lead’s
+<code dir="auto">secrets/anchor.key</code> matters until the anchor thread is confirmed (step 7);
+after that, anchoring can move to a new anchor wallet, as when the anchor
+leader moves (section 7); with deploy steps still pending, the lead runs
+<code dir="auto">anchor</code> again first, which creates a replacement anchor wallet on the lead. <code dir="auto">secrets/gateway.key</code> matters until the deployment
+is complete. Losing either before then means a new ceremony (section 6).</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="3-pre-flight">3. Pre-flight</h2><a class="sl-anchor-link" href="#3-pre-flight"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “3. Pre-flight”</span></a></div>
+<p>Go through this list before the coordinator runs <code dir="auto">new</code>. Record each answer;
+the rehearsal evidence in section 5 refers to it.</p>
+<p><strong>Every operator</strong></p>
+<ul class="contains-task-list">
+<li class="task-list-item"><input type="checkbox" disabled> The same extracted Yano X JVM release as the coordinator, Java 25,
+<code dir="auto">curl</code> and <code dir="auto">jq</code>. After <code dir="auto">start</code>, the <code dir="auto">Plugins:</code> line of <code dir="auto">status</code> must
+match on every member.</li>
+<li class="task-list-item"><input type="checkbox" disabled> A server with a host name the other members reach, the node-to-node and
+HTTP ports open between members (default <code dir="auto">13337</code> and <code dir="auto">8080</code>), and
+systemd available: <code dir="auto">join</code> writes the service unit, so the node is
+installed as a service after step 5
+(<a href="/deployment/operators/">run your node on a server</a>).</li>
+<li class="task-list-item"><input type="checkbox" disabled> The system clock synchronized (NTP). Members check the validity
+interval of each transaction they co-sign against their own L1 tip:
+they refuse one whose validity start is more than 5 minutes ahead of it,
+or whose end is more than 15 minutes ahead of it.</li>
+<li class="task-list-item"><input type="checkbox" disabled> Room for the node to sync the public network: on preview, preprod or
+mainnet every node syncs Cardano itself after <code dir="auto">start</code>, and <code dir="auto">status</code>
+shows <code dir="auto">syncing: about N hours behind</code> until <code dir="auto">up to date</code>.</li>
+<li class="task-list-item"><input type="checkbox" disabled> Monitoring from section 9 ready to switch on, and someone on call.</li>
+<li class="task-list-item"><input type="checkbox" disabled> A backup location for the node directory.</li>
+</ul>
+<p><strong>The lead</strong></p>
+<ul class="contains-task-list">
+<li class="task-list-item"><input type="checkbox" disabled> A <code dir="auto">--l1</code> endpoint on the network that needs no API key (section 1).</li>
+<li class="task-list-item"><input type="checkbox" disabled> The budget in section 4, in a wallet the lead controls, ready to send
+to the addresses <code dir="auto">gateway prepare</code> and <code dir="auto">anchor</code> print, and approved by
+whoever pays for it.</li>
+<li class="task-list-item"><input type="checkbox" disabled> Time to run the steps 3, 7 and 8 of section 5 without long gaps: the
+gateway is not ready, and no deposit is offered, until <code dir="auto">gateway deploy</code>
+has run after <code dir="auto">anchor</code>.</li>
+</ul>
+<p><strong>The coordinator and the operators together</strong></p>
+<ul class="contains-task-list">
+<li class="task-list-item"><input type="checkbox" disabled> The plan: the vault list (<code dir="auto">lovelace:ADA:6</code>, plus each token as
+<code dir="auto">&#x3C;policy id>.&#x3C;asset name hex>:&#x3C;ticker>:&#x3C;decimals></code>), <code dir="auto">exit-delay-ms</code>
+and the escape-hatch timeouts. Their defaults and bounds are in
+<a href="/deployment/payments-chain/#1-choose-the-plan">the plan table</a>. For a rehearsal,
+<code dir="auto">exit-delay-ms=21600000</code> (the 6-hour minimum) lets the exit drill finish
+the same day.</li>
+<li class="task-list-item"><input type="checkbox" disabled> Who is the settlement owner (exactly one) and who relays exits.</li>
+<li class="task-list-item"><input type="checkbox" disabled> Where the sealed file and the manifest will be published for users, and
+who hosts an exit app with a pinned manifest (section 8). Publish
+nothing about the deployment beyond the operators until every node has
+started (step 6): a forced request minted before the nodes follow L1
+blocks the launch.</li>
+<li class="task-list-item"><input type="checkbox" disabled> No membership change is planned before the gateway is ready (section 7).</li>
+<li class="task-list-item"><input type="checkbox" disabled> A call for the fingerprint and gateway summary comparison (step 5).</li>
+</ul>
+<div class="sl-heading-wrapper level-h2"><h2 id="4-budget">4. Budget</h2><a class="sl-anchor-link" href="#4-budget"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “4. Budget”</span></a></div>
+<p>Amounts are estimates from the release’s own sizing, before fees; each
+paying command prints what it still needs. For <code dir="auto">N</code> dedicated vaults:</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Wallet</th><th>Asked for by</th><th>Amount</th><th>Where it goes</th></tr></thead><tbody><tr><td>Deployer (<code dir="auto">secrets/gateway.key</code>)</td><td><code dir="auto">gateway prepare</code></td><td>the seed outputs, <code dir="auto">20 + 45 × N</code> ADA, plus about <code dir="auto">95 × N</code> ADA for the deployment, plus 20 ADA headroom for fees: 180 ADA for one vault, 320 ADA for two</td><td>10 ADA of seed output 0 goes to the anchor wallet. Each vault’s 16 shard outputs hold 2 ADA each and the exit-mode thread output 2 ADA, locked for the deployment’s life. Each vault’s reference script (about 69 ADA) and shard reference script (about 22 ADA) stay locked at an unspendable address for good. Each vault’s floor top-up (<code dir="auto">continuation-floor</code>, 2 ADA by default) becomes vault custody. The rest returns to the deployer as change</td></tr><tr><td>Anchor (<code dir="auto">secrets/anchor.key</code>)</td><td><code dir="auto">anchor</code></td><td>seed output 0 (10 ADA, from the seed transaction), plus a separate pure-ADA amount the lead sends when <code dir="auto">anchor</code> prints the wallet address, before the bootstrap: 100 ADA, as DevKit’s faucet sends</td><td>seed output 0 becomes the anchor thread output. The separate amount pays the bootstrap’s fee and collateral and then each anchor’s fee, about 0.35 ADA per anchor; without it the bootstrap refuses with <code dir="auto">pinned-wallet-unfunded</code>. A chain anchors every 10 blocks by default, and an idle one every 60 minutes: about 8.4 ADA a day when idle, more when busy. Its balance is its spending limit</td></tr><tr><td>Fee wallet of the owner and of each relayer (<code dir="auto">secrets/settlement-fee.key</code>)</td><td><code dir="auto">gateway role</code></td><td>50 ADA each</td><td><code dir="auto">Settle</code>, <code dir="auto">Accept</code> and relayed <code dir="auto">Exit</code> fees, collateral, and min-ADA supplements</td></tr></tbody></table>
+<p><code dir="auto">gateway deploy</code> pays from the deployer’s free funds and never selects a seed
+output: seeds stay reserved for their own step. Before a mass exit, split each
+relaying or accepting fee wallet into at least 16 outputs per vault: each
+<code dir="auto">Accept</code> or <code dir="auto">Exit</code> holds up to three of its wallet’s outputs until L1 passes
+its validity window.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="5-the-ceremony-on-preprod-as-a-rehearsal">5. The ceremony on preprod, as a rehearsal</h2><a class="sl-anchor-link" href="#5-the-ceremony-on-preprod-as-a-rehearsal"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “5. The ceremony on preprod, as a rehearsal”</span></a></div>
+<p>Three operators on separate machines: alice (the lead), bob and carol. Each
+uses the default node directory <code dir="auto">yano-node</code> and the default ports. Replace
+<code dir="auto">&#x3C;l1-url></code> with the lead’s endpoint (section 1) and the host names with your
+own. The <strong>Check</strong> column is what each step’s operator records as evidence.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>#</th><th>Who</th><th>Command</th><th>Check</th></tr></thead><tbody><tr><td>1</td><td>coordinator</td><td><code dir="auto">./yano.sh appchain new paydemo --network preprod --operators alice,bob,carol --chain pay=custom-plugin --answer pay.stateMachine=asset-payments --gateway pay.vaults=lovelace:ADA:6 --gateway pay.exit-delay-ms=21600000 --threshold majority</code></td><td><code dir="auto">paydemo.draft.yaml</code> written, <code dir="auto">3 operators, 2 signatures per block</code></td></tr><tr><td>2</td><td>each operator</td><td><code dir="auto">./yano.sh appchain request paydemo.draft.yaml --name alice --host node-a.example.com</code> (bob and carol with their own name and host)</td><td>each <code dir="auto">&#x3C;name>.member</code> card sent to the coordinator; keys stay in <code dir="auto">secrets/</code></td></tr><tr><td>3</td><td>alice</td><td><code dir="auto">./yano.sh appchain gateway prepare paydemo.draft.yaml --l1 &#x3C;l1-url> --timeout 3600</code></td><td>the deployer and anchor wallet addresses; the cost confirmed; the funds sent; <code dir="auto">seed-transaction: persisted</code>, <code dir="auto">broadcast</code>, <code dir="auto">confirmed</code>; <code dir="auto">Seed transaction … is stable; wrote seed-tx into paydemo.draft.yaml</code>. alice sends the updated draft to the coordinator when she is not the coordinator</td></tr><tr><td>4</td><td>coordinator</td><td><code dir="auto">./yano.sh appchain seal paydemo.draft.yaml</code> (every card beside the draft)</td><td>the chain fingerprint and the <code dir="auto">pay gateway:</code> summary: domain, seed transaction, thread policies, vault addresses, timeouts, derivation digest</td></tr><tr><td>5</td><td>each operator</td><td><code dir="auto">./yano.sh appchain join paydemo.chain --expect-fingerprint &#x3C;fingerprint></code></td><td>on the call: the fingerprint, each key id, and the <code dir="auto">pay gateway (derived here, compare with the others):</code> lines, which must read the same on every machine. alice’s <code dir="auto">join</code> also checks the sealed seed transaction against her prepare record. <code dir="auto">join</code> writes the systemd unit and prints how to install it: install it now (<a href="/deployment/operators/">run your node on a server</a>)</td></tr><tr><td>6</td><td>each operator</td><td><code dir="auto">./yano.sh appchain start --timeout 3600</code></td><td><code dir="auto">✓ Node … is up</code>; then <code dir="auto">status</code> shows <code dir="auto">Cardano: preprod block …, up to date</code> before step 7</td></tr><tr><td>7</td><td>alice</td><td><code dir="auto">./yano.sh appchain anchor paydemo --chain pay --timeout 3600</code>; when it prints the anchor wallet address, send that wallet 100 ADA (section 4)</td><td>the cost per anchor; the anchor wallet address; the funds sent; <code dir="auto">✓ This node anchors pay (anchor thread confirmed)</code></td></tr><tr><td>8</td><td>alice</td><td><code dir="auto">./yano.sh appchain gateway deploy paydemo --chain pay --l1 &#x3C;l1-url> --timeout 3600</code></td><td>what is still to pay, confirmed; for each step <code dir="auto">persisted</code>, <code dir="auto">broadcast</code>, <code dir="auto">confirmed</code>; <code dir="auto">✓ Deployed; wrote the deploy record ./paydemo.pay.gateway.json</code>; no warning that the record names no anchor bootstrap</td></tr><tr><td>9</td><td>each operator</td><td><code dir="auto">./yano.sh appchain gateway verify paydemo.pay.gateway.json --timeout 7200</code></td><td>one <code dir="auto">ok</code> line per check, then <code dir="auto">✓ The bootstrap transactions match the sealed gateway</code>, <code dir="auto">✓ Every vault is ready on this node's ledger</code>, <code dir="auto">✓ Wrote the reference-script outpoints into this node's configuration</code></td></tr><tr><td>10</td><td>carol; bob</td><td><code dir="auto">./yano.sh appchain gateway role owner paydemo --chain pay --timeout 3600</code>; <code dir="auto">./yano.sh appchain gateway role relayer paydemo --chain pay --timeout 3600</code></td><td>the fee wallet created, the amount to send, the funds sent; <code dir="auto">✓ This node is the gateway's owner: …</code> and <code dir="auto">✓ This node is an exit relayer: …</code></td></tr><tr><td>11</td><td>each operator</td><td><code dir="auto">./yano.sh appchain stop</code>, then <code dir="auto">./yano.sh appchain start --timeout 3600</code></td><td>each node up again</td></tr><tr><td>12</td><td>anyone</td><td><code dir="auto">./yano.sh appchain status paydemo --wait live --timeout 600</code></td><td><code dir="auto">members agree</code>; <code dir="auto">gateway: ready</code>; all three members listed under manifests with one digest (a member without one shows as <code dir="auto">bob=none</code>); <code dir="auto">roles {alice=co-signs, bob=relayer, carol=owner}</code>; no problem lines</td></tr><tr><td>13</td><td>any operator</td><td><code dir="auto">./yano.sh appchain gateway manifest paydemo --chain pay --output manifest</code></td><td><code dir="auto">✓ Wrote manifest/paydemo.pay.exit-manifest.json  digest …</code>, the digest <code dir="auto">status</code> shows</td></tr></tbody></table>
+<p><strong>Readiness takes time.</strong> <code dir="auto">gateway verify</code> waits for the ledger to commit, from
+stable observations, the anchor bootstrap, the first anchor advance after it,
+each vault’s 16 shards and the exit-mode thread. At the default anchor cadence
+that can take an hour or more on preprod. If <code dir="auto">verify</code> stops with
+<code dir="auto">The gateway is not ready on this node yet (unmet: …); run gateway verify again later</code>
+(exit code 3), its L1 checks have passed: run it again later.</p>
+<p><strong>Rehearsal acceptance.</strong> Record these; items 3, 5 and 6 run after step 13:</p>
+<ol>
+<li>The transaction ids of the seed transaction, the anchor bootstrap and every
+deploy step (<code dir="auto">paydemo.pay.gateway.json</code> names them), and the ADA each
+wallet actually spent against section 4.</li>
+<li>Each member’s <code dir="auto">tipHeight</code> and <code dir="auto">stateRoot</code> from its chain-status endpoint
+(section 9), the <code dir="auto">status</code> lines (<code dir="auto">members agree</code>, the gateway line), and
+each member’s <code dir="auto">payments/info</code> <code dir="auto">gateway</code> section: <code dir="auto">ready: true</code>, <code dir="auto">unmet</code>
+empty, <code dir="auto">depositsOffered: true</code>, the same <code dir="auto">manifest.digest</code>.</li>
+<li>A user, with the payments client pointed at one member and a CIP-30 wallet
+on preprod, registers, deposits ADA (<code dir="auto">CREDITED</code>, then accepted into custody
+by carol’s owner), transfers to a second account (<code dir="auto">ACCEPTED</code>), and
+withdraws (<code dir="auto">RESERVED</code>, <code dir="auto">SETTLING</code>, <code dir="auto">PAID</code> with the L1 payout in the
+wallet). See <a href="/deployment/payments-chain/#part-b-users">Part B of the guide</a>.</li>
+<li><strong>Interrupted deploy step</strong> (done during step 8): stop <code dir="auto">gateway deploy</code>
+with Ctrl-C after a step prints <code dir="auto">broadcast</code>, and run it again. The rerun
+prints <code dir="auto">done</code> or <code dir="auto">confirmed</code> for that step’s transaction, and L1 holds one
+thread, one shard set per vault and one output per reference script.</li>
+<li><strong>Restart:</strong> stop and start every member. The gateway stays ready, members
+agree after catch-up, and a second deposit is credited. A withdrawal made
+right after the restart is settled once the owner’s wait (section 6) is
+over.</li>
+<li><strong>Exit by proof:</strong> stop carol’s node, make a withdrawal, and wait the
+6-hour exit delay. The claim becomes <code dir="auto">EXIT_ELIGIBLE</code> and bob’s relayer pays
+it by proof. For the user’s own exit, make the withdrawal while bob runs,
+wait until an anchor covers its reserving block (anchors need two
+signatures, so alice alone cannot advance them), then stop bob before the
+delay ends; the user pays the claim with the exit app pinned to the
+manifest, its builder started with <code dir="auto">--node</code> pointing at a member that
+stays up (alice’s <code dir="auto">http://&#x3C;alice-host>:8080/api/v1/app-chain/</code>) and <code dir="auto">--l1</code>
+pointing at an L1 indexer with full transaction history, such as a Yaci
+Store or a Blockfrost-compatible service. A node’s own L1 API is not enough
+here: the builder rebuilds each shard’s paid set from its L1 history and
+reports <code dir="auto">BLOCKED</code> when the source cannot show a transaction’s inputs.
+Start carol and bob again afterwards.</li>
+</ol>
+<p>Do not drill exit mode on a rehearsal you want to keep: entering exit mode is
+final for the deployment. The exit-mode triggers are drilled separately, on a
+private network whose time can be advanced.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="6-interruptions-restarts-and-recovery">6. Interruptions, restarts and recovery</h2><a class="sl-anchor-link" href="#6-interruptions-restarts-and-recovery"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “6. Interruptions, restarts and recovery”</span></a></div>
+<div class="sl-heading-wrapper level-h3"><h3 id="every-step-is-safe-to-run-again">Every step is safe to run again</h3><a class="sl-anchor-link" href="#every-step-is-safe-to-run-again"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “Every step is safe to run again”</span></a></div>
+<p>Each step of <code dir="auto">gateway prepare</code> and <code dir="auto">gateway deploy</code> reads L1 first, persists
+its signed transaction before broadcasting it, and on a rerun broadcasts the
+same bytes until they are on L1.
+A transaction counts as expired only when the block at the stability depth
+below the tip has a slot at or past its validity window’s end and the
+transaction is not in the chain up to that block; only then is a replacement
+built. A step whose transaction is on L1 is never paid again, and a one-shot
+mint’s replacement spends the same seed, so at most one of them lands. The
+anchor bootstrap is the node’s own step: the node submits it and then records
+it, and it too spends a seed, so at most one bootstrap lands.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Interrupted</th><th>Run again</th><th>What the rerun does</th></tr></thead><tbody><tr><td><code dir="auto">gateway prepare</code></td><td>the same command</td><td>reuses the seed transaction in the prepare record, or the draft’s <code dir="auto">seed-tx</code>, once L1 shows it fits the plan; otherwise rebroadcasts or replaces it</td></tr><tr><td><code dir="auto">seal</code>, <code dir="auto">join</code></td><td>the same command</td><td>offline; nothing on L1</td></tr><tr><td><code dir="auto">anchor</code></td><td>the same command</td><td>the node mints the pinned anchor thread from seed output 0 only, once: a rerun finds the thread already bootstrapped, or waits for the submitted bootstrap, and submits nothing twice</td></tr><tr><td><code dir="auto">gateway deploy</code></td><td>the same command</td><td>skips the steps L1 shows done; rebroadcasts or replaces the one in flight; with every step done, <code dir="auto">Every step of paydemo/pay's gateway is done on L1; nothing is paid</code>, and it writes the deploy record again</td></tr><tr><td><code dir="auto">gateway verify</code></td><td>the same command</td><td>checks L1 again and writes the reference-script outpoints only once the vaults are ready</td></tr><tr><td><code dir="auto">gateway role</code></td><td>the same command</td><td>reuses the fee wallet in <code dir="auto">secrets/</code> and waits for its funds</td></tr></tbody></table>
+<p>A step whose transaction failed its scripts on L1 (only its collateral is
+taken) says so and builds a replacement on the next run.</p>
+<div class="sl-heading-wrapper level-h3"><h3 id="lost-files">Lost files</h3><a class="sl-anchor-link" href="#lost-files"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “Lost files”</span></a></div>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Lost</th><th>Effect</th><th>Remedy</th></tr></thead><tbody><tr><td>The prepare record, before <code dir="auto">seal</code></td><td>none yet, if the draft already holds <code dir="auto">seed-tx</code></td><td>run <code dir="auto">gateway prepare</code> again: it finds that seed transaction on L1. If the seed transaction was already broadcast but the draft has no <code dir="auto">seed-tx</code> yet (an interrupted <code dir="auto">prepare</code>), a rerun without the record pays for a second seed transaction; the first one’s outputs stay in the lead’s wallets. Restore the record from a backup first if you can</td></tr><tr><td>The prepare record, after <code dir="auto">seal</code></td><td>alice’s <code dir="auto">join</code> refuses: <code dir="auto">this lead node has no prepare record</code></td><td>with the sealed <code dir="auto">seed-tx</code> still in the draft and the same <code dir="auto">secrets/gateway.key</code> and <code dir="auto">secrets/anchor.key</code>, run <code dir="auto">gateway prepare paydemo.draft.yaml --l1 &#x3C;l1-url></code> again: it finds the seed transaction on L1, checks it against the plan and the wallets, and writes the record without paying; then <code dir="auto">join</code></td></tr><tr><td>The deploy journal</td><td>none while the deployment runs; a rerun of <code dir="auto">gateway deploy</code> is where it matters</td><td>restore the journal from a backup. If you only need the deploy record to verify, take it from any operator instead of rerunning. Otherwise wait until any transaction the lost journal had broadcast has landed or expired (its validity window is 2 hours on a public network), then run <code dir="auto">gateway deploy</code> again, with an <code dir="auto">--l1</code> endpoint that serves address transaction history: it rebuilds the journal from L1. Running it sooner could pay a reference script or a floor top-up twice; and once the deployment is in use, a rerun without the journal can pay a vault’s floor top-up again, because the vault has since spent the first one. If that rerun reports a seed output <code dir="auto">spent by another transaction</code> on a deployment that is in use, do not start a new ceremony: the endpoint lacks the history, so run it again with one that has it</td></tr><tr><td>The deploy record <code dir="auto">paydemo.pay.gateway.json</code></td><td>operators cannot verify</td><td>take it from any operator; or, with the journal intact, run <code dir="auto">gateway deploy</code> again (it pays nothing) and send the record again</td></tr><tr><td>A node’s <code dir="auto">gateway/&#x3C;app>/&#x3C;chain>.node.json</code></td><td>none while the node runs; the node stops offering deposits and settling once a command that rewrites the node configuration has run and the node restarts</td><td>restore the file from a backup, then run <code dir="auto">gateway verify</code> again (it rewrites the node configuration), and <code dir="auto">gateway role</code> again if the backup predates it, and restart the node; without a backup, run <code dir="auto">gateway verify</code> again, then <code dir="auto">gateway role</code> again on the owner and relayers, and restart</td></tr><tr><td>A node’s <code dir="auto">data/</code></td><td>the chain state, and the owner’s or relayer’s record of its last submission</td><td>restore from a backup, or recover the chain state as <a href="/concepts/recovery/">recovery</a> describes. A restored record may predate the node’s later submissions: after restoring <code dir="auto">data/</code> from a backup, move the restored <code dir="auto">data/settlement-pending-ttl.&#x3C;chain>.*</code> file aside before starting an owner or relayer. With no record, the node makes its own 12-minute wait (below)</td></tr><tr><td><code dir="auto">secrets/settlement-fee.key</code></td><td>the fee wallet’s funds</td><td>run <code dir="auto">gateway role</code> again: it creates and funds a new fee wallet; restart. The new wallet waits 12 minutes after its first start</td></tr><tr><td>A member key other than the lead’s</td><td>that member</td><td><a href="/deployment/add-chain/#recover-from-a-lost-key">recover from a lost key</a>, then section 7</td></tr><tr><td>The lead’s member key</td><td>the chain’s fixed proposer: no new blocks</td><td>a new application (below); the runtime refuses to remove the fixed proposer, and moving the anchor leader does not change that. Users leave by the paths in section 8</td></tr><tr><td>The sealed file or the manifest</td><td>nothing</td><td>any operator has the sealed file; <code dir="auto">gateway manifest</code> writes the manifest again</td></tr></tbody></table>
+<div class="sl-heading-wrapper level-h3"><h3 id="what-needs-a-new-ceremony">What needs a new ceremony</h3><a class="sl-anchor-link" href="#what-needs-a-new-ceremony"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “What needs a new ceremony”</span></a></div>
+<p>A new ceremony is a new application: a new application name and a new chain
+id, from a new draft that <code dir="auto">new</code> writes, with no <code dir="auto">seed-tx</code> in it. Never reseal
+the old draft. <code dir="auto">gateway prepare</code> under the old name and chain reuses the seed
+transaction in the old prepare record, and on a node that has run the old
+application <code dir="auto">join</code> refuses a different sealed file under the same name, and a
+chain id the node already runs. Fresh node directories avoid both. On the
+existing node directories:</p>
+<ol>
+<li>On the lead, stop the old chain’s anchoring first:
+<code dir="auto">./yano.sh appchain anchor &#x3C;old app> --chain &#x3C;old chain> --stop</code>, which
+restarts the lead’s node. The lead has one anchor wallet
+(<code dir="auto">secrets/anchor.key</code>), so it anchors one gateway chain at a time. Skip
+this step if <code dir="auto">anchor</code> was never run for the old chain: the command needs
+the old application joined and its node running (<code dir="auto">Start this node first</code>).
+A lead whose member key is lost starts from a fresh node directory instead,
+because <code dir="auto">request</code> reuses the identity a node directory already has.</li>
+<li>The coordinator runs <code dir="auto">new</code> with the new name and chain id; each operator
+runs <code dir="auto">request &#x3C;new app>.draft.yaml</code> in their existing node directory, which
+keeps their member key and address.</li>
+<li>Then section 5 from step 3: <code dir="auto">gateway prepare</code> makes a new seed transaction
+and a new prepare record, <code dir="auto">seal</code>, <code dir="auto">join</code>, a restart of each node, and the
+rest.</li>
+</ol>
+<p>Nothing is deleted. Before readiness the old deployment’s vaults never become
+ready, so users are never offered them. After readiness (the lead’s member
+key lost), users of the old deployment leave by the paths in section 8.</p>
+<p>A new ceremony is needed for:</p>
+<ul>
+<li>A seed output spent by anything but its own step:
+<code dir="auto">seed output … for the … was spent by another transaction, so the … can no longer be minted. The gateway needs a new ceremony</code>.</li>
+<li>Seed output 0 gone from the anchor wallet with no anchor thread on L1:
+<code dir="auto">… so this gateway can never anchor. Nothing was paid; the gateway needs a new ceremony.</code></li>
+<li><code dir="auto">gateway verify</code> refusing the current deployment:
+<code dir="auto">The deployment does not match the sealed gateway. Do not use its vaults; …</code>.
+If a check says a transaction is not on L1, first confirm that this
+member’s node shows <code dir="auto">up to date</code> and run <code dir="auto">gateway verify</code> again: a lagging
+L1 view is not a refusal. If it still says so, check with
+<code dir="auto">gateway verify --l1 &#x3C;an endpoint you trust></code>. Then run <code dir="auto">gateway deploy</code> again on the lead: with every step done it pays
+nothing and writes the deploy record again, with the anchor bootstrap in
+it. Verify that record. Only a refusal of the current record needs a new
+ceremony; an older record, for example one written before <code dir="auto">anchor</code> had
+confirmed, can be refused while the deployment is sound.</li>
+<li>A forced request the ledger never recorded, found before the first anchor
+(the start refusal, or the anchor bootstrap’s <code dir="auto">forced-inbox-orphan</code>
+refusal). A request younger than the stability window may still be recorded:
+run <code dir="auto">anchor</code> again before deciding.</li>
+<li>The lead’s <code dir="auto">secrets/gateway.key</code> or <code dir="auto">secrets/anchor.key</code> lost before every
+seed output was spent by its step.</li>
+<li>The lead’s member key lost, at any time: the lead is the chain’s fixed
+proposer and cannot be removed or replaced
+(<a href="/deployment/add-chain/#recover-from-a-lost-key">add-chain</a>).</li>
+<li>Another vault count after <code dir="auto">gateway prepare</code>: <code dir="auto">gateway prepare</code> refuses and
+asks for a new draft with a new chain id (and a new name too once any node
+has joined the old one); the earlier seed outputs stay in the lead’s
+wallets.
+Before <code dir="auto">seal</code>, any other plan change, such as <code dir="auto">exit-delay-ms</code>, keeps the
+recorded seed transaction and needs no new one.</li>
+</ul>
+<p>Once the gateway is ready, of the cases on this page only the loss of the
+lead’s member key needs a new ceremony.</p>
+<div class="sl-heading-wrapper level-h3"><h3 id="restart-behaviour">Restart behaviour</h3><a class="sl-anchor-link" href="#restart-behaviour"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “Restart behaviour”</span></a></div>
+<ul>
+<li><strong>Every start re-derives the gateway.</strong> A node rebuilds every derived
+setting from the sealed plan with its own release and refuses to start on
+any difference. An upgrade must therefore derive the same gateway; agree and
+rehearse it on preprod first (<a href="/deployment/add-chain/#upgrade-yano-x-on-a-node">upgrade Yano X on a node</a>).</li>
+<li><strong>Before the first anchor</strong>, a node that settles or anchors scans the forced
+inbox at start and refuses to start on an unrecorded request, or when its
+L1 view cannot decide yet (<code dir="auto">Start the node again once it follows L1</code>).</li>
+<li><strong>The owner and the relayers wait after a restart.</strong> Each records, in
+<code dir="auto">data/</code>, the end of the validity window of its latest submission, and builds
+nothing until its L1 view is past it: at most one validity window, which is
+600 slots (10 minutes) on a public network. If the record is missing (its
+<code dir="auto">data/</code> was lost, or its fee wallet is new on a chain that had one), it waits
+the longest window allowed plus 2 minutes (12 minutes), and until its L1 tip
+is 10 minutes past its start. A fee wallet that <code dir="auto">gateway role</code> has just
+created has submitted nothing and does not wait. Meanwhile deposits stay
+<code dir="auto">CREDITED</code> and withdrawals <code dir="auto">SETTLING</code>; this is expected.</li>
+<li><strong>Reference scripts and roles</strong> are read when the node starts. After
+<code dir="auto">gateway verify</code> or <code dir="auto">gateway role</code>, restart the node.</li>
+</ul>
+<div class="sl-heading-wrapper level-h2"><h2 id="7-members-and-roles">7. Members and roles</h2><a class="sl-anchor-link" href="#7-members-and-roles"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “7. Members and roles”</span></a></div>
+<p><strong>Make no membership change before <code dir="auto">status</code> shows <code dir="auto">gateway: ready</code> on every
+member.</strong> A vault opens only after the first anchor advance after the
+bootstrap that carries the sealed members and threshold; an advance carrying
+another member set does not count.</p>
+<p>After readiness, members change as on any chain
+(<a href="/deployment/add-chain/">grow and change your application</a>), with these additions for a
+gateway chain. Member changes on a gateway chain are not yet tested in this
+release: run each one first on a deployment you can discard (a DevKit or
+preprod copy of the application), and rely on it only after that.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Change</th><th>Steps</th></tr></thead><tbody><tr><td>Add a member</td><td>the new operator runs <code dir="auto">request paydemo.chain</code>; each existing operator runs <code dir="auto">approve &#x3C;name>.member</code>; the new operator runs <code dir="auto">join paydemo.chain</code> and <code dir="auto">start</code>, waits for <code dir="auto">up to date</code>, then <code dir="auto">gateway verify paydemo.pay.gateway.json</code> (any operator sends the record) and restarts. <code dir="auto">status</code> must show the new member with the same manifest digest</td></tr><tr><td>Remove a member</td><td>each other operator runs <code dir="auto">approve --remove &#x3C;name></code> (on a node with more than one application, name it: <code dir="auto">approve --remove &#x3C;name> --app paydemo</code>). If the member led anchoring or held the owner role, move that role first (below). The lead (alice) cannot be removed: with fixed sequencing she is the chain’s fixed proposer, and <code dir="auto">approve --remove alice</code> is refused</td></tr><tr><td>Replace a member (lost key, new host)</td><td>for any member but the lead, remove it and add it under a new name, as in <a href="/deployment/add-chain/#recover-from-a-lost-key">recover from a lost key</a>. The lead’s lost key means a new application (section 6)</td></tr><tr><td>Move the anchor leader</td><td>the current leader runs <code dir="auto">anchor paydemo --chain pay --stop</code> (the application is named, as a node may run more than one); the new leader runs <code dir="auto">anchor paydemo --chain pay</code>, which creates and asks you to fund its own anchor wallet. If the old leader is gone for good, the new one adds <code dir="auto">--take-over</code>. Check before and after as the <a href="https://github.com/bloxbean/yano-x/blob/main/docs/appchain/ANCHOR_LEADER_HANDOVER.md">anchor leader handover runbook</a> lists; a slow leader is not a gone one. Moving the anchor leader away from alice does not make her removable: she stays the fixed proposer</td></tr><tr><td>Move the settlement owner</td><td>stop the current owner’s node; wait until anything it submitted has landed or expired on L1: the old owner’s <code dir="auto">data/settlement-pending-ttl.pay.*</code> file holds the last slot of its latest submission’s validity window, so wait until the L1 tip slot is past it (elapsed time alone is not the check); when that file cannot be read, wait 12 minutes instead. Make sure the new owner’s node shows <code dir="auto">up to date</code>; then, on the new owner, <code dir="auto">gateway role owner paydemo --chain pay</code>, fund the fee wallet, restart. Exactly one member may run as owner: <code dir="auto">status</code> reports <code dir="auto">… all run as the gateway's owner; exactly one may</code> otherwise. This release has no command that takes the owner role back from a node: move it when the old owner leaves for good, and ask the maintainers before moving it between two members that both stay</td></tr><tr><td>Add a relayer</td><td><code dir="auto">gateway role relayer paydemo --chain pay</code> on that member, fund, restart</td></tr></tbody></table>
+<div class="sl-heading-wrapper level-h2"><h2 id="8-users-deposits-exits-and-the-forced-inbox">8. Users: deposits, exits and the forced inbox</h2><a class="sl-anchor-link" href="#8-users-deposits-exits-and-the-forced-inbox"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “8. Users: deposits, exits and the forced inbox”</span></a></div>
+<p><strong>What operators publish.</strong> Once every member shows <code dir="auto">gateway: ready</code> with one
+manifest digest, publish the sealed <code dir="auto">paydemo.chain</code> file and the manifest
+together, before users are invited. Host an
+<a href="https://github.com/bloxbean/yano-x/blob/main/examples/exit-app/README.md">exit app</a>
+(or name one users can reach) started with that manifest, and pin it: its
+README explains how the site’s <code dir="auto">manifestPin</code> relates to the digest
+<code dir="auto">status</code> shows. Set <code dir="auto">exitAppUrl</code> in the payments client’s <code dir="auto">payments-client.json</code>
+so the client links users to it with the digest their own node serves.</p>
+<p><strong>Before readiness</strong> a node shows no address for a vault that is not ready
+and offers no deposit to it. Visibility is per vault: one vault’s address can
+appear while another vault still waits. A vault’s unmet gates (<code dir="auto">NOT_ANCHORED</code>,
+<code dir="auto">NOT_BOOTSTRAPPED</code>, <code dir="auto">THREAD_NOT_PLACED</code>) are listed in <code dir="auto">payments/info</code>
+(section 9). A deposit sent to a dedicated vault that is not ready (the
+operators know the address from the sealed file) is recorded <code dir="auto">UNCREDITED</code> with
+the reason <code dir="auto">DEPOSITS_PAUSED</code>, and a dedicated vault’s uncredited record never
+changes. The node’s recovery guidance names a governed sweep for such a
+deposit in normal mode, but this release has no command that carries one out,
+so the deposit stays in the vault while the chain runs normally. It leaves
+only through exit mode’s refund of uncredited deposits (<code dir="auto">REFUND_UNCREDITED</code>),
+and only once the gateway is deployed. Users therefore deposit only through a
+node that offers deposits, built as
+<a href="/deployment/payments-chain/#deposit-from-cardano">the payments guide</a> describes.</p>
+<p><strong>A user’s ways out.</strong> The user signs each request in their own wallet; a
+normal payout needs no second signature from them:</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Situation</th><th>What happens</th><th>Who acts</th></tr></thead><tbody><tr><td>Normal withdrawal</td><td><code dir="auto">RESERVED</code>, then <code dir="auto">SETTLING</code> while the claim is in a settlement batch (which does not by itself show that the owner has submitted <code dir="auto">Settle</code>), then <code dir="auto">PAID</code> once the ledger records the L1 payout</td><td>the owner builds and pays for <code dir="auto">Settle</code>; a threshold of members co-signs</td></tr><tr><td>A claim not settled within <code dir="auto">exit-delay-ms</code></td><td>it becomes <code dir="auto">EXIT_ELIGIBLE</code>, and anyone pays it by proof with an <code dir="auto">Exit</code></td><td>a relayer automatically, or the user in the exit app (<code dir="auto">EXIT_CLAIM</code>)</td></tr><tr><td>The operators do not process a user</td><td>the user posts a forced withdrawal request to the inbox on L1 (the exit app’s forced panel, <code dir="auto">FORCED_WITHDRAW</code>); the ledger records it and pays it</td><td>the operators’ nodes, automatically</td></tr><tr><td>A forced request not recorded by <code dir="auto">forced-deadline-ms</code>, an anchor older than <code dir="auto">heartbeat-timeout-ms</code>, or a pause longer than <code dir="auto">max-pause-ms</code></td><td>anyone may put the deployment into exit mode (<code dir="auto">ENTER_EXIT_MODE</code> with <code dir="auto">censored</code>, <code dir="auto">stale</code> or <code dir="auto">paused</code>); the last anchored root is frozen</td><td>anyone</td></tr><tr><td>Exit mode</td><td>each user withdraws their balance by proof against the frozen root (<code dir="auto">BALANCE_EXIT</code>); an unpaid claim leaves by <code dir="auto">EXIT_CLAIM</code>, an uncredited deposit by <code dir="auto">REFUND_UNCREDITED</code>, and a deposit the frozen root does not hold by <code dir="auto">REFUND_ABSENT</code></td><td>users, and relayers for claims</td></tr></tbody></table>
+<p>Exit mode is final for the deployment. Operators avoid it by keeping the
+anchor fresh (an anchor, or an idle chain’s heartbeat, within
+<code dir="auto">heartbeat-timeout-ms</code> of the last one), and by getting each forced request
+recorded, and each pause resumed, in a block that an anchor covers before the
+deadline (<code dir="auto">forced-deadline-ms</code>, <code dir="auto">max-pause-ms</code>): the triggers read the
+anchored state, so a record or a resume not yet anchored does not count
+(section 9). A user’s forced request can be followed on any member at
+<code dir="auto">/api/v1/plugins/org.yanoproject.x.asset-payments/chains/pay/payments/forced/&#x3C;requestId></code>.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="9-monitoring-and-verification-checks">9. Monitoring and verification checks</h2><a class="sl-anchor-link" href="#9-monitoring-and-verification-checks"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “9. Monitoring and verification checks”</span></a></div>
+<p>Base URLs below are a member’s HTTP port, <code dir="auto">http://&#x3C;host>:8080</code>. Reads need no
+API key (<a href="/deployment/payments-chain/#13-check">which calls need the API key</a>).</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Check</th><th>Where</th><th>Healthy</th><th>Act when</th></tr></thead><tbody><tr><td>Members agree</td><td><code dir="auto">./yano.sh appchain status paydemo</code></td><td><code dir="auto">members online 3/3</code>, <code dir="auto">members agree</code> (the members report the same genesis identity), the same <code dir="auto">Plugins:</code> line</td><td>a member is offline or behind; fewer than the threshold online stops finality. Plain <code dir="auto">status</code> prints the highest height reported and no state root: compare those with the next rows</td></tr><tr><td>Gateway</td><td>the <code dir="auto">gateway:</code> line of <code dir="auto">status</code></td><td><code dir="auto">ready</code>; all three members listed under manifests with one digest; one <code dir="auto">owner</code>; the relayers you set</td><td><code dir="auto">not ready on …</code>; a member missing from the manifests, or shown as <code dir="auto">bob=none</code> (that node has not restarted since <code dir="auto">verify</code>); two digests or two owners, which <code dir="auto">status</code> also lists as problems</td></tr><tr><td>This node’s gateway view</td><td><code dir="auto">GET /api/v1/plugins/org.yanoproject.x.asset-payments/chains/pay/payments/info</code>, field <code dir="auto">gateway</code></td><td><code dir="auto">ready: true</code>, <code dir="auto">unmet: {}</code>, <code dir="auto">depositsOffered: true</code>, <code dir="auto">manifest.digest</code> as above</td><td><code dir="auto">depositsNotOffered</code> gives the reason; <code dir="auto">unmet</code> lists each vault’s missing facts</td></tr><tr><td>Height and root</td><td>each member’s <code dir="auto">GET /api/v1/app-chain/chains/pay/status</code>, fields <code dir="auto">tipHeight</code>, <code dir="auto">stateRoot</code>, <code dir="auto">stalled</code></td><td>equal on every member at the same height, <code dir="auto">stalled</code> false</td><td>they differ, or <code dir="auto">stalled</code> is true</td></tr><tr><td>Anchor freshness</td><td>the same status, under <code dir="auto">anchor</code>: <code dir="auto">anchorUpdatedAtMs</code>, and <code dir="auto">lastAnchoredHeight</code>, <code dir="auto">stableAnchoredHeight</code></td><td><code dir="auto">anchorUpdatedAtMs</code> refreshed at the chain’s cadence. On an idle chain the anchored height stays the same and <code dir="auto">rootAgeMs</code> keeps growing while the heartbeat still refreshes <code dir="auto">anchorUpdatedAtMs</code>, so neither is the heartbeat check</td><td>now minus <code dir="auto">anchorUpdatedAtMs</code> reaches a tenth of <code dir="auto">heartbeat-timeout-ms</code>: alert; move the leader (section 7) long before it reaches the timeout</td></tr><tr><td>Co-signing</td><td>the same status, <code dir="auto">anchor.lastCosignRefusalKind</code></td><td>absent</td><td>present: that member refused an anchor; read its log</td></tr><tr><td>Forced inbox</td><td>each node’s log</td><td>no <code dir="auto">forced inbox … holds … request(s) the ledger never recorded</code></td><td>page at once: past launch the node keeps running and alerts, and the request’s deadline runs</td></tr><tr><td>Exit-mode triggers</td><td>an exit app builder’s <code dir="auto">GET /api/status</code>: <code dir="auto">mode</code>, <code dir="auto">anchor</code>, <code dir="auto">exitModeTriggers</code></td><td><code dir="auto">mode: NORMAL</code>, <code dir="auto">anchor</code> present (a live anchor), and every trigger <code dir="auto">satisfied: false</code></td><td>any trigger nears <code dir="auto">readyAtMs</code>. A builder with no live anchor, or without its proofs, also shows <code dir="auto">satisfied: false</code>, so the check counts only with <code dir="auto">mode: NORMAL</code> and <code dir="auto">anchor</code> present. A missing result is unknown, not healthy: a <code dir="auto">censored</code> entry with <code dir="auto">recorded: null</code>, a <code dir="auto">paused</code> entry without <code dir="auto">status</code>, or an entry marked <code dir="auto">unevaluated</code> (more than 50 pending requests). Investigate it</td></tr><tr><td>Forced requests and pauses</td><td>the same <code dir="auto">exitModeTriggers</code>: each <code dir="auto">censored</code> entry’s <code dir="auto">deadlineMs</code> and <code dir="auto">recorded</code>; and any pause</td><td>each forced request recorded, and each pause resumed, in a block an anchor covers well before <code dir="auto">forced-deadline-ms</code> or <code dir="auto">max-pause-ms</code> runs out</td><td>a request or a resume not yet anchored as its deadline nears: get it anchored now</td></tr><tr><td>Wallets</td><td>the anchor wallet (<code dir="auto">anchor.walletAddress</code> in the status) and each fee wallet (printed by <code dir="auto">gateway role</code>) on any L1 explorer</td><td>the anchor wallet’s pure ADA above 30 ADA (more than three days of idle anchors); each fee wallet’s pure ADA above 25 ADA</td><td>below either: top the anchor wallet up to 100 ADA, a fee wallet up to 50 ADA</td></tr><tr><td>Clocks</td><td>NTP on every member</td><td>synchronized</td><td>drift; members then refuse honest <code dir="auto">Settle</code> intervals</td></tr><tr><td>Node health</td><td><code dir="auto">yano-node/logs/yano.log</code>; the console output, which goes to <code dir="auto">journalctl -u yano-appchain-&#x3C;name>.service</code> under systemd and to <code dir="auto">yano-node/logs/node.log</code> for a node started without it; disk, process</td><td>—</td><td>as for any node (<a href="/deployment/operators/#what-to-back-up-and-monitor">what to back up and monitor</a>)</td></tr></tbody></table>
+<p><strong>Re-verify after any change</strong> to the deployment’s L1 side or a node’s
+gateway files: <code dir="auto">gateway verify</code> reads the immutable bootstrap transactions
+again and refuses any difference, so it is cheap to repeat.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="10-troubleshooting">10. Troubleshooting</h2><a class="sl-anchor-link" href="#10-troubleshooting"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “10. Troubleshooting”</span></a></div>
+<p>The <a href="/deployment/payments-chain/#troubleshooting">guide’s table</a> covers the ceremony
+itself. On a public network you may also see:</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>You see</th><th>What it means and what to do</th></tr></thead><tbody><tr><td><code dir="auto">Name a Blockfrost-compatible L1 API for preprod with --l1 &#x3C;url> …</code></td><td><code dir="auto">gateway prepare</code> and <code dir="auto">gateway deploy</code> need <code dir="auto">--l1</code> off DevKit (section 1).</td></tr><tr><td><code dir="auto">The L1 API … serves network magic …, but the application runs on preprod …; nothing was read or signed</code></td><td>The endpoint is on another network. Use one on the application’s network.</td></tr><tr><td><code dir="auto">Cannot tell which network … serves: …</code></td><td>The endpoint did not answer its genesis query, or needs an API key. Use an endpoint without one.</td></tr><tr><td><code dir="auto">The lead (alice) prepares the seed transaction, on its own node</code></td><td>Only the first operator of the draft runs <code dir="auto">gateway prepare</code> and <code dir="auto">gateway deploy</code>, in their own node directory.</td></tr><tr><td><code dir="auto">gateway prepare deploys dedicated vaults; this plan has an open vault, …</code></td><td>Remove the open vault from the plan; this release deploys dedicated vaults only.</td></tr><tr><td><code dir="auto">Not confirmed; nothing was paid</code></td><td>The cost prompt was declined (on mainnet: anything but <code dir="auto">mainnet</code> typed). Run again.</td></tr><tr><td><code dir="auto">The wallet … holds … ADA, not the … ADA needed; run the command again once it arrives</code> (exit code 3)</td><td>The funds have not arrived within <code dir="auto">--timeout</code>. Send them and run again.</td></tr><tr><td><code dir="auto">…: transaction … has not reached the stability depth (36 blocks); run the command again</code></td><td>Expected with a short <code dir="auto">--timeout</code> on a public network. Run again; nothing is paid twice.</td></tr><tr><td><code dir="auto">…: transaction … is not on L1 yet (L1 refused it: …); run the command again, …</code></td><td>L1 has not taken the transaction yet. Run again: the same bytes are sent until they land or expire.</td></tr><tr><td><code dir="auto">The record names no anchor bootstrap: run  yano.sh appchain anchor …  first</code></td><td><code dir="auto">gateway deploy</code> ran before <code dir="auto">anchor</code> had confirmed. Run <code dir="auto">anchor</code>, then <code dir="auto">gateway deploy</code> again (nothing is paid), or name the bootstrap with <code dir="auto">--anchor-bootstrap &#x3C;tx></code>.</td></tr><tr><td><code dir="auto">Cannot verify through …; start this node first</code></td><td><code dir="auto">gateway verify</code> reads L1 through this node by default. Start it and wait for <code dir="auto">up to date</code>.</td></tr><tr><td><code dir="auto">This node has not verified the gateway's reference scripts (…); run  yano.sh appchain gateway verify …  first</code></td><td>Run <code dir="auto">gateway verify</code> on this node before <code dir="auto">gateway role</code>.</td></tr><tr><td><code dir="auto">This node serves a different manifest (digest …) than its configuration gives (…); restart it …</code></td><td>Restart the node, then run <code dir="auto">gateway manifest</code> again.</td></tr><tr><td><code dir="auto">forced inbox … could not be checked (…)</code> at start or from <code dir="auto">anchor</code></td><td>The node’s L1 view is not decided yet (still syncing, or stale). Wait for <code dir="auto">up to date</code>; <code dir="auto">anchor</code> waits and submits nothing meanwhile.</td></tr><tr><td><code dir="auto">… holds 1 request(s) the ledger never recorded …</code> from <code dir="auto">anchor</code> (<code dir="auto">forced-inbox-orphan</code>)</td><td>A request was minted before the chain followed L1. Run <code dir="auto">anchor</code> again once; if it stays, start a new ceremony (section 6).</td></tr></tbody></table>
+<div class="sl-heading-wrapper level-h2"><h2 id="11-mainnet-gates">11. Mainnet gates</h2><a class="sl-anchor-link" href="#11-mainnet-gates"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24"><path fill="currentcolor" d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 0 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 1 0-1.42-1.42Zm8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 0 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 1 0 1.42 1.42l3.88-3.89a4.49 4.49 0 0 0 0-6.33ZM8.83 15.17a1 1 0 0 0 1.1.22 1 1 0 0 0 .32-.22l4.92-4.92a1 1 0 0 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42Z"></path></svg></span><span class="sr-only" data-pagefind-ignore="">Section titled “11. Mainnet gates”</span></a></div>
+<p><strong>Before <code dir="auto">gateway prepare</code> on mainnet</strong> (step 3, which pays the seed transaction), every item holds:</p>
+<ol>
+<li>The project’s production and audit gates are met, and until they are the
+deployment holds no material funds:
+<ul>
+<li>independent review of every on-chain script (the vault, the shard
+validator and its thread policy, the exit-mode thread and its policy,
+the forced inbox, and the anchor script), of the members’ co-sign
+checks for anchors and <code dir="auto">Settle</code>, of the observers that credit deposits
+and confirm payouts, and of the proof verifier;</li>
+<li>custody, leader handoff, deep-rollback and incident drills;</li>
+<li>reconciliation running in production shape;</li>
+<li>trust labels visible on every user surface.</li>
+</ul>
+</li>
+<li>The release candidate passes the project’s full gateway test plan, from the
+derivation vectors to the release-QA run of the ceremony on DevKit.</li>
+<li>A preprod rehearsal of the full ceremony (section 5), with three operators
+on separate machines, has passed its acceptance list, authorized by the
+Yano X maintainer.</li>
+<li>The mainnet confirmation rule has been reviewed: on <code dir="auto">mainnet</code>, <code dir="auto">gateway prepare</code> and <code dir="auto">gateway deploy</code> before paying, and <code dir="auto">anchor</code> before the
+bootstrap, ask the operator to type <code dir="auto">mainnet</code>; <code dir="auto">--yes</code> never confirms it.
+<code dir="auto">gateway role</code> pays only from the fee wallet it creates, once the operator
+has sent funds to the address it prints.</li>
+<li>The pre-flight (section 3) is complete, and the budget (section 4) is
+approved.</li>
+</ol>
+<p><strong>Before users are invited</strong>, after the ceremony:</p>
+<ol start="6">
+<li>Every member shows <code dir="auto">gateway: ready</code> with one manifest digest, and the
+manifest and the sealed file are published together, with a pinned exit
+app (section 8).</li>
+<li>The owner’s and each relayer’s fee wallets are funded, after
+<code dir="auto">gateway verify</code> (section 4), and each node restarted.</li>
+<li>Monitoring (section 9) is live, with someone on call.</li>
+</ol> </div> <footer class="sl-flex astro-3yyafb3n"> <div class="meta sl-flex astro-3yyafb3n"> <a href="https://github.com/bloxbean/yano-x/edit/main/docs/appchain/deployment/payments-gateway-runbook.md" class="sl-flex print:hidden astro-eez2twj6"><svg aria-hidden="true" class="astro-eez2twj6 astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.2em;"><path d="M22 7.24a1 1 0 0 0-.29-.71l-4.24-4.24a1 1 0 0 0-1.1-.22 1 1 0 0 0-.32.22l-2.83 2.83L2.29 16.05a1 1 0 0 0-.29.71V21a1 1 0 0 0 1 1h4.24a1 1 0 0 0 .76-.29l10.87-10.93L21.71 8c.1-.1.17-.2.22-.33a1 1 0 0 0 0-.24v-.14l.07-.05ZM6.83 20H4v-2.83l9.93-9.93 2.83 2.83L6.83 20ZM18.17 8.66l-2.83-2.83 1.42-1.41 2.82 2.82-1.41 1.42Z"/></svg>Edit page</a> <p>Last updated: <time datetime="2026-12-12T22:03:58.000Z">Dec 12, 2026</time></p> </div> <div class="pagination-links print:hidden astro-u2l5gyhi" dir="ltr"> <a href="/deployment/payments-chain/" rel="prev" class="astro-u2l5gyhi"> <svg aria-hidden="true" class="astro-u2l5gyhi astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.5rem;"><path d="M17 11H9.41l3.3-3.29a1.004 1.004 0 1 0-1.42-1.42l-5 5a1 1 0 0 0-.21.33 1 1 0 0 0 0 .76 1 1 0 0 0 .21.33l5 5a1.002 1.002 0 0 0 1.639-.325 1 1 0 0 0-.219-1.095L9.41 13H17a1 1 0 0 0 0-2Z"/></svg> <span class="astro-u2l5gyhi"> Previous <br class="astro-u2l5gyhi"> <span class="link-title astro-u2l5gyhi">Run a payments chain</span> </span> </a> <a href="/deployment/production/" rel="next" class="astro-u2l5gyhi"> <svg aria-hidden="true" class="astro-u2l5gyhi astro-c6vsoqas" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.5rem;"><path d="M17.92 11.62a1.001 1.001 0 0 0-.21-.33l-5-5a1.003 1.003 0 1 0-1.42 1.42l3.3 3.29H7a1 1 0 0 0 0 2h7.59l-3.3 3.29a1.002 1.002 0 0 0 .325 1.639 1 1 0 0 0 1.095-.219l5-5a1 1 0 0 0 .21-.33 1 1 0 0 0 0-.76Z"/></svg> <span class="astro-u2l5gyhi"> Next <br class="astro-u2l5gyhi"> <span class="link-title astro-u2l5gyhi">From demonstration to production</span> </span> </a> </div>  </footer> </div> </div>  </main> </div> </div> </div> </div> </body></html>

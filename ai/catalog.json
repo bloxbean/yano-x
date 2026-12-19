@@ -3,18 +3,18 @@
   "source": "Generated from the Yano X repository at documentation build time.",
   "versions": {
     "yanoXVersion": "0.1.0-pre6",
-    "yanoVersion": "0.1.0-pre20-9370f5a-SNAPSHOT",
+    "yanoVersion": "0.1.0-pre23-a865ade-SNAPSHOT",
     "group": "org.yanoproject.x",
     "javaVersion": "25",
-    "yanoJvmZipUrl": "https://repo.bloxbean.org/dist/snapshots/yano/0.1.0-pre20-9370f5a/yano-0.1.0-pre20-9370f5a.zip"
+    "yanoJvmZipUrl": "https://repo.bloxbean.org/dist/snapshots/yano/0.1.0-pre23-a865ade/yano-0.1.0-pre23-a865ade.zip"
   },
   "counts": {
     "recipes": 11,
     "capabilities": 39,
     "artifacts": 14,
-    "modules": 58,
+    "modules": 69,
     "configurationProperties": 44,
-    "runtimePlugins": 15
+    "runtimePlugins": 18
   },
   "recipes": [
     {
@@ -27,7 +27,7 @@
       "description": "Compile bounded event bindings into one committed atomic composite profile.",
       "primaryOutcome": "A source command and its event-derived commands commit atomically with an auditable receipt.",
       "firstCommand": "submit a source command to the source component, then read its binding receipt",
-      "verificationQuery": "query/composite/binding-receipt-v1/{sourceMessageId}",
+      "verificationQuery": "app-chain/outcomes/composite.event-bindings/{sourceMessageId}/proof",
       "capabilities": [
         "state:declarative-composite",
         "sequencer:fixed"
@@ -67,7 +67,7 @@
       "description": "A replicated append-only log for opaque application records.",
       "primaryOutcome": "One opaque record is threshold-finalized in the shared application order.",
       "firstCommand": "submit <topic> <payload>",
-      "verificationQuery": "messages/{messageId} and state/proof/{messageId}",
+      "verificationQuery": "messages/{messageId}/proof-package (the message path and its block entry)",
       "capabilities": [
         "state:ordered-log",
         "sequencer:fixed"
@@ -1093,13 +1093,13 @@
     },
     {
       "id": "sequencer:rotating",
-      "name": "L1-window rotating sequencer",
+      "name": "Rotating sequencer",
       "category": "sequencer",
       "availability": "BUNDLED",
       "maturity": "experimental",
       "scope": "chain",
       "selectable": true,
-      "description": "Rotates proposership across members using bounded L1 slot windows.",
+      "description": "Rotates proposership across members: each height's leader is drawn from the consensus context and the parent block.",
       "provides": [
         "sequencer"
       ],
@@ -1121,8 +1121,7 @@
         "synchronized-l1-slot-view"
       ],
       "properties": {
-        "sequencer.mode": "rotating",
-        "sequencer.window-slots": "10"
+        "sequencer.mode": "rotating"
       },
       "documentation": "docs/appchain/README.md",
       "documentationUrl": "https://github.com/bloxbean/yano-x/blob/main/docs/appchain/README.md"
@@ -1943,6 +1942,69 @@
       "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/state-machines/stdlib-contracts"
     },
     {
+      "modulePath": ":capabilities:asset-gateway-contracts",
+      "directory": "capabilities/asset-gateway-contracts",
+      "artifactId": "yano-x-asset-gateway-contracts",
+      "publicationType": "library",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-contracts"
+    },
+    {
+      "modulePath": ":capabilities:cardano-wallet-auth",
+      "directory": "capabilities/cardano-wallet-auth",
+      "artifactId": "yano-x-cardano-wallet-auth",
+      "publicationType": "library",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/capabilities/cardano-wallet-auth"
+    },
+    {
+      "modulePath": ":capabilities:asset-gateway-cardano-support",
+      "directory": "capabilities/asset-gateway-cardano-support",
+      "artifactId": "yano-x-asset-gateway-cardano-support",
+      "publicationType": "library",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-cardano-support"
+    },
+    {
+      "modulePath": ":capabilities:asset-gateway-cardano",
+      "directory": "capabilities/asset-gateway-cardano",
+      "artifactId": "yano-x-asset-gateway-cardano",
+      "publicationType": "runtime-plugin",
+      "pluginBundleId": "org.yanoproject.x.asset-gateway.cardano",
+      "bundleArtifactId": "yano-x-asset-gateway-cardano-bundle",
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-cardano"
+    },
+    {
+      "modulePath": ":capabilities:asset-gateway-onchain",
+      "directory": "capabilities/asset-gateway-onchain",
+      "artifactId": "yano-x-asset-gateway-onchain",
+      "publicationType": "onchain-artifact",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-onchain"
+    },
+    {
+      "modulePath": ":ledgers:asset-payments:contracts",
+      "directory": "ledgers/asset-payments/contracts",
+      "artifactId": "yano-x-asset-payments-contracts",
+      "publicationType": "library",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/ledgers/asset-payments/contracts"
+    },
+    {
+      "modulePath": ":ledgers:asset-payments:ledger",
+      "directory": "ledgers/asset-payments/ledger",
+      "artifactId": "yano-x-asset-payments-ledger",
+      "publicationType": "runtime-plugin",
+      "pluginBundleId": "org.yanoproject.x.asset-payments",
+      "bundleArtifactId": "yano-x-asset-payments-ledger-bundle",
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/ledgers/asset-payments/ledger"
+    },
+    {
       "modulePath": ":capabilities:authenticated-map-validators",
       "directory": "capabilities/authenticated-map-validators",
       "artifactId": "yano-x-authenticated-map-validators",
@@ -1959,6 +2021,15 @@
       "pluginBundleId": null,
       "bundleArtifactId": null,
       "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/tooling/appchain-formats"
+    },
+    {
+      "modulePath": ":tooling:appchain-gateway",
+      "directory": "tooling/appchain-gateway",
+      "artifactId": "yano-x-appchain-gateway",
+      "publicationType": "tool",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/tooling/appchain-gateway"
     },
     {
       "modulePath": ":tooling:devtools",
@@ -2195,6 +2266,15 @@
       "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/examples/showcase-client"
     },
     {
+      "modulePath": ":examples:exit-app-builder",
+      "directory": "examples/exit-app/builder",
+      "artifactId": "yano-x-exit-app-builder",
+      "publicationType": "application",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/examples/exit-app/builder"
+    },
+    {
       "modulePath": ":connectors:kafka",
       "directory": "connectors/kafka",
       "artifactId": "yano-x-kafka",
@@ -2211,6 +2291,15 @@
       "pluginBundleId": "org.yanoproject.x.objectstore.s3",
       "bundleArtifactId": "yano-x-objectstore-s3-bundle",
       "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/connectors/objectstore-s3"
+    },
+    {
+      "modulePath": ":connectors:publication-file",
+      "directory": "connectors/publication-file",
+      "artifactId": "yano-x-publication-file",
+      "publicationType": "runtime-plugin",
+      "pluginBundleId": "org.yanoproject.x.publication.file",
+      "bundleArtifactId": "yano-x-publication-file-bundle",
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/connectors/publication-file"
     },
     {
       "modulePath": ":connectors:ipfs",
@@ -2436,6 +2525,15 @@
       "pluginBundleId": null,
       "bundleArtifactId": null,
       "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/framework/proof-verifier"
+    },
+    {
+      "modulePath": ":framework:publication",
+      "directory": "framework/publication",
+      "artifactId": "yano-x-appchain-publication",
+      "publicationType": "library",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/framework/publication"
     },
     {
       "modulePath": ":framework:rest",
