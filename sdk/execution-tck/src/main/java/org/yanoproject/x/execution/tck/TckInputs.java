@@ -34,7 +34,8 @@ public final class TckInputs {
     }
 
     public static byte[] validate(long candidateHeight, byte[] body) {
-        return new EntryInputs.Validate(CHAIN_ID, candidateHeight, message(candidateHeight, 0, body), CONFIG).encode();
+        MessageInput admission = new MessageInput(new byte[0], "t", filled(32, (byte) 0x11), 0, 0, body, 0);
+        return new EntryInputs.Validate(CHAIN_ID, candidateHeight, admission, CONFIG).encode();
     }
 
     public static byte[] query(long committedHeight, String path, byte[] params) {

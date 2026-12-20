@@ -54,7 +54,9 @@ change when the ABI gains a host function, and the ABI does not change when a ru
    statement limit when a context is built, so a per-invocation budget would not be portable.)
 3. **Everything that can change a result is in the fingerprint.** Put engine version, metering
    unit, semantic options and internal limits (such as a call-depth limit) in
-   `fingerprintComponents()`. The execution state machine hashes them into the fingerprint pinned in genesis and
+   `fingerprintComponents()`. Three keys are mandatory and checked by `RuntimeDescriptor`:
+   `runtime.id` (the runtime id), `engine.version` (the reported engine version) and
+   `metering.unit` (the metering model's unit). The execution state machine hashes them into the fingerprint pinned in genesis and
    refuses to start on a mismatch. `RuntimeOptions` are node-local and may tune performance only.
 4. **Host aborts end the invocation.** When `HostCalls.call` throws `HostAbort`, stop the guest and
    return `HostAborted` with that exact object, even if guest code caught it.
@@ -81,8 +83,10 @@ change when the ABI gains a host function, and the ABI does not change when a ru
    `RuntimeTck.builder(factory, programs).build().dynamicTests()` from a JUnit `@TestFactory`.
 4. Run Yano's `StateMachineConformance` on the execution state machine with your runtime and a
    real program.
-5. Operators install the bundle in `yano.plugins.directory` and add its bundle id to
-   `yano.plugins.allow-list`. The host resolves runtimes only from explicitly allow-listed bundles
+5. Operators install the runtime's bundle and the execution state machine bundle
+   (`org.yanoproject.x.execution`, from the distribution's `optional-plugins/`) in
+   `yano.plugins.directory` and add both bundle ids to `yano.plugins.allow-list` (see
+   [README](README.md#running-a-chain-on-a-runtime)). The host resolves runtimes only from explicitly allow-listed bundles
    (`CatalogExecutionRuntimeResolver`), and the state machine refuses to start unless the open
    runtime's engine fingerprint equals the one pinned in the chain's descriptor.
 

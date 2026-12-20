@@ -30,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * Golden vectors for guest ABI v1 in {@code spec/vectors/abi-v1.json}. Guest SDKs in other
  * languages test their encoders and decoders against the same file.
  *
- * <p>Regenerate with {@code ./gradlew :guest-abi:test -PupdateVectors=true}; a diff in the file is
+ * <p>Regenerate with {@code ./gradlew :state-machines:execution-abi:test -PupdateVectors=true}; a diff in the file is
  * an ABI change and needs review.
  */
 class GoldenVectorsTest {
@@ -68,7 +68,8 @@ class GoldenVectorsTest {
         var onExpired = new EntryInputs.OnEffectResult(BLOCK, expired, CONFIG);
         v.add(new Valid("on-effect-result-input-expired-no-detail", "on-effect-result-input", onExpired,
                 onExpired.encode(), EntryInputs.OnEffectResult::decode));
-        var validate = new EntryInputs.Validate("demo-chain", 43, MESSAGE, CONFIG);
+        var validate = new EntryInputs.Validate("demo-chain", 43, new MessageInput(new byte[0], MESSAGE.topic(),
+                MESSAGE.sender(), 0, MESSAGE.expiresAt(), MESSAGE.body(), 0), CONFIG);
         v.add(new Valid("validate-input", "validate-input", validate, validate.encode(), EntryInputs.Validate::decode));
         var query = new EntryInputs.Query("demo-chain", 42, "orders/by-id", "17".getBytes(StandardCharsets.UTF_8), CONFIG);
         v.add(new Valid("query-input", "query-input", query, query.encode(), EntryInputs.Query::decode));

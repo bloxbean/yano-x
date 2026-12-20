@@ -85,6 +85,11 @@ public final class EntryInputs {
             if (candidateHeight < 1) {
                 throw new IllegalArgumentException("candidateHeight must be >= 1");
             }
+            // Admission must not depend on the message id, sender-seq or block position: they are not
+            // known yet on local submission, so validate-input always carries them empty or 0.
+            if (message.messageId().length != 0 || message.senderSeq() != 0 || message.blockIndex() != 0) {
+                throw Fields.schema("validate-input", "message id must be empty, sender-seq and index 0");
+            }
         }
 
         public byte[] encode() {

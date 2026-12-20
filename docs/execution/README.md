@@ -19,8 +19,10 @@ developed in [`bloxbean/yano-x-executors`](https://github.com/bloxbean/yano-x-ex
 ## Running a chain on a runtime
 
 1. Install two bundles in `yano.plugins.directory`: the execution state machine
-   (`org.yanoproject.x.execution`, shipped in the distribution's `optional-plugins/`, not active by
-   default) and the runtime's bundle. Add both bundle ids to `yano.plugins.allow-list`. The host
+   (`org.yanoproject.x.execution`, shipped in the distribution's `optional-plugins/`) and the
+   runtime's bundle. The execution bundle is a preview and is not active by default: per-block
+   budgets (ADR-058 D5a) are not enforced yet, so a block of N messages can cost N times the
+   per-message compute budget. Add both bundle ids to `yano.plugins.allow-list`. The host
    refuses runtimes from bundles that are not explicitly allow-listed, because a runtime decides
    state roots. A non-empty allow-list loads only the bundles it lists, so it must also name every
    other plugin bundle the node uses.
