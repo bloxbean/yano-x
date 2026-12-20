@@ -30,10 +30,10 @@ block-info = {
 }
 
 message = {
-  0: bstr,          ; message id
+  0: bstr,          ; message id; empty in validate-input
   1: tstr,          ; topic (never starts with "~": framework topics do not reach guests)
   2: bstr,          ; sender key
-  3: uint64,        ; sender sequence number
+  3: uint64,        ; sender sequence number; 0 in validate-input
   4: uint64,        ; expires-at, 0 for none
   5: bstr,          ; body: the verified payload view when the topic registry supplies one
   6: uint64,        ; original index in the app block; 0 in validate-input

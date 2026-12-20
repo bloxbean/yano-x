@@ -30,7 +30,19 @@ final class FakeLedger {
         return HexFormat.of().formatHex(b);
     }
 
+    private AppStateWriter writer;
+    private long writerHeight = -1;
+
+    /** One writer per block attempt, as the framework does: a new one after every commit or height change. */
     AppStateWriter writer() {
+        if (writer == null || writerHeight != height) {
+            writer = newWriter();
+            writerHeight = height;
+        }
+        return writer;
+    }
+
+    private AppStateWriter newWriter() {
         return new AppStateWriter() {
             @Override public void put(byte[] key, byte[] value) { staged.put(hex(key), value.clone()); }
             @Override public void delete(byte[] key) { staged.put(hex(key), null); }
@@ -58,6 +70,7 @@ final class FakeLedger {
     }
 
     void commit() {
+        writer = null;
         staged.forEach((k, v) -> {
             if (v == null) {
                 committed.remove(k);

@@ -12,7 +12,7 @@ import java.util.TreeSet;
  *
  * @param runtimeId the factory's {@link ExecutionRuntimeFactory#runtimeId()}
  * @param engineName human-readable engine name, for diagnostics only
- * @param engineVersion engine version, for diagnostics only (it must also appear in the fingerprint)
+ * @param engineVersion engine version; the fingerprint must carry the same value as {@code engine.version}
  * @param metering how the runtime meters guest compute
  * @param memory how the runtime bounds guest memory
  * @param abiVersions guest ABI versions this runtime can bind
@@ -46,6 +46,9 @@ public record RuntimeDescriptor(
         if (!fingerprintComponents.containsKey("runtime.id")
                 || !fingerprintComponents.get("runtime.id").equals(runtimeId)) {
             throw new IllegalArgumentException("fingerprint components must contain runtime.id=" + runtimeId);
+        }
+        if (!engineVersion.equals(fingerprintComponents.get("engine.version"))) {
+            throw new IllegalArgumentException("fingerprint components must contain engine.version=" + engineVersion);
         }
         if (!fingerprintComponents.containsKey("metering.unit")
                 || !fingerprintComponents.get("metering.unit").equals(metering.unit())) {

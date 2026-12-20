@@ -74,6 +74,8 @@ class HostSessionV1Test {
         assertEquals(HostSessionV1.INVALID_KEY, code(() -> t.call(HostTableV1.STATE_GET, new byte[][] {new byte[1025]})));
         assertEquals(HostSessionV1.VALUE_TOO_LARGE,
                 code(() -> t.call(HostTableV1.STATE_PUT, new byte[][] {b("k"), new byte[AbiV1.MAX_VALUE_BYTES + 1]})));
+        assertEquals(HostSessionV1.RESERVED_VALUE, code(() -> t.call(HostTableV1.STATE_PUT, new byte[][] {b("k"),
+                org.yanoproject.x.framework.api.appchain.state.StateCommitmentValues.classicJmtTombstone()})));
         assertEquals(HostSessionV1.INVALID_EFFECT, code(() -> t.call(HostTableV1.EFFECT_EMIT, new byte[][] {b("x")})));
         assertEquals(HostSessionV1.INVALID_LOG, code(() -> t.call(HostTableV1.LOG, new byte[][] {{7}, b("m")})));
 

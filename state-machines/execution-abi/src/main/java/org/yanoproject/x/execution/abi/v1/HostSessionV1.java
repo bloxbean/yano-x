@@ -1,6 +1,7 @@
 package org.yanoproject.x.execution.abi.v1;
 
 import org.yanoproject.x.execution.abi.cbor.CborException;
+import org.yanoproject.x.framework.api.appchain.state.StateCommitmentValues;
 import org.yanoproject.x.framework.api.execution.HostAbort;
 import org.yanoproject.x.framework.api.execution.HostCalls;
 
@@ -42,6 +43,7 @@ public final class HostSessionV1 implements HostCalls {
     public static final String RESERVED_KEY = "reserved-key";
     public static final String INVALID_KEY = "invalid-key";
     public static final String VALUE_TOO_LARGE = "value-too-large";
+    public static final String RESERVED_VALUE = "reserved-value";
     public static final String WRITE_LIMIT = "write-limit";
     public static final String READ_ONLY = "read-only";
     public static final String INVALID_EFFECT = "invalid-effect";
@@ -95,6 +97,10 @@ public final class HostSessionV1 implements HostCalls {
                 byte[] key = key(args[0]);
                 if (args[1].length > AbiV1.MAX_VALUE_BYTES) {
                     throw violation(VALUE_TOO_LARGE, "value of " + args[1].length + " bytes");
+                }
+                if (StateCommitmentValues.isClassicJmtTombstone(args[1])) {
+                    // A state backend reserves this value; refused on every backend, so ABI v1 is the same everywhere.
+                    throw violation(RESERVED_VALUE, "value is reserved by the state backend");
                 }
                 charge(HostCostsV1.STATE_WRITE + args[1].length * HostCostsV1.PER_VALUE_BYTE_WRITTEN);
                 checkWriteLimit(key);

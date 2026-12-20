@@ -109,6 +109,7 @@ violation with the listed code:
 | Key is 1 to 1024 bytes | `invalid-key` |
 | Key does not start with `~` (0x7E); those belong to the framework and the execution state machine (receipts under `~exec/`) | `reserved-key` |
 | Value is at most 65,536 bytes | `value-too-large` |
+| Value is not the 30-byte classic JMT tombstone `yano:jmt:logical-tombstone:v1\0`, which a state backend reserves | `reserved-value` |
 | At most 4096 distinct keys written per invocation | `write-limit` |
 | `state_put`, `state_delete` and `effect_emit` only in `apply_message` and `on_effect_result` | `read-only` |
 | `effect-intent` is canonical and valid, with a scope of at most 256 bytes and a payload of at most 65,536 bytes. These ABI v1 caps apply whatever the chain allows (Yano accepts `effects.max-payload-bytes` up to 16 MiB) | `invalid-effect` |
@@ -137,7 +138,8 @@ engine.
 
 - `apply_message`, `on_effect_result`: `transition-outcome`, at most 4096 bytes.
 - `validate`: `verdict`. Anything other than a canonical accept (including traps and exhaustion)
-  rejects the message.
+  rejects the message. In `validate-input` the message id is empty and the sender sequence is 0:
+  on local submission Yano assigns them only after admission, so a verdict must not depend on them.
 - `query`: `query-outcome`, payload at most 1 MiB. Error codes are only `unsupported` and
   `invalid-request`, matching Yano's query contract.
 

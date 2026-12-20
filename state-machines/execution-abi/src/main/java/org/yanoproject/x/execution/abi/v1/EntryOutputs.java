@@ -86,6 +86,9 @@ public final class EntryOutputs {
 
         record Payload(byte[] bytes) implements QueryOutcome {
             public Payload {
+                if (bytes.length > AbiV1.MAX_QUERY_OUTPUT_BYTES) {
+                    throw Fields.schema("query-outcome", "payload of " + bytes.length + " bytes");
+                }
                 bytes = bytes.clone();
             }
 

@@ -18,9 +18,12 @@ developed in [`bloxbean/yano-x-executors`](https://github.com/bloxbean/yano-x-ex
 
 ## Running a chain on a runtime
 
-1. Install the runtime's bundle in `yano.plugins.directory` and add its bundle id to
-   `yano.plugins.allow-list`. The host refuses runtimes from bundles that are not explicitly
-   allow-listed, because a runtime decides state roots.
+1. Install two bundles in `yano.plugins.directory`: the execution state machine
+   (`org.yanoproject.x.execution`, shipped in the distribution's `optional-plugins/`, not active by
+   default) and the runtime's bundle. Add both bundle ids to `yano.plugins.allow-list`. The host
+   refuses runtimes from bundles that are not explicitly allow-listed, because a runtime decides
+   state roots. A non-empty allow-list loads only the bundles it lists, so it must also name every
+   other plugin bundle the node uses.
 2. Select `state-machine = execution` for the chain and set, in its genesis settings:
    - `machines.execution.descriptor-cbor-hex`: the execution descriptor (runtime id, engine
      fingerprint, program digest, ABI version, budgets, receipts; ADR-058 D6);

@@ -587,8 +587,9 @@ public final class AppLedgerKindBindings {
 
         @Override
         public Set<String> exports() {
-            return Set.copyOf(Objects.requireNonNull(scope.call(delegate::exports),
-                    "LoadedProgram.exports() must not return null"));
+            // Copy inside the scope: a lazy set may resolve through the plugin's class loader.
+            return scope.call(() -> Set.copyOf(Objects.requireNonNull(delegate.exports(),
+                    "LoadedProgram.exports() must not return null")));
         }
 
         @Override

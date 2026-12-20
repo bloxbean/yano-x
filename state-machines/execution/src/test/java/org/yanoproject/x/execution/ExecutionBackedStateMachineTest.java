@@ -258,4 +258,24 @@ class ExecutionBackedStateMachineTest {
         retry.commit();
         assertArrayEquals(TestGuests.be64(2), retry.committed().get(hex(b("c/a"))));
     }
+    /** A retried height gets a fresh writer; an attempt that failed between callbacks leaves nothing. */
+    @Test
+    void retryAfterAFailureBetweenCallbacksStartsFresh() {
+        AppStateMachine machine = machine("static-state", true, false);
+        var context = FakeLedger.block(CHAIN, 1, List.of(FakeLedger.message(CHAIN, "t", 1, b("a"))));
+        EffectResult result = new EffectResult(new EffectId(CHAIN, 1, 0), "demo.pay", "s",
+                EffectOutcome.CONFIRMED, b("tx"), null, 1);
+        // First attempt: the effect result commits in the block scope, then the framework fails
+        // before apply (for example in the expiry sweep), so apply never runs.
+        FakeLedger failed = new FakeLedger();
+        failed.height = 1;
+        machine.onEffectResult(context, result, failed.writer(), failed.emitter(CHAIN));
+        // Retry with a fresh writer: a clean instance and overlay, so the counter is 2, not 3.
+        FakeLedger retry = new FakeLedger();
+        retry.height = 1;
+        machine.onEffectResult(context, result, retry.writer(), retry.emitter(CHAIN));
+        machine.apply(context, retry.writer(), retry.emitter(CHAIN));
+        retry.commit();
+        assertEquals(2, g(retry));
+    }
 }

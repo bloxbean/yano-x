@@ -80,7 +80,10 @@ final class ExecutionBackedStateMachine implements AppStateMachine {
     private final String fingerprintHex;
 
     // Block scope: Yano's writer shows committed state only, so staged writes are tracked here.
+    // One block attempt is identified by its height and its writer: the framework builds a fresh
+    // writer for every attempt, so a retried height never inherits a discarded attempt's state.
     private long blockHeight = -1;
+    private AppStateWriter blockWriter;
     private StagedState blockState;
     private int effectsThisBlock;
     private ProgramInstance blockInstance;
@@ -163,12 +166,12 @@ final class ExecutionBackedStateMachine implements AppStateMachine {
             return;
         }
         AppBlock block = context.block();
-        StagedState state = enterBlock(block.height(), writer);
-        EffectResultInput resultInput = new EffectResultInput(result.effectId().chainId(), result.effectId().height(),
-                result.effectId().ordinal(), result.type(), result.scope(), result.outcome().code(),
-                result.externalRef(), result.detailHash(), result.resultHeight());
-        byte[] input = new EntryInputs.OnEffectResult(blockInfo(block), resultInput, descriptor.config()).encode();
         try {
+            StagedState state = enterBlock(block.height(), writer);
+            EffectResultInput resultInput = new EffectResultInput(result.effectId().chainId(), result.effectId().height(),
+                    result.effectId().ordinal(), result.type(), result.scope(), result.outcome().code(),
+                    result.externalRef(), result.detailHash(), result.resultHeight());
+            byte[] input = new EntryInputs.OnEffectResult(blockInfo(block), resultInput, descriptor.config()).encode();
             transition(AbiV1.ON_EFFECT_RESULT, input, block.height(), state, writer, effects, null,
                     Receipt.effectKey(result.effectId().hash()));
         } catch (RuntimeException e) {
@@ -178,20 +181,26 @@ final class ExecutionBackedStateMachine implements AppStateMachine {
     }
 
     private StagedState enterBlock(long height, AppStateWriter writer) {
-        if (height != blockHeight) {
-            closeBlockInstance(); // a block that was never finished leaves nothing to the next one
+        if (height != blockHeight || writer != blockWriter) {
+            leaveBlock(); // an attempt that was never finished leaves nothing to the next one
             blockHeight = height;
+            blockWriter = writer;
             blockState = new StagedState(writer::get);
-            effectsThisBlock = 0;
         }
         return blockState;
     }
 
     private void leaveBlock() {
-        closeBlockInstance();
+        // Clear the scope before closing, so a close that throws still leaves no block state behind.
+        ProgramInstance instance = blockInstance;
+        blockInstance = null;
         blockHeight = -1;
+        blockWriter = null;
         blockState = null;
         effectsThisBlock = 0;
+        if (instance != null) {
+            instance.close();
+        }
     }
 
     private void transition(String export, byte[] input, long height, StagedState state, AppStateWriter writer,
@@ -300,7 +309,12 @@ final class ExecutionBackedStateMachine implements AppStateMachine {
         if (!program.exports().contains(AbiV1.VALIDATE)) {
             return AdmissionResult.accept();
         }
-        byte[] input = new EntryInputs.Validate(chainId, candidateHeight, messageInput(message, 0), descriptor.config()).encode();
+        // Admission must not depend on the message id or sender-seq: on local submission they are
+        // placeholders (AppStateMachine#validateForBlock). Both are blanked, so local admission and
+        // proposal selection give a guest the same input for the same message.
+        MessageInput admission = new MessageInput(new byte[0], message.getTopic(), message.getSender(), 0,
+                message.getExpiresAt(), message.getBody(), 0);
+        byte[] input = new EntryInputs.Validate(chainId, candidateHeight, admission, descriptor.config()).encode();
         HostSessionV1 session = new HostSessionV1(HostSessionV1.Mode.READ_ONLY, reader(committedState),
                 descriptor.budgets().validateHost(), settings.effectLimits(0), HostSessionV1.LogSink.DISCARD);
         ExecutionResult result;
@@ -310,6 +324,9 @@ final class ExecutionBackedStateMachine implements AppStateMachine {
             return AdmissionResult.reject("execution-engine-failure"); // admission is advisory: fail closed
         }
         if (result instanceof ExecutionResult.Completed completed) {
+            if (completed.output().length > AbiV1.MAX_TRANSITION_OUTPUT_BYTES) {
+                return AdmissionResult.reject("execution-" + BAD_OUTPUT); // a verdict is at most 70 bytes
+            }
             try {
                 return switch (EntryOutputs.decodeVerdict(completed.output())) {
                     case EntryOutputs.Verdict.Accept accept -> AdmissionResult.accept();
@@ -337,7 +354,12 @@ final class ExecutionBackedStateMachine implements AppStateMachine {
         if (completed.output().length > AbiV1.MAX_QUERY_OUTPUT_BYTES + 16) {
             throw new IllegalStateException("query output too large");
         }
-        EntryOutputs.QueryOutcome outcome = EntryOutputs.decodeQuery(completed.output());
+        EntryOutputs.QueryOutcome outcome;
+        try {
+            outcome = EntryOutputs.decodeQuery(completed.output());
+        } catch (CborException e) {
+            throw new IllegalStateException("query output is not a canonical query-outcome: " + e.getMessage(), e);
+        }
         return switch (outcome) {
             case EntryOutputs.QueryOutcome.Payload payload -> payload.bytes();
             case EntryOutputs.QueryOutcome.Error error -> throw new AppQueryException(

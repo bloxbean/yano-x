@@ -112,6 +112,7 @@ class ExecutionRuntimeBindingTest {
             TreeMap<String, String> components = new TreeMap<>();
             components.put("runtime.id", "fake");
             components.put("metering.unit", "step");
+            components.put("engine.version", "1");
             return new RuntimeDescriptor("fake", "Fake", "1", new MeteringModel("step", true, true),
                     MemoryModel.values()[0], Set.of(1), Set.of("application/x-fake"), components);
         }
