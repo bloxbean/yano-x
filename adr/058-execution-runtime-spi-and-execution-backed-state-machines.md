@@ -1,8 +1,9 @@
 # ADR-058 — Execution runtime SPI and execution-backed state machines
 
 - **Status:** Accepted (2026-11-22; proposed 2026-11-21). M0–M3 are done; M4 (promotion into
-  yano-x) is implemented in #108, awaiting review. r10 adds per-block budgets (D5a), decided by the
-  maintainer after the M5 hostile tests.
+  yano-x) is implemented in #108, awaiting review. r10 added per-block budgets (D5a); r11 withdraws
+  them: the program is trusted like a Java state machine plugin, and the per-invocation budgets
+  stay as a fuse (§3, D5, Q8), decided by the maintainer.
 - **Issue:** [#103](https://github.com/bloxbean/yano-x/issues/103) (ExecutionBackedStateMachine and
   GraalVM polyglot plugins).
 - **Evidence:** the incubator repository
@@ -110,14 +111,16 @@ Non-goals:
 | Party | Trust | What it can do |
 |---|---|---|
 | Message senders | Untrusted. | Submit any bytes to any topic the topic registry admits, as often as admission allows. |
-| Program author | Trusted for business logic, not for node safety. The program is chosen by the chain's members and pinned in genesis by digest. | Write a program that loops, recurses, allocates, floods host calls, catches exceptions, or reads every ambient source of nondeterminism the language offers. |
+| Program author | Trusted, like the author of a Java state machine plugin (r11; before r11, trusted for business logic only). The program is chosen by the chain's members, reviewed by them and pinned in genesis by digest. It must bound its own work per message against what senders control, as a Java state machine must. | By mistake: write a program that loops, recurses, allocates, floods host calls, catches exceptions, or reads every ambient source of nondeterminism the language offers. The sandbox (D3, D14) keeps it deterministic whatever it does; the per-invocation budgets (D5) end each such invocation. |
 | Runtime implementation (GraalJS, Chicory adapters) | Trusted Java code, a catalog plugin under ADR-011. | Bugs here can break determinism; the TCK and the pinned fingerprint are the controls. |
 | Engine (Truffle/GraalJS, Chicory) | Trusted, pinned by version in the engine fingerprint. | Its semantics, including statement counts, may change between versions. |
 | Node operators | As in the consensus profile. Honest members agree on genesis. | Set node-local runtime options, JVM flags and stack sizes. These must never change a result. |
 
 What must hold: all honest nodes compute the same state root for every block (safety); no message
-content can stop block production (liveness), nor hold it up for longer than the block budget
-allows (D5a, r10); a program cannot read anything not in its inputs or
+content can stop block production (liveness): an invocation ends at its budget, so a block's
+execution is bounded by `block.max-messages` times the transition budget, and a program that bounds
+its own work per message (above) keeps it far below that (r11; D5a withdrawn); a program cannot
+read anything not in its inputs or
 reachable through host functions. There are no secrets in the guest: it holds no keys, and every
 input is already known to every member.
 
@@ -303,7 +306,7 @@ its later messages (M3 test: without the reset, message 86 of 400 messages of 60
 | Compute exhausted | discarded | 3 out of compute, `compute` |
 | Host fuel exhausted | discarded | 4 out of host fuel, `host-fuel` |
 | Host function rejected a call | discarded | 5 ABI violation, the host's code |
-| Not run: the block's budget is spent (D5a, descriptor version 2) | none; the guest is not invoked and the instance is untouched | 6 not run, `block-budget` |
+| *(withdrawn in r11)* Not run: the block's budget is spent (D5a, descriptor version 2) | none; the guest is not invoked and the instance is untouched | 6 not run, `block-budget` |
 | Non-deterministic engine failure | the block is not applied; the node stops | none |
 
 Every outcome but the last is a deterministic function of program, input, budgets and state.
@@ -326,11 +329,29 @@ How much compute a guest used is not portable: GraalJS can report only exhaustio
 used. So receipts record the kind of failure, never the amount used, and no consensus data depends
 on usage.
 
+**The budgets are a fuse, not pricing (r11).** The program is trusted (§3), so the budgets do not
+defend the chain against its author. They turn a program bug that would never end into one
+deterministic failed message (or a failed `validate` or `query`) instead of a halted chain or a
+held node thread, and they bound the cost of a bug a sender can trigger: a block costs at most
+`block.max-messages` times the transition budget. Members choose both in genesis. With Yano's
+default of 5,000 messages and the tooling's default transition compute of 5,000,000 (r10), a block
+of messages that all hit the budget takes about 6 minutes at the M5 devnet's rate of about 0.015 s
+per million compute units (an estimate); a chain that wants a smaller worst case lowers either.
+
 *Rejected:* wall-clock timeouts on the consensus path (non-deterministic); a single budget with the
 runtime converting host work into its own units (neither engine can add work to its own meter
 portably; Phase 0 showed 1,000 host calls cost only 12,016 WASM instructions).
 
-### D5a. Per-block budgets (added in r10)
+### D5a. Per-block budgets (added in r10, withdrawn in r11)
+
+**Withdrawn in r11 by the maintainer (Q8).** The program is now trusted like a Java state machine
+plugin (§3), so a block is bounded the way a Java machine's block is: by the program's own per-message
+bounds, with the per-invocation budgets as a fuse (D5). Per-block budgets were never part of a
+yano-x release. Their price was high for that model: charging whole budgets capped every block at
+about 100 transitions however cheap they were, and they added a descriptor version, a receipt kind
+and a prefix rule. Descriptor version 2, key 10, receipt kind 6 and I20 are withdrawn with them; the
+tooling's lower default transition compute (5,000,000) stays. The r10 text below is kept as the
+record.
 
 D5 bounds each invocation, but until r10 nothing bounded a block. A block holds up to Yano's
 `maxBlockMessages` (5,000 by default) messages, and each may run to its whole budget. The M5
@@ -388,7 +409,7 @@ The execution descriptor is canonical CBOR in the chain settings
 
 | Key | Field |
 |---|---|
-| 0 | descriptor version (1, or 2 from r10) |
+| 0 | descriptor version (1; version 2 of r10 is withdrawn in r11) |
 | 1 | runtime id (`graaljs`, `chicory`) |
 | 2 | engine fingerprint: blake2b-256 of the canonical CBOR map of the runtime's fingerprint components |
 | 3 | program media type (`text/javascript`, `application/wasm`) |
@@ -398,7 +419,7 @@ The execution descriptor is canonical CBOR in the chain settings
 | 7 | guest memory limit in bytes, for runtimes that enforce one |
 | 8 | program config bytes, passed to every entry point |
 | 9 | whether receipts are written |
-| 10 | block budgets: block compute and block host fuel (version 2 only, required there; D5a) |
+| 10 | *(withdrawn in r11)* block budgets: block compute and block host fuel (version 2 only; D5a) |
 
 Fingerprint components must include the runtime id, engine version, metering unit, and every
 option or internal limit that can change a result (for example a call-depth limit). The engine
@@ -448,7 +469,8 @@ means host and framework disagree, and the block fails as a whole (D7).
 ### D9. Receipts under `~exec/`; guests may not write any `~` key
 
 When the descriptor enables receipts, a discarded transition writes
-`receipt = {0: 1, 1: height, 2: kind 1..6, 3: code}` (kind 6 is `block-budget`, D5a) at `~exec/r/<message id>` (for
+`receipt = {0: 1, 1: height, 2: kind 1..5, 3: code}` (kind 6, `block-budget`, was added in r10 and
+withdrawn in r11 with D5a) at `~exec/r/<message id>` (for
 `apply_message`) or `~exec/fx/<blake2b-256 effect id hash>` (for `on_effect_result`). Guests are
 forbidden every key that starts with `~`. Today only `~fx/` is reserved in the trie
 (`FxKeys.RESERVED_PREFIX`); `~exec/` is reserved next to it at promotion, in M4 (Q3, decided in
@@ -586,7 +608,9 @@ forbids raw `ServiceLoader` activation in yano-x).
   exhaust the node heap. That is an engine failure (D7), so the node stops rather than diverges,
   but it is a denial of service by a program author (R1). **Accepted in r7:** GraalJS is for
   programs whose authors the chain's members trust (they pin the program in genesis); programs
-  from authors who are not trusted run on Chicory, whose bound is exact (I18).
+  from authors who are not trusted run on Chicory, whose bound is exact (I18). From r11 every
+  program is trusted (§3), so this is the members' choice: Chicory where an exact memory bound
+  matters.
 
 ### D15. Chicory runtime requirements (M3)
 
@@ -644,7 +668,7 @@ adapter tests in the incubator).
 | I17 | The same engine has the same fingerprint on every JDK (added in r3). | D6, D14, D15 | runtime version tests; fingerprints probed on Liberica, Temurin and Oracle GraalVM; the two-node devnet on two JDKs |
 | I18 | A runtime that claims `DETERMINISTIC_LIMIT` stops guest memory at exactly the limit (added in r3). | D2, D15 | `memory.bounded` with the memory hog, with a broken-runtime self-test |
 | I19 | Guest memory carries between the committed transitions of one block and nowhere else: a new instance at every block and after every transition that is not `transition-ok`; `validate` and `query` on fresh instances (added in r5). | D4 | `isolation.instances` (runtimes keep memory within an instance); adapter `transitionsOfABlockShareOneInstanceUntilOneIsNotOk`; `InstanceScopeConformanceTest` on three runtimes; devnet `scope_scenario.py` |
-| I20 | A block runs a prefix of its messages whose summed transition budgets fit the block budgets; every later message gets a `block-budget` receipt and is never invoked. Effect results always run and are charged first (added in r10). | D4, D5a | adapter `blockComputeBudgetRunsAPrefixOfTheBlock`, `blockHostFuelBudgetBoundsTheBlockToo`, `effectResultsAlwaysRunAndAreCharged`, `retriedBlockGetsTheWholeBlockBudgetAgain`; `HostileConformanceTest` block-budget cases on both runtimes; devnet `hostile_scenario.py budget` |
+| I20 | *(withdrawn in r11 with D5a)* A block runs a prefix of its messages whose summed transition budgets fit the block budgets; every later message gets a `block-budget` receipt and is never invoked. Effect results always run and are charged first (added in r10). | D4, D5a | adapter `blockComputeBudgetRunsAPrefixOfTheBlock`, `blockHostFuelBudgetBoundsTheBlockToo`, `effectResultsAlwaysRunAndAreCharged`, `retriedBlockGetsTheWholeBlockBudgetAgain`; `HostileConformanceTest` block-budget cases on both runtimes; devnet `hostile_scenario.py budget` |
 
 ## 7. Findings about the Yano API
 
@@ -678,10 +702,9 @@ Found while building the adapter. None blocks incubation; all affect promotion.
 - **ABI versioning:** the host table is append-only. A new entry point, host function or field
   needs a new ABI version; a v1 decoder rejects unknown keys. A runtime declares the ABI versions it
   supports.
-- **Descriptor version 2** (r10) adds key 10, block budgets. Version 1 descriptors still decode
-  and keep their unbounded blocks; a v1 decoder rejects a version 2 descriptor, as it rejects any
-  unknown key. Receipt kind 6 is new, and receipts stay at version 1: a reader that knows kinds
-  1..5 sees a new kind only on a chain whose genesis chose version 2. The guest ABI does not change.
+- **Descriptor version 2** (r10) added key 10, block budgets, and receipt kind 6. Withdrawn in r11
+  with D5a before any release: the descriptor stays at version 1, receipts have kinds 1..5, and the
+  guest ABI does not change.
 - **Engine upgrades** change the fingerprint and are chain upgrades until a descriptor schedule
   exists (Q5).
 - **Java packages:** `org.yanoproject.x.executors.*` during incubation. At promotion the SPI moved to
@@ -701,7 +724,7 @@ Found while building the adapter. None blocks incubation; all affect promotion.
 | M2 | GraalJS runtime, JS SDK, counter and escrow examples | this ADR reviewed (Proposed is enough to start incubator work) | Done (`da9b093`, `ce0a7cf`, devnet `fc7d31f`; Q1 in `09969a6`): TCK passes (WARN only `memory.bounded`, `load.unknown-import`), I1–I17 and I19; `StateMachineConformance` passes with roots identical across two class loaders and a restart; two-node devnet agrees on roots; per-invocation vs per-block instance measured and decided (Q1) |
 | M3 | Chicory runtime, gatekeeper, Rust SDK, the same examples in Rust | M2 | Done (`5ef2c58`, devnet `fc7d31f`): TCK passes with no WARN; Rust escrow on Chicory and JS escrow on GraalJS give identical roots for one message log; no SPI change (the TCK changes were re-run on GraalJS); I18 |
 | M4 | Promotion into yano-x (D13) | M3; this ADR Accepted (2026-11-22); Q3–Q6 decided (done in r7) | yano-x `check` passes with the new kind; catalog-loaded runtime passes the TCK; `~exec/` reserved if decided. Implemented in #108 (r9): yano-x gates pass; the reference runtime (fixture) and the GraalJS and Chicory bundles pass the TCK through the directory catalog, with the same roots as direct; two-node devnet agrees, also after a restart; `~exec/` reserved by `ExecutionKeys` |
-| M5 | Graduation: AOT with injected gas, performance budgets, hostile multi-node tests, descriptor schedule (Q5), security review | M4 | Considered for a yano-x plugin pack in a later ADR. Done so far (r10): hostile multi-node tests (§10) and per-block budgets (D5a, I20), implemented on top of #108 (yano-x change linked from the PR thread). Open: AOT with injected gas, the descriptor schedule, the security review |
+| M5 | Graduation: AOT with injected gas, performance budgets, hostile multi-node tests, descriptor schedule (Q5), security review | M4 | Considered for a yano-x plugin pack in a later ADR. Done so far (r10): hostile multi-node tests (§10). Per-block budgets (D5a, I20) were built on top of #108 in r10 and withdrawn in r11. Open: AOT with injected gas, the descriptor schedule, the security review |
 
 ## 10. Verification and test vectors
 
@@ -752,7 +775,8 @@ independent evidence:
   restarting bob. Before r10, 50 spinning messages took 36.6 s (Chicory) and 37.4 s (GraalJS). The
   conformance harness checks the same rule on both runtimes: with a budget of 8 transitions, blocks
   of 30 messages run exactly their first 8, on every replay. Incubator branches `m5-hostile` and
-  `m5-block-budget`.
+  `m5-block-budget`. D5a was withdrawn in r11; these block-budget results are kept as the record,
+  and the per-invocation results still hold.
 
 Passing tests are not a security review. M5 includes one before any plugin-pack release.
 
@@ -769,12 +793,12 @@ Passing tests are not a security review. M5 includes one before any plugin-pack 
 | R10 | Plugin packaging silently drops what a runtime needs: shaded jars lose service files and jar manifests (r3). | The bundle build merges service files itself and copies the GraalJS version; the runtimes refuse to open if a version they need is missing, so a broken bundle fails closed at start-up. |
 | R6 | 35 MB GraalJS bundle. | Never in yano-x Central; separate plugin pack after graduation. |
 | R7 | A runtime bug passes the TCK and diverges in production. | Two independent runtimes, differential examples, pinned fingerprints, multi-node tests (M5). |
-| R11 | A sender who floods a chain with spinning messages fills each block's budget, so other senders' messages in those blocks get `block-budget` receipts and must be submitted again (r10). The chain stays live, and each block takes at most the block budget's worth of compute. | Admission rate limits and topic writer policies decide who may send; proposer-side packing (D5a, later) would defer messages instead of refusing them. Fair sharing between senders is out of scope for v1. |
+| R11 | (r11; replaces the r10 risk, which was about D5a.) A program bug that a sender can trigger, such as a loop over sender-controlled input, lets that sender fill blocks with messages that each run to the transition budget, so a block takes up to `block.max-messages` times the transition budget (about 6 minutes with the defaults, D5) until the program is fixed. The chain stays live and every member agrees. | As for a Java state machine: members review the program before pinning it; admission rate limits and topic writer policies decide who may send; a chain lowers the transition budget or `block.max-messages`; the fix is a program upgrade (a chain upgrade until Q5's descriptor schedule exists). |
 | R8 | Effect budgets in composite chains are shared invisibly (finding 2). | Standalone chains only (Q4, decided in r7), enforced by the framework: composites accept only components with a transition kernel, and the adapter offers none. |
 
 ## 12. Open questions
 
-All resolved by the maintainer (Q1 in r5, Q2–Q7 in r7); the table keeps the options considered.
+All resolved by the maintainer (Q1 in r5, Q2–Q7 in r7, Q8 in r11); the table keeps the options considered.
 
 | ID | Question | Options | Decision |
 |---|---|---|---|
@@ -785,6 +809,7 @@ All resolved by the maintainer (Q1 in r5, Q2–Q7 in r7); the table keeps the op
 | Q5 | How are engine upgrades scheduled? | Chain upgrade only; height-gated descriptor schedule like `ActivationSchedule` | **Resolved in r7: a height-gated descriptor schedule before graduation** (M5 gate). |
 | Q6 | Where do runtimes live after promotion? | Separate `execution-runtime` kind (D13); bundled with the adapter | **Resolved in r7: a separate kind** (D13), so third-party runtimes do not depend on the adapter's release. |
 | Q7 | Should execution-backed machines become transition kernels in composite cascades? | Plain `AppStateMachine` only; add a kernel entry point in ABI v2 | **Resolved in r7: a plain machine in v1**; revisit with a concrete use case, which needs an ABI v2 kernel entry point. |
+| Q8 | How is a block's execution time bounded? | Per-block budgets charged at whole transition budgets (D5a, r10); trust the program like a Java plugin and keep only the per-invocation budgets | **Resolved in r11 by the maintainer: trust the program** (§3, D5). D5a is withdrawn; it capped every block at about 100 transitions and added a descriptor version, a receipt kind and a prefix rule. The per-invocation budgets stay, because they cost nothing and still stop a buggy loop, a costly `query` and a costly `validate` (R11). |
 
 ## 13. Alternatives considered (overall)
 
@@ -862,3 +887,13 @@ All resolved by the maintainer (Q1 in r5, Q2–Q7 in r7); the table keeps the op
   This is a consensus rule for chains that choose version 2; version 1 descriptors keep their
   behaviour. The guest ABI does not change. Implemented on top of #108; incubator branch
   `m5-block-budget`.
+- r11 (2026-12-21; head before this revision `1d789b03`, then merged with `main`). The maintainer
+  withdrew per-block budgets (Q8): the program is trusted like a Java state machine plugin and must
+  bound its own work per message; the sandbox still keeps it deterministic, and the per-invocation
+  budgets stay as a fuse for bugs, `validate` and `query`. D5a, descriptor version 2 (D6 key 10),
+  receipt kind 6 (D4 table, D9) and I20 are withdrawn and kept as the record; D5 states the worst case
+  per block (`block.max-messages` times the transition budget); §3 program author and liveness, D14,
+  §8, §9 M5, §10 and R11 updated; new Q8. The tooling keeps the r10 default transition compute of
+  5,000,000. With D5a gone, #108 ships the execution state machine bundle in the default
+  distribution; it stays idle until a chain selects `state-machine = execution`, and no runtime
+  bundle ships with it.
