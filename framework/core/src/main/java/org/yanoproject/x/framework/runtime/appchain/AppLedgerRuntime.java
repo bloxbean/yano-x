@@ -54,6 +54,7 @@ import org.yanoproject.x.framework.api.appchain.PendingMessageStatus;
 import org.yanoproject.x.framework.api.appchain.PoolFullException;
 import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
 import org.yanoproject.x.framework.api.appchain.authmap.AuthenticatedMapValidatorResolver;
+import org.yanoproject.x.framework.api.execution.ExecutionRuntimeResolver;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.consensus.ConsensusDigests;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
@@ -124,6 +125,7 @@ import org.yanoproject.x.framework.config.AppChainConfigSemantics;
 import org.yanoproject.x.framework.config.AppChainStoragePaths;
 import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution;
 import org.yanoproject.x.framework.runtime.plugins.CatalogAuthenticatedMapValidatorResolver;
+import org.yanoproject.x.framework.runtime.plugins.CatalogExecutionRuntimeResolver;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -741,6 +743,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                                 authenticatedMapValidatorResolver() {
                                     return Optional.of(
                                             new CatalogAuthenticatedMapValidatorResolver(
+                                                    pluginProviders));
+                                }
+                                @Override
+                                public Optional<ExecutionRuntimeResolver>
+                                executionRuntimeResolver() {
+                                    return Optional.of(
+                                            new CatalogExecutionRuntimeResolver(
                                                     pluginProviders));
                                 }
                                 @Override

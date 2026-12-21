@@ -21,6 +21,8 @@ def yanoXModules = [
         ':framework:rest': 'framework/rest',
         ':state-machines:stdlib': 'state-machines/stdlib',
         ':state-machines:stdlib-contracts': 'state-machines/stdlib-contracts',
+        ':state-machines:execution': 'state-machines/execution',
+        ':state-machines:execution-abi': 'state-machines/execution-abi',
         ':capabilities:asset-gateway-contracts': 'capabilities/asset-gateway-contracts',
         ':capabilities:cardano-wallet-auth': 'capabilities/cardano-wallet-auth',
         ':capabilities:asset-gateway-cardano-support': 'capabilities/asset-gateway-cardano-support',
@@ -42,6 +44,7 @@ def yanoXModules = [
         ':capabilities:role-workflow': 'capabilities/role-workflow',
         ':sdk:effects-testkit': 'sdk/effects-testkit',
         ':sdk:appchain-testkit': 'sdk/appchain-testkit',
+        ':sdk:execution-tck': 'sdk/execution-tck',
         ':sdk:client': 'sdk/client',
         ':sdk:proof-contracts': 'sdk/proof-contracts',
         ':sdk:proof-onchain': 'sdk/proof-onchain',
@@ -76,7 +79,8 @@ def yanoXModules = [
         ':tooling:spring-boot-starter': 'tooling/spring-boot-starter',
         ':fixtures:eutxo-e2e': 'fixtures/eutxo-e2e',
         ':fixtures:governed-recipes': 'fixtures/governed-recipes',
-        ':fixtures:appchain-plugin-conformance': 'fixtures/appchain-plugin-conformance'
+        ':fixtures:appchain-plugin-conformance': 'fixtures/appchain-plugin-conformance',
+        ':fixtures:execution-runtime-conformance': 'fixtures/execution-runtime-conformance'
 ]
 
 include 'bom'

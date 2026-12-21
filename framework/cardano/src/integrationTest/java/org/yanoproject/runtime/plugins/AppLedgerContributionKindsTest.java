@@ -19,7 +19,8 @@ class AppLedgerContributionKindsTest {
         Map<String, ContributionKind> kinds = AppLedgerPluginKinds.KINDS.registry().kinds().stream()
                 .collect(Collectors.toMap(ContributionKind::manifestKey, kind -> kind));
         assertThat(kinds.keySet()).containsExactlyInAnyOrder("node-plugin", "utxo-index-contributor", "health",
-                "metrics", "app-state-machine", "authenticated-map-validator", "sequencer-mode", "membership-handoff-gate", "genesis-derivation", "l1-observer",
+                "metrics", "app-state-machine", "authenticated-map-validator", "execution-runtime", "sequencer-mode",
+                "membership-handoff-gate", "genesis-derivation", "l1-observer",
                 "l1-epoch-observer", "observation-provider", "signer-provider", "effect-executor",
                 "finalized-sink", "state-publication-store", "domain-api", "local-read-model");
 
@@ -30,6 +31,8 @@ class AppLedgerContributionKindsTest {
                 PluginTrustTier.CONSENSUS, "", Set.of("ordered-log"));
         expect(kinds, "authenticated-map-validator", API + "appchain.authmap.AuthenticatedMapValueValidatorFactory",
                 true, PluginTrustTier.CONSENSUS, "", Set.of());
+        expect(kinds, "execution-runtime", API + "execution.ExecutionRuntimeFactory", true,
+                PluginTrustTier.CONSENSUS, "", Set.of());
         expect(kinds, "sequencer-mode", API + "appchain.sequencer.SequencerModeProvider", false,
                 PluginTrustTier.CONSENSUS, "", Set.of("fixed", "rotating"));
         expect(kinds, "membership-handoff-gate", API + "appchain.membership.MembershipHandoffGateProvider",
