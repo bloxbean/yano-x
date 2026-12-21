@@ -18,11 +18,9 @@ developed in [`bloxbean/yano-x-executors`](https://github.com/bloxbean/yano-x-ex
 
 ## Running a chain on a runtime
 
-1. Install two bundles in `yano.plugins.directory`: the execution state machine
-   (`org.yanoproject.x.execution`, shipped in the distribution's `optional-plugins/`) and the
-   runtime's bundle. The execution bundle is a preview and is not active by default: per-block
-   budgets (ADR-058 D5a) are not enforced yet, so a block of N messages can cost N times the
-   per-message compute budget. Add both bundle ids to `yano.plugins.allow-list`. The host
+1. Install the runtime's bundle in `yano.plugins.directory`. The execution state machine bundle
+   (`org.yanoproject.x.execution`) ships in the distribution's default `plugins/`; it does nothing
+   until a chain selects it. Add both bundle ids to `yano.plugins.allow-list`. The host
    refuses runtimes from bundles that are not explicitly allow-listed, because a runtime decides
    state roots. A non-empty allow-list loads only the bundles it lists, so it must also name every
    other plugin bundle the node uses.
@@ -38,11 +36,26 @@ The state machine refuses to start if the installed runtime's fingerprint or the
 differs from the descriptor. Execution-backed machines run on standalone chains only; composites
 require a transition kernel, which they do not offer.
 
-## Choosing a runtime
+## Trust model
 
-GraalJS cannot bound a guest's heap deterministically (ADR-058 R1), so use it for programs whose
-authors the chain's members trust. Use Chicory, whose memory limit is exact, where program authors
-are not trusted.
+The program is trusted like a Java state machine plugin: the chain's members choose it, pin it in
+genesis by digest, and should review it the same way. Message senders, REST callers and the
+messages they send are not trusted. A program must bound its own work per message, as a Java
+state machine does: check input sizes and never loop over something a sender controls.
+
+The sandbox and the budgets still apply to a trusted program:
+
+- The sandbox keeps the program deterministic: it sees only its inputs and the host functions,
+  with no real clock, randomness, network or file access.
+- The per-invocation budgets (compute and host fuel, set separately for transitions, `validate`
+  and `query`) are a fuse. A program bug that would loop forever ends one message as out of
+  compute, identically on every node, instead of halting the chain, and a costly `query` or
+  `validate` cannot hold a node thread. There is no per-block budget, so a block's worst case is
+  `block.max-messages` times the transition budget; members choose both in genesis.
+
+GraalJS cannot bound a guest's heap deterministically (ADR-058 R1): a program that allocates
+without limit stops the node instead of diverging. Chicory's memory limit is exact. Choose
+Chicory where that matters.
 
 ## State
 

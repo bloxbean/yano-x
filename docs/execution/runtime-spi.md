@@ -83,9 +83,9 @@ change when the ABI gains a host function, and the ABI does not change when a ru
    `RuntimeTck.builder(factory, programs).build().dynamicTests()` from a JUnit `@TestFactory`.
 4. Run Yano's `StateMachineConformance` on the execution state machine with your runtime and a
    real program.
-5. Operators install the runtime's bundle and the execution state machine bundle
-   (`org.yanoproject.x.execution`, from the distribution's `optional-plugins/`) in
-   `yano.plugins.directory` and add both bundle ids to `yano.plugins.allow-list` (see
+5. Operators install the runtime's bundle in `yano.plugins.directory` next to the execution state
+   machine bundle (`org.yanoproject.x.execution`, in the distribution's default `plugins/`) and
+   add both bundle ids to `yano.plugins.allow-list` (see
    [README](README.md#running-a-chain-on-a-runtime)). The host resolves runtimes only from explicitly allow-listed bundles
    (`CatalogExecutionRuntimeResolver`), and the state machine refuses to start unless the open
    runtime's engine fingerprint equals the one pinned in the chain's descriptor.

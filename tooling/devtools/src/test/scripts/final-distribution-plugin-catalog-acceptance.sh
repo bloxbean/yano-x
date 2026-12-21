@@ -28,12 +28,12 @@ jq -e -n --slurpfile manifest "$manifest" --slurpfile catalog "$catalog" '
         }) | from_entries)
   and ($expected | map({key: .bundleId, value: ("sha256:" + .sha256)}) | from_entries)
       == ($actual | map({key: .id, value: .digest}) | from_entries)
-  and ($actual | map(.id) | index("org.yanoproject.x.execution")) == null
   and ([
       "org.yanoproject.x.stdlib",
       "org.yanoproject.x.kafka",
       "org.yanoproject.x.evidence-profile",
-      "org.yanoproject.x.eutxo"
+      "org.yanoproject.x.eutxo",
+      "org.yanoproject.x.execution"
     ] - ($actual | map(.id)) | length) == 0
 ' >/dev/null
 

@@ -228,8 +228,8 @@ tasks.register('generatePluginPackManifest') {
 // Bundles leave out the integrated yano.jar classes, so the pack names the one
 // Yano X distribution and Yano release it runs on.
 def pluginPackReadme = { String hostVersion ->
-    def optionalLine = optionalBundleIds ? '''- `optional-plugins/` holds bundles that are not active by default. Install one
-  into `plugins/` to use it, and never activate two implementations of the same contribution.
+    def optionalLine = optionalBundleIds ? '''- `optional-plugins/` holds alternative implementations. Never activate two
+  implementations of the same contribution.
 ''' : ''
     """# Yano X plugin pack ${packVersion}
 
