@@ -123,7 +123,8 @@ results the effect settings allow, D8) times the transition budget, and a progra
 its own work per message (above) keeps it far below that (r11; D5a withdrawn); a program cannot
 read anything not in its inputs or reachable through host functions. The exception to liveness is
 guest heap on a runtime without a deterministic memory limit: on GraalJS an allocation bug that a
-sender can trigger is an engine failure and stops every node until the program is fixed (D7, R1).
+sender can trigger is an engine failure; it can stop any GraalJS node whose heap it exhausts, and so
+halt the chain, until the program is fixed (D7, R1).
 There are no secrets in the guest: it holds no keys, and every
 input is already known to every member.
 
@@ -794,7 +795,7 @@ Passing tests are not a security review. M5 includes one before any plugin-pack 
 
 | ID | Risk | Mitigation |
 |---|---|---|
-| R1 | GraalJS guest exhausts the node heap (D14). | Node stops instead of diverging (D7); documented WARN; program authors are chain members; Chicory has an exact bound (I18). Investigated in r6: no deterministic heap bound exists for GraalJS. `js-community` has no `sandbox.MaxHeapMemory`. The Oracle edition (`truffle-enterprise`, GFTC licence) enforces it on Oracle GraalVM, but where it stops varies between runs (26,780 to 39,800 arrays under 64 MB in five runs), and it is unsupported without the Graal compiler. So it could only be a node-local safety net that turns heap exhaustion into an engine failure. It cannot become a consensus limit. **Accepted by the maintainer in r7:** GraalJS for programs whose authors are trusted, Chicory where they are not (D14). From r11 every program must be trusted on either runtime (§3). An allocation bug that a sender can trigger stops every GraalJS node until the program is fixed, which the per-invocation budgets do not prevent; Chicory is the choice where that matters. |
+| R1 | GraalJS guest exhausts the node heap (D14). | Node stops instead of diverging (D7); documented WARN; program authors are chain members; Chicory has an exact bound (I18). Investigated in r6: no deterministic heap bound exists for GraalJS. `js-community` has no `sandbox.MaxHeapMemory`. The Oracle edition (`truffle-enterprise`, GFTC licence) enforces it on Oracle GraalVM, but where it stops varies between runs (26,780 to 39,800 arrays under 64 MB in five runs), and it is unsupported without the Graal compiler. So it could only be a node-local safety net that turns heap exhaustion into an engine failure. It cannot become a consensus limit. **Accepted by the maintainer in r7:** GraalJS for programs whose authors are trusted, Chicory where they are not (D14). From r11 every program must be trusted on either runtime (§3). An allocation bug that a sender can trigger can stop any GraalJS node whose heap it exhausts, and so halt the chain, until the program is fixed; the per-invocation budgets do not prevent it; Chicory is the choice where that matters. |
 | R2 | GraalJS statement counts change between releases. | Engine version in the fingerprint; upgrade is a chain upgrade (Q5). |
 | R3 | Chicory `ExecutionListener` is marked experimental and unsupported. | Pin Chicory; gas instrumentation (M5) removes the dependency. |
 | R4 | Interpreter-only Truffle is about 70 times slower. | `DEGRADED` readiness refuses CONSENSUS unless `allow-degraded`; documented JVMCI flags. |
@@ -803,7 +804,7 @@ Passing tests are not a security review. M5 includes one before any plugin-pack 
 | R10 | Plugin packaging silently drops what a runtime needs: shaded jars lose service files and jar manifests (r3). | The bundle build merges service files itself and copies the GraalJS version; the runtimes refuse to open if a version they need is missing, so a broken bundle fails closed at start-up. |
 | R6 | 35 MB GraalJS bundle. | Never in yano-x Central; separate plugin pack after graduation. |
 | R7 | A runtime bug passes the TCK and diverges in production. | Two independent runtimes, differential examples, pinned fingerprints, multi-node tests (M5). |
-| R11 | (r11; replaces the r10 risk, which was about D5a.) A program bug that a sender can trigger, such as a loop over sender-controlled input, lets that sender fill blocks with messages that each run to the transition budget, so a block takes up to `block.max-messages` times the transition budget (about 6 minutes with the intended defaults, D5) until the program is fixed. The chain stays live and every member agrees. | As for a Java state machine: members review the program before pinning it; admission rate limits and topic writer policies decide who may send; a chain lowers the transition budget or `block.max-messages`; the fix is a program upgrade (a chain upgrade until Q5's descriptor schedule exists). |
+| R11 | (r11; replaces the r10 risk, which was about D5a.) A program bug that a sender can trigger, such as a loop over sender-controlled input, lets that sender fill blocks with messages that each run to the transition budget, so a block takes up to its transitions (`block.max-messages` messages plus the effect results the effect settings allow) times the transition budget (about 6 minutes of compute for the messages with the intended defaults, D5) until the program is fixed. The chain stays live and every member agrees. | As for a Java state machine: members review the program before pinning it; admission rate limits and topic writer policies decide who may send; a chain lowers the transition budget or `block.max-messages`; the fix is a program upgrade (a chain upgrade until Q5's descriptor schedule exists). |
 | R8 | Effect budgets in composite chains are shared invisibly (finding 2). | Standalone chains only (Q4, decided in r7), enforced by the framework: composites accept only components with a transition kernel, and the adapter offers none. |
 
 ## 12. Open questions
@@ -902,7 +903,7 @@ All resolved by the maintainer (Q1 in r5, Q2–Q7 in r7, Q8 in r11); the table k
   bound its own work per message; the sandbox still keeps it deterministic, and the per-invocation
   budgets stay as a fuse for bugs, `validate` and `query`. D5a, descriptor version 2 (D6 key 10),
   receipt kind 6 (D4 table, D9) and I20 are withdrawn and kept as the record; D5 states the worst case
-  per block (`block.max-messages` times the transition budget); §3 program author and liveness, D14,
+  per block (its messages and effect results times the transition budget); §3 program author and liveness, D14,
   §8, §9 M5, §10, R1 and R11 updated; new Q8. The intended default transition compute stays
   5,000,000 and must move to the incubator's version 1 tooling, which still writes 50,000,000.
   Effect results count towards a block's worst case next to its messages. With D5a gone, #108 ships the execution state machine bundle in the default
