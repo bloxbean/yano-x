@@ -120,11 +120,11 @@ What must hold: all honest nodes compute the same state root for every block (sa
 content can stop block production (liveness): an invocation ends at its budget, so a block's
 execution is bounded by its transitions (at most `block.max-messages` messages plus the effect
 results the effect settings allow, D8) times the transition budget, and a program that bounds
-its own work per message (above) keeps it far below that (r11; D5a withdrawn). The exception is
+its own work per message (above) keeps it far below that (r11; D5a withdrawn); a program cannot
+read anything not in its inputs or reachable through host functions. The exception to liveness is
 guest heap on a runtime without a deterministic memory limit: on GraalJS an allocation bug that a
-sender can trigger is an engine failure and stops every node until the program is fixed (D7, R1); a program cannot
-read anything not in its inputs or
-reachable through host functions. There are no secrets in the guest: it holds no keys, and every
+sender can trigger is an engine failure and stops every node until the program is fixed (D7, R1).
+There are no secrets in the guest: it holds no keys, and every
 input is already known to every member.
 
 Trust boundaries: guest ↔ runtime (the language sandbox), runtime ↔ host (`HostCalls`, byte
