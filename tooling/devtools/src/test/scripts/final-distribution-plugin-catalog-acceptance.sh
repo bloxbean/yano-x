@@ -28,6 +28,7 @@ jq -e -n --slurpfile manifest "$manifest" --slurpfile catalog "$catalog" '
         }) | from_entries)
   and ($expected | map({key: .bundleId, value: ("sha256:" + .sha256)}) | from_entries)
       == ($actual | map({key: .id, value: .digest}) | from_entries)
+  and ($manifest[0].bundles | map(select(.installMode == "optional")) | length) == 0
   and ([
       "org.yanoproject.x.stdlib",
       "org.yanoproject.x.kafka",

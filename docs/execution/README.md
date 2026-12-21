@@ -49,9 +49,11 @@ The sandbox and the budgets still apply to a trusted program:
   with no real clock, randomness, network or file access.
 - The per-invocation budgets (compute and host fuel, set separately for transitions, `validate`
   and `query`) are a fuse. A program bug that would loop forever ends one message as out of
-  compute, identically on every node, instead of halting the chain, and a costly `query` or
-  `validate` cannot hold a node thread. There is no per-block budget, so a block's worst case is
-  `block.max-messages` times the transition budget; members choose both in genesis.
+  compute, identically on every node, instead of halting the chain, and a costly `validate` or
+  `query` ends at its own budget. The budgets count work, not time: an invocation holds its caller
+  until it finishes or runs out. There is no per-block budget, so a block's worst case is its
+  transitions (at most `block.max-messages` messages plus the effect results the `effects.*`
+  settings allow) times the transition budget; members choose these in genesis.
 
 GraalJS cannot bound a guest's heap deterministically (ADR-058 R1): a program that allocates
 without limit stops the node instead of diverging. Chicory's memory limit is exact. Choose
