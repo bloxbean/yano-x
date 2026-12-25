@@ -67,12 +67,14 @@ export function SessionFlow({ onClose }: { onClose: () => void }) {
             onChange={(event) => setRecipient(event.target.value)} placeholder={`acct${prefix}1… or addr${prefix}1…`}
             data-testid="session-recipient" />
         </Field>
-        <label className="flex items-start gap-2 text-sm text-muted">
-          <input type="checkbox" className="mt-1" checked={batches} disabled={action.busy} data-testid="session-batches"
-            onChange={(event) => setBatches(event.target.checked)} />
-          <span>Also sign batch payments. The limits count what each payment gives, not what a swap gives back, so
-            whoever holds this key could agree to a bad price within them.</span>
-        </label>
+        {!info?.componentId && (
+          <label className="flex items-start gap-2 text-sm text-muted">
+            <input type="checkbox" className="mt-1" checked={batches} disabled={action.busy} data-testid="session-batches"
+              onChange={(event) => setBatches(event.target.checked)} />
+            <span>Also sign batch payments. The limits count what each payment gives, not what a swap gives back, so
+              whoever holds this key could agree to a bad price within them.</span>
+          </label>
+        )}
         <div className="flex gap-2 rounded-xl border border-accent/25 bg-mint/15 px-3 py-2 text-xs text-muted">
           <ShieldCheck size={15} className="mt-0.5 shrink-0 text-accent" />
           <span>The session key is a WebCrypto Ed25519 key with a non-extractable private key, kept in this browser

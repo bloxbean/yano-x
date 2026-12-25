@@ -92,14 +92,23 @@ function NewBatch({ onSigned, onClose }: { onSigned: (shared: SharedBatch) => vo
     const ctx = flow();
     const session = sessions.find((entry) => entry.grantId === grantId);
     const built = await buildBatch(ctx, legs, session);
-    // A batch this account only receives from is shared unsigned: its payers sign it.
-    const next = payerIndex(built.batch, ctx.account.accountId) < 0 ? built : await signBatch(ctx, built, session);
-    if (!isComplete(next)) {
-      track(trackedBatch(ctx, next, false));
-      onSigned(next);
+    // A batch this account pays nothing in is shared unsigned: its payers sign it.
+    if (payerIndex(built.batch, ctx.account.accountId) < 0) {
+      onSigned(built);
       return;
     }
-    track(await submitBatch(ctx, next));
+    const next = await signBatch(ctx, built, session);
+    track(trackedBatch(ctx, next, isComplete(next)));
+    // From here on the sheet holds this signed batch: whatever happens to the submission, a retry sends the same bytes.
+    onSigned(next);
+    if (!isComplete(next)) return;
+    try {
+      await submitBatch(ctx, next);
+    } catch (failure) {
+      toast({ tone: 'rose', title: 'The batch may not have been submitted', detail: `${errorMessage(failure)
+        ?? 'The node did not answer.'} Submit sends the same signed batch again; it is decided once.` });
+      return;
+    }
     toast({ tone: 'default', title: 'Batch submitted', detail: 'Waiting for its receipt.' });
     onClose();
   });
@@ -114,7 +123,8 @@ function NewBatch({ onSigned, onClose }: { onSigned: (shared: SharedBatch) => vo
               Payment {i + 1}
               {legs.length > 2 && (
                 <button type="button" aria-label={`Remove payment ${i + 1}`} className="text-faint hover:text-rose"
-                  onClick={() => setLegs((list) => list.filter((_, at) => at !== i))}><Trash2 size={14} /></button>
+                  disabled={action.busy} onClick={() => setLegs((list) => list.filter((_, at) => at !== i))}>
+                  <Trash2 size={14} /></button>
               )}
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
@@ -197,7 +207,9 @@ function SharedView({ shared, onChange, onClose }: {
   const seconds = Math.max(0, Math.round((untilMs - now) / 1_000));
 
   const submit = async (batch: SharedBatch) => {
-    track(await submitBatch(flow(), batch));
+    const ctx = flow();
+    track(trackedBatch(ctx, batch, true));
+    await submitBatch(ctx, batch);
     toast({ tone: 'default', title: 'Batch submitted', detail: 'Waiting for its receipt.' });
     onClose();
   };
@@ -206,7 +218,7 @@ function SharedView({ shared, onChange, onClose }: {
     const who = shared.batch.payers[index].authorizer;
     const next = await signBatch(ctx, shared, who.kind === 'SESSION'
       ? sessions.find((session) => session.grantId === who.grantId) : undefined);
-    track(trackedBatch(ctx, next, false));
+    track(trackedBatch(ctx, next, isComplete(next)));
     onChange(next);
     if (isComplete(next)) await submit(next);
   });
@@ -217,10 +229,11 @@ function SharedView({ shared, onChange, onClose }: {
       {fields.rows && <Facts rows={fields.rows} data-testid="batch-fields" />}
       <div className="flex flex-wrap items-center gap-2" data-testid="batch-signers">
         {shared.batch.payers.map((payer, i) => (
-          <Badge key={payer.accountId} tone={shared.signatures[i] ? 'accent' : 'amber'} title={payer.accountId}>
-            {shared.signatures[i] ? <CheckCircle2 size={12} /> : <CircleDashed size={12} />}
+          <Badge key={payer.accountId} tone={shared.signatures[i] && check.isSuccess ? 'accent' : 'amber'}
+            title={payer.accountId}>
+            {shared.signatures[i] && check.isSuccess ? <CheckCircle2 size={12} /> : <CircleDashed size={12} />}
             {payer.accountId === account.accountId ? 'You' : shortId(accountIdBech32(payer.accountId, networkId))}
-            {shared.signatures[i] ? ' signed' : ' to sign'}
+            {!shared.signatures[i] ? ' to sign' : check.isSuccess ? ' signed' : ' signature not checked'}
           </Badge>
         ))}
         <Badge tone={expired ? 'rose' : 'default'} data-testid="batch-time-left"><Clock size={12} />{' '}
@@ -252,8 +265,8 @@ function SharedView({ shared, onChange, onClose }: {
       <div className="flex justify-end gap-2">
         {toSign && <Button onClick={() => void sign()} busy={action.busy} disabled={expired || !fields.rows}
           data-testid="batch-sign">{last ? 'Review, sign & submit' : 'Review & sign'}</Button>}
-        {complete && <Button onClick={() => void action.run(() => submit(shared))} busy={action.busy} disabled={expired}
-          data-testid="batch-submit">Submit</Button>}
+        {complete && <Button busy={action.busy} disabled={expired} data-testid="batch-submit"
+          onClick={() => void action.run(() => submit({ ...shared, validUntilMs: untilMs }))}>Submit</Button>}
       </div>
     </div>
   );

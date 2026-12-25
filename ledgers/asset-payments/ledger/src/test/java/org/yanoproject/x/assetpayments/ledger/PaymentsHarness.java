@@ -36,6 +36,9 @@ import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
+import org.yanoproject.x.framework.api.appchain.topics.TopicPayloadMessage;
+import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
+import org.yanoproject.x.framework.api.appchain.topics.TopicWriteRules;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.internal.WalletEd25519;
 
@@ -625,22 +628,58 @@ final class PaymentsHarness {
         List<AppMessage> appMessages = new ArrayList<>();
         for (Message message : messages) {
             long sequence = ++senderSeq;
+            byte[] body = framed(message.topic()) ? concat(topicProof, message.body())
+                    : message.body();
             appMessages.add(AppMessage.builder()
                     .messageId(AppMessage.computeMessageId(CHAIN, message.topic(), message.sender(), sequence,
-                            4_000_000_000L, message.body()))
+                            4_000_000_000L, body))
                     .chainId(CHAIN).topic(message.topic()).sender(message.sender()).senderSeq(sequence)
-                    .expiresAt(4_000_000_000L).body(message.body())
+                    .expiresAt(4_000_000_000L).body(body)
                     .authScheme(AuthScheme.ED25519.getValue()).authProof(new byte[64]).build());
         }
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, height, prevHash, 0, new byte[0], timestamp,
                 AppBlockCodec.messagesRoot(appMessages), new byte[32], appMessages, sender, FinalityCert.empty());
         prevHash = AppBlockCodec.blockHash(block);
-        AppBlockExecutionContext outcomes = withOutcomes(AppBlockExecutionContext.fromValidatedBlock(block));
+        AppBlockExecutionContext outcomes = withOutcomes(viewed(block));
         AppBlockExecutionContext context = prefetch == null ? outcomes : outcomes.withPrefetch(prefetch);
-        run(context, appMessages, (target, writer, emitter) -> {
+        run(context, topicProof == null ? appMessages : context.messages(), (target, writer, emitter) -> {
             executing(target, context, writer, (view, state) -> target.apply(view, state, emitter));
             if (componentMode && target == machine) decideIntents(target, context, writer, emitter, componentId);
         });
+    }
+
+    /**
+     * When set, the intent topic is a protected topic of the registry: a block's messages carry this write proof in
+     * front of their payload, and the machine gets the payload views that the runtime makes of them.
+     */
+    byte[] topicProof;
+
+    private boolean framed(String topic) {
+        return topicProof != null && AssetPaymentsContract.INTENT_TOPIC.equals(topic);
+    }
+
+    private static byte[] concat(byte[] first, byte[] second) {
+        byte[] out = java.util.Arrays.copyOf(first, first.length + second.length);
+        System.arraycopy(second, 0, out, first.length, second.length);
+        return out;
+    }
+
+    private AppBlockExecutionContext viewed(AppBlock block) {
+        AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block);
+        if (topicProof == null) return context;
+        TopicWire.EffectiveOutcome outcome = new TopicWire.EffectiveOutcome(TopicWire.OutcomeKind.POLICY,
+                new TopicWire.ResolvedPolicy(TopicWire.Writers.OPEN, List.of(), 3_600_000, "", 65_536, false), 1L,
+                List.of());
+        Map<Integer, AppMessage> views = new java.util.HashMap<>();
+        for (int i = 0; i < block.messages().size(); i++) {
+            AppMessage message = block.messages().get(i);
+            if (!framed(message.getTopic())) continue;
+            byte[] payload = java.util.Arrays.copyOfRange(message.getBody(), topicProof.length,
+                    message.getBody().length);
+            views.put(i, TopicPayloadMessage.of(message,
+                    new TopicWriteRules.Result(null, null, outcome, payload, null, null, 0)));
+        }
+        return context.withPayloadViews(views);
     }
 
     /**
@@ -686,8 +725,7 @@ final class PaymentsHarness {
         var executor = executorNode.executor(candidate, machine.parallelExecution(), executorPool,
                 executorThreads);
         OutcomeBuffer attempt = new OutcomeBuffer(context.block().height());
-        AppBlockExecutionContext view = AppBlockExecutionContext.fromValidatedBlock(context.block())
-                .withOutcomes(attempt, machine.id());
+        AppBlockExecutionContext view = viewed(context.block()).withOutcomes(attempt, machine.id());
         if (context.prefetchAvailable()) view = view.withPrefetch(prefetch);
         body.run(view.withParallelExecutor(executor), candidate);
         if (executor.aborted()) {

@@ -568,6 +568,28 @@ class TransferBatchTest {
         }
     }
 
+    /** ADR-078 D6: on a protected topic, the same signed bytes go again under a fresh write proof. */
+    @Test
+    void aSkippedBatchIsResubmittedOnAProtectedTopicWithAFreshProof() {
+        for (int threads : new int[] {0, 4}) {
+            BatchFixture fixture = funded(threads);
+            Signer payer = Signer.owner(alice);
+            fixture.harness.topicProof = filled(96, 1);
+            List<Message> messages = new ArrayList<>();
+            for (int i = 0; i < 78; i++) messages.add(payout(fixture, payer, 64).message());
+            Signed skipped = payout(fixture, payer, 64);
+            messages.add(skipped.message());
+            fixture.ledger.block(messages.toArray(Message[]::new));
+            assertThat(fixture.counters()).containsEntry("intents.accepted.TRANSFER_BATCH", 78L)
+                    .containsEntry("intents.skippedOverLegBudget", 1L);
+            assertThat(fixture.ledger.chain.reason(skipped.envelope())).isEqualTo(NONE);
+
+            fixture.harness.topicProof = filled(96, 2);
+            assertThat(fixture.run(skipped)).isEmpty();
+            assertThat(fixture.counters()).containsEntry("intents.accepted.TRANSFER_BATCH", 79L);
+        }
+    }
+
     @Test
     void aBatchWithInvalidSignaturesStillCountsItsLegs() {
         BatchFixture fixture = funded();

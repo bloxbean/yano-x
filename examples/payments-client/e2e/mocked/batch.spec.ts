@@ -4,53 +4,26 @@
  * another chain's link, and a skipped batch submitted again. The wallets sign with real Ed25519 keys and the mocked
  * node verifies every signature as the ledger does, so the bytes that would reach the ledger are checked here.
  */
-import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyObject } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { openBatch } from '../../src/lib/batch';
-import { concat, encode } from '../../src/lib/cbor';
 import { fromHex, toHex } from '../../src/lib/hex';
 import {
-  batchMessage, bodyFromJson, credentialFromAddress, encodeEnvelope, intentId, type BatchPayer, type BatchSignature
+  batchMessage, bodyFromJson, encodeEnvelope, intentId, type BatchPayer, type BatchSignature
 } from '../../src/lib/intents';
-import { blake2b } from '@noble/hashes/blake2.js';
 import { accountControls, ADA, INFO, USDM } from '../../src/test/fixtures';
+import { installWallet, person, toBeSigned, type Person } from '../testWallet';
 
 const CHAIN = INFO.chainId;
 const BASE = `/api/v1/plugins/org.yanoproject.x.asset-payments/chains/${CHAIN}/payments/`;
 const proof = { keyHex: 'aa', valueHex: null, height: 9, proofPath: '' };
-const text = new TextEncoder();
 
-interface Person { address: string; keyHash: string; accountId: string; publicKey: Uint8Array; privateKey: KeyObject }
-
-function person(name: string): Person {
-  const seed = createHash('sha256').update(name).digest();
-  const privateKey = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
-    format: 'der', type: 'pkcs8' });
-  const publicKey = new Uint8Array(createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32));
-  const keyHash = toHex(blake2b(publicKey, { dkLen: 28 }));
-  const address = `60${keyHash}`;
-  return { address, keyHash, accountId: credentialFromAddress(fromHex(address)).accountId, publicKey, privateKey };
-}
-
-const ALICE = person('alice');
-const BOB = person('bob');
+const ALICE = person(createHash('sha256').update('alice').digest());
+const BOB = person(createHash('sha256').update('bob').digest());
 const PEOPLE = [ALICE, BOB];
 
-const toBeSigned = (header: Uint8Array, payload: Uint8Array) => encode(['Signature1', header, new Uint8Array(0), payload]);
-
-/** CIP-30 signData: a COSE_Sign1 with the protected header {1: -8, "address": address}, and the COSE_Key. */
-function signData(who: Person, payloadHex: string): { signature: string; key: string } {
-  const payload = fromHex(payloadHex);
-  const header = concat(Uint8Array.of(0xa2, 0x01, 0x27, 0x67), text.encode('address'), encode(fromHex(who.address)));
-  const signature = new Uint8Array(sign(null, toBeSigned(header, payload), who.privateKey));
-  return {
-    signature: toHex(concat(Uint8Array.of(0x84), encode(header), fromHex('a166686173686564f4'), encode(payload), encode(signature))),
-    key: toHex(concat(fromHex('a4010103272006215820'), who.publicKey)),
-  };
-}
-
 /** What the node received, shared by both browsers. */
-interface Ledger { submitted: string[]; refuse?: string }
+interface Ledger { submitted: string[]; refuse?: string; loseAnswer?: boolean }
 
 function checkEntry(payer: BatchPayer, entry: BatchSignature, envelope: Uint8Array): void {
   const who = PEOPLE.find((one) => one.accountId === payer.accountId);
@@ -69,6 +42,7 @@ async function mockNode(page: Page, ledger: Ledger): Promise<void> {
     if (path === '/api/v1/app-chain/chains') return json([{ chainId: CHAIN }]);
     if (path === `/api/v1/app-chain/chains/${CHAIN}/messages`) {
       ledger.submitted.push((route.request().postDataJSON() as { bodyHex: string }).bodyHex);
+      if (ledger.loseAnswer) return route.abort('connectionreset');
       return json({ messageId: 'ab'.repeat(32) }, 202);
     }
     if (!path.startsWith(BASE)) return json({ error: 'NOT_FOUND', message: path }, 404);
@@ -115,18 +89,7 @@ async function connected(browser: Browser, who: Person, ledger: Ledger, hash = '
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   await mockNode(page, ledger);
-  await page.exposeFunction('testSignData', (address: string, payload: string) => {
-    expect(address).toBe(who.address);
-    return signData(who, payload);
-  });
-  await page.addInitScript((address) => {
-    const api = { getNetworkId: async () => 0, getUtxos: async () => [], getUsedAddresses: async () => [address],
-      getChangeAddress: async () => address, getRewardAddresses: async () => [],
-      signTx: async () => { throw { code: 2, info: 'not in this test' }; },
-      signData: (window as unknown as { testSignData: unknown }).testSignData };
-    (window as unknown as { cardano: unknown }).cardano = { testwallet: { name: 'Test Wallet', icon: '',
-      apiVersion: '0.1.0', enable: async () => api } };
-  }, who.address);
+  await installWallet(page, who);
   await page.goto(`/${hash}`);
   await page.getByTestId('connect-wallet').click();
   await page.getByTestId('wallet-testwallet').click();
@@ -200,8 +163,31 @@ test('a link for another chain, a damaged one and a signature that no longer cou
   ledger.refuse = 'payer 0: the signature is not by the account\'s owner';
   await bob.getByTestId('batch-input').fill(link);
   await expect(bob.getByTestId('batch-check')).toContainText('not allowed to act');
+  await expect(bob.getByTestId('batch-signers')).toContainText('signature not checked');
+  // Bob's wallet is not asked while Alice's signature does not count.
   await bob.getByTestId('batch-sign').click();
-  await bob.getByTestId('review-sign').click();
   await expect(bob.getByTestId('batch-view').getByTestId('action-error')).toBeVisible();
+  await expect(bob.getByTestId('review-sign')).toHaveCount(0);
   expect(ledger.submitted).toHaveLength(0);
+});
+
+test('a payout whose submission answer is lost goes again as the same signed batch', async ({ browser }) => {
+  const ledger: Ledger = { submitted: [], loseAnswer: true };
+  const alice = await connected(browser, ALICE, ledger);
+  await alice.getByTestId('action-batch').click();
+  for (const i of [0, 1]) {
+    await alice.getByTestId(`batch-to-${i}`).fill(BOB.accountId);
+    await alice.getByTestId(`batch-amount-${i}`).fill(String(i + 1));
+  }
+  await alice.getByTestId('batch-go').click();
+  await alice.getByTestId('review-sign').click();
+  const again = alice.getByTestId('batch-submit');
+  await expect(again).toBeVisible();
+  await expect.poll(() => ledger.submitted.length).toBeGreaterThan(0);
+  await expect(alice.getByTestId('activity').getByTestId('outcome')).toHaveText('PENDING');
+  ledger.loseAnswer = false;
+  await again.click();
+  await expect(alice.getByTestId('batch-sheet')).toHaveCount(0);
+  expect(ledger.submitted.length).toBeGreaterThan(1);
+  expect(new Set(ledger.submitted).size).toBe(1);
 });

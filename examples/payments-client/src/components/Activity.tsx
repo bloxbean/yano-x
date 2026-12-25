@@ -121,8 +121,9 @@ function IntentCard({ item }: { item: IntentActivity }) {
         )}
         {state.state === 'pending' && item.batch?.submitted && <SubmitAgain item={item} link={item.batch.link} />}
         {state.state === 'expired' && item.batch?.submitted === false && (
-          <p className="text-xs text-rose" data-testid="outcome-detail">Expired with no receipt on this node. Most
-            likely another payer did not sign or submit it in time, so nothing was paid.</p>
+          <p className="text-xs text-rose" data-testid="outcome-detail">Expired with no receipt on this node.
+            Another payer may not have signed or submitted it in time, but this node cannot prove that it never executed:
+            check your balance before you agree to a replacement.</p>
         )}
         {state.state === 'expired' && item.batch?.submitted !== false && (
           <p className="text-xs text-rose" data-testid="outcome-detail">No receipt is indexed on this node and the

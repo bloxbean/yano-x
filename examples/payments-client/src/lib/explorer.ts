@@ -911,7 +911,8 @@ export function receiptOutcome(intentId: string, txHeight: number, raw: unknown,
       + ` ${txHeight}.` };
   }
   if (check.receipt.outcome === 'ACCEPTED') {
-    return { state: 'accepted', text: `Accepted at height ${check.receipt.height}.`, receipt };
+    return { state: 'accepted', text: batch ? `This batch was accepted at height ${decided}, once: any other copy of it in `
+      + 'the block changed nothing.' : `Accepted at height ${decided}.`, receipt };
   }
   return { state: 'rejected', code: check.receipt.reason, text: describeCode(check.receipt.reason)
     ?? 'The ledger rejected it.', receipt };

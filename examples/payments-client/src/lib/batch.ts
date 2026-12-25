@@ -16,6 +16,8 @@ export interface SharedBatch {
   envelopeHex: string;
   intentId: string;
   notAfterMs: number;
+  /** The node's reading of when it stops being valid: earlier than {@link notAfterMs} when a payer's session ends first. */
+  validUntilMs?: number;
   nonce: string;
   batch: Batch;
   /** One per payer, in the payers' order; null where that payer has not signed. */

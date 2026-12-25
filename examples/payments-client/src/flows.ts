@@ -183,7 +183,8 @@ export function actionTitle(action: Action): string {
 // ------------------------------------------------------------------ the intent pipeline
 
 /** An intent signed by one party is submitted at once: five minutes, less on a chain with a short maximum. */
-const intentTtlMs = (info: Info): number => Math.max(30_000, Math.min(300_000, info.maxIntentTtlMs - 60_000));
+const intentTtlMs = (info: Info): number =>
+  Math.min(300_000, Math.max(info.maxIntentTtlMs - 60_000, Math.floor(info.maxIntentTtlMs / 2)));
 
 /** The ledger's ingress topic as the node names it: the standalone intent topic, or a composite component's own. */
 const ingressTopic = (topic: unknown): string =>
@@ -478,6 +479,8 @@ export async function signBatch(ctx: FlowContext, shared: SharedBatch, session?:
   // The payments as the bytes say them, whatever the caller holds.
   const read = openBatch(envelope, shared.signatures, info.intentDomain);
   await checkBatchLegs(ctx, read.batch);
+  // The signatures collected so far must count before this account adds its own.
+  const { validUntilMs } = await checkBatchSignatures(ctx, read);
   const remote = await api.encodeIntent({ action: 'TRANSFER_BATCH', nonce: read.nonce, notAfterMs: read.notAfterMs,
     body: batchJson(read.batch) });
   if (remote.envelopeHex !== read.envelopeHex || remote.intentId !== read.intentId) {
@@ -490,34 +493,34 @@ export async function signBatch(ctx: FlowContext, shared: SharedBatch, session?:
     signature = { kind: 'SESSION', signatureHex: toHex(await signWithSession(session.privateKey, envelope)) };
   } else {
     await ctx.review({ kind: 'intent', title: actionTitle('TRANSFER_BATCH'), bytesHex: read.envelopeHex,
-      fields: intentReviewFields(batchFields(info, read, account.accountId), account.accountId, info.intentDomain,
-        read.notAfterMs, read.intentId) });
+      fields: intentReviewFields([...batchFields(info, read, account.accountId), ...(validUntilMs < read.notAfterMs
+        ? [['Can be submitted until', `${new Date(validUntilMs).toLocaleTimeString()}, when a payer's session ends`] as Field]
+        : [])], account.accountId, info.intentDomain, read.notAfterMs, read.intentId) });
     const signed = await signEnvelope(wallet, envelope);
     signature = detachSignature(fromHex(signed.signature), fromHex(signed.key));
   }
   const next = { ...read, signatures: read.signatures.map((entry, i) => (i === index ? signature : entry)) };
-  await checkBatchSignatures(ctx, next);
-  return next;
+  return { ...next, validUntilMs: (await checkBatchSignatures(ctx, next)).validUntilMs };
 }
 
 /** The activity entry of a batch this tab signed or submitted. */
 export function trackedBatch(ctx: Pick<FlowContext, 'info' | 'account'>, shared: SharedBatch, submitted: boolean): Submitted {
   return { intentId: shared.intentId, action: 'TRANSFER_BATCH', title: actionTitle('TRANSFER_BATCH'),
-    fields: batchFields(ctx.info, shared, ctx.account.accountId), notAfterMs: shared.notAfterMs,
+    fields: batchFields(ctx.info, shared, ctx.account.accountId), notAfterMs: shared.validUntilMs ?? shared.notAfterMs,
     batch: { link: batchLink(window.location.href, shared), submitted } };
 }
 
 /**
  * Submits a completely signed batch. Anyone may, and the same bytes may be submitted again until the expiry when a
- * block had no room (ADR-078 D6): the batch is decided once, so a repeat never pays twice.
+ * block had no room (ADR-078 D6): the batch is decided once, so a repeat never pays twice. The caller tracks the
+ * batch first: when the answer is lost, the node may have it, and only the same bytes may go again.
  */
-export async function submitBatch(ctx: Pick<FlowContext, 'api' | 'info' | 'account'>, shared: SharedBatch): Promise<Submitted> {
+export async function submitBatch(ctx: Pick<FlowContext, 'api'>, shared: SharedBatch): Promise<void> {
   if (!isComplete(shared)) throw new Error('some payers have not signed yet');
   const prepared = await checkBatchSignatures(ctx, shared);
   const body = toHex(batchMessage(fromHex(shared.envelopeHex), shared.signatures as BatchSignature[]));
   if (prepared.bodyHex !== body) throw new Error('the prepared message differs from the signed batch; refusing to submit');
   await ctx.api.submit(prepared.topic, body);
-  return trackedBatch(ctx, shared, true);
 }
 
 export interface WithdrawInput {

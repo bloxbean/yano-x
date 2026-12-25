@@ -123,7 +123,8 @@ function AccountHero({ info, onAction }: { info: Info; onAction: (sheet: Sheet) 
   const actions: { id: Exclude<Sheet, null>; label: string; icon: typeof Send; testId: string; disabled?: boolean }[] = [
     { id: 'deposit', label: 'Deposit', icon: ArrowDownToLine, testId: 'action-deposit' },
     { id: 'send', label: 'Send', icon: Send, testId: 'action-send' },
-    { id: 'batch', label: 'Batch', icon: Layers, testId: 'action-batch' },
+    // ADR-078 D9: only a standalone ledger takes batches, not a composite chain's component.
+    ...(info.componentId ? [] : [{ id: 'batch', label: 'Batch', icon: Layers, testId: 'action-batch' } as const]),
     { id: 'session', label: 'Session', icon: KeyRound, testId: 'action-session' },
     { id: 'withdraw', label: 'Withdraw', icon: ArrowUpFromLine, testId: 'action-withdraw' },
     { id: 'payreq', label: 'Pay request', icon: Store, testId: 'action-pay-request' },

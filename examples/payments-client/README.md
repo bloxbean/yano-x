@@ -742,6 +742,11 @@ PAYMENTS_NODE_URL=http://localhost:7480 npx playwright test e2e/explorer.spec.ts
 PAYMENTS_NODE_URL=http://localhost:7480 npm run screenshots -- -g explorer
 ```
 
+`e2e/batch-live.spec.ts` drives batch payments between two browsers whose
+injected wallets hold test keys: a swap, a payout signed by a session key, one
+with a refused payment, and one that expires. It needs two registered, funded
+accounts; its header lists the settings.
+
 ### Asset controls, against a mocked node
 
 `e2e/mocked/controls.spec.ts` needs no chain, node or DevKit: it intercepts the

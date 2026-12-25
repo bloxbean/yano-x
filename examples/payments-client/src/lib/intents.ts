@@ -139,8 +139,6 @@ export const depositRefBody = (depositId: string): Uint8Array => encode([fromHex
 
 export const MAX_BATCH_LEGS = 64;
 export const MAX_BATCH_PAYERS = 16;
-/** The ledger's limit for a batch message; every other payments message is limited to 4,096 bytes. */
-export const MAX_BATCH_MESSAGE_BYTES = 8_192;
 const MAX_U64 = (1n << 64n) - 1n;
 
 export interface BatchPayer {
@@ -200,13 +198,9 @@ export function batchJson(batch: Batch): Record<string, unknown> {
 }
 
 export function batchMessage(envelopeBytes: Uint8Array, signatures: BatchSignature[]): Uint8Array {
-  const message = encode([1, 3, envelopeBytes, signatures.map((entry): CborValue[] => (entry.kind === 'OWNER'
+  return encode([1, 3, envelopeBytes, signatures.map((entry): CborValue[] => (entry.kind === 'OWNER'
     ? [0, fromHex(entry.protectedHex), fromHex(entry.publicKeyHex, 32), fromHex(entry.signatureHex, 64)]
     : [1, fromHex(entry.signatureHex, 64)]))]);
-  if (message.length > MAX_BATCH_MESSAGE_BYTES) {
-    throw new Error(`the signed batch is ${message.length} bytes; the ledger takes ${MAX_BATCH_MESSAGE_BYTES}`);
-  }
-  return message;
 }
 
 /** {@code [credential_kind, key_hash]}, WalletAuthorizer.rotationBody. */
