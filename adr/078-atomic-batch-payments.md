@@ -1,6 +1,6 @@
 # ADR-078 — Atomic batch payments and ledger feature activation
 
-- **Status:** Proposed (r5, 2026-12-25; r4 and r5 record the maintainer's answers to Q1–Q4). Design only; no
+- **Status:** Proposed (r6, 2026-12-25; r4 and r5 record the maintainer's answers to Q1–Q4). Design only; no
   implementation.
 - **Builds on:** ADR-059 (D13 authorization, D14 ledger and receipts), ADR-066 (D4–D6 controls, D8 composite
   component), ADR-067 (parallel execution), ADR-071 (D6 replay window), ADR app-layer/010.1 (height-gated changes).
@@ -98,6 +98,8 @@ first would need pending state on the chain, and a timeout to undo it).
   registered for that account, unexpired and list `TRANSFER_BATCH`.
 - The envelope passes the same checks as any intent: domain (network, chain, genesis, application), expiry and maximum
   TTL.
+- Entries are checked by position: entry *i* must verify for payer *i*. The same key, and so the same signature, may
+  serve two payers when each payer's owner or grant names that key.
 - A missing, extra, misordered or invalid signature, an entry whose type differs from the payer's authorizer, a body
   that does not decode, or a wrong `accountId` or authorizer means the batch **does not authenticate**. It writes
   nothing and does not use up the `IntentId`.
@@ -110,10 +112,11 @@ another grant. Recipients that pay nothing do not sign, as today. Nobody, includ
 leg, change an amount or extend the expiry.
 
 **Session grants.** `SESSION_ACTIONS` becomes `{TRANSFER, TRANSFER_BATCH}`. The owner must list `TRANSFER_BATCH` in the
-grant, so an existing grant gains no power. Each leg paid by a session passes today's grant checks for its asset:
-amount per payment, cumulative amount, recipients and expiry. A grant has one usage counter per asset, shared by
-single transfers and legs. The per-payment limit applies to each leg, so the cumulative limit is what bounds a whole
-batch, and clients say so when the owner creates the grant.
+grant, so an existing grant gains no power. Each leg paid by a session passes today's grant checks for its asset, with
+`TRANSFER_BATCH` as the action, so a grant for batches alone is enough: amount per payment, cumulative amount,
+recipients and expiry. A grant has one usage counter per asset, shared by single transfers and legs. The per-payment
+limit applies to each leg, so the cumulative limit is what bounds a whole batch, and clients say so when the owner
+creates the grant.
 
 *Rejected:* a signature per leg, or a body per payer (either would let a part be taken out of its context); the full
 CIP-30 result per payer (it repeats the envelope, so 64 legs and 16 payers would need about 146 KB).
@@ -141,9 +144,11 @@ The last signer can wait until the expiry before submitting, so it holds a free 
 default a multi-payer batch to **5 minutes**, or half the chain's maximum TTL if that is shorter, and show the
 time left.
 
-**A signature cannot be withdrawn before the expiry.** Moving the funds away is not a cancellation: the batch executes
-if the account is funded again in time, even by an earlier leg. Clients must say so before signing. A cancel intent is
-later work (D8).
+**A wallet signature cannot be taken back alone before the expiry.** Moving the funds away is not a cancellation: the
+batch executes if the account is funded again in time, even by an earlier leg. Clients must say so before signing. What
+can end it earlier is the payer's authorization, judged at execution: an owner rotation ends its wallet and session
+signatures, and a session signature also ends when its grant expires or is revoked. The batch then does not
+authenticate. Clients show the earliest of the envelope's and the grants' expiries. A cancel intent is later work (D8).
 
 ### D5. Receipts keep their format
 
@@ -177,15 +182,18 @@ The ledger therefore has a budget of **5,000 batch legs per block**, a constant:
   the count depends only on the block. A batch that counts 0 cannot authenticate, so nothing executes uncounted.
 - A batch that would take the sum above the budget is skipped, and its legs are not added. A later, smaller batch may
   still fit.
-- A skipped batch changes no payment state, emits no payment receipt and does not use up its `IntentId`. It can be
-  submitted again until it expires, in a new member message and, on a protected topic, with a fresh topic proof.
+- A skipped batch changes no payment state, emits no payment receipt and does not use up its `IntentId`. While it still
+  authenticates (D4), it can be submitted again, in a new member message and, on a protected topic, with a fresh topic
+  proof.
 
-**A client resubmits the same signed bytes, never a newly signed batch.** The skipped one stays valid until its expiry,
-so a replacement signed before then could execute as well and pay twice.
+**A client resubmits the same signed bytes, never a newly signed batch.** The skipped one can stay valid until its
+expiry, so a replacement signed before then could execute as well and pay twice.
 
 Only batches are ever skipped. With `block.max-messages = M`, a block performs at most `min(64 × M, M + 5,000)`
-transfers: about twice today's bound at the default 5,000, but up to 64 times on a chain with a small `M`. Every payer
-has a leg, so the budget also bounds the signatures that batches add. The rule lives in the ledger, so a later change to
+transfers: about twice today's bound at the default 5,000, but up to 64 times on a chain with a small `M`. The
+skipped batches are chosen before any signature is checked. No signature is checked for a skipped batch, for a kind-3
+message that counts 0, or for one whose entries do not match its payers in number and type. Every payer has a leg, so
+the budget also bounds the signatures that batches add. The rule lives in the ledger, so a later change to
 it goes through D7.
 
 *Rejected:*
@@ -204,8 +212,8 @@ on every node, then members approve, and the rules change at an agreed height so
 before the approval, and the wait after it only has to be a short margin.
 
 **Command.** `PaymentsGovernanceV1` gains action `[10, feature_id, height]`, `FEATURE_ACTIVATE`. `feature_id` is a
-positive u32 and `height` a positive signed 64-bit integer. It is approved by the membership threshold like every other
-action.
+positive u32 and `height` a non-negative signed 64-bit integer. Height 0 withdraws a pending feature. It is approved by
+the membership threshold like every other action.
 
 **Setting.** `feature-governance.min-activation-lag` is the least number of blocks between the deciding block and the
 height: default **20**, from 1 to 100,000, the default and range of the composite's `min-activation-lag`. It is a
@@ -222,14 +230,16 @@ the block, and a decision only ever concerns later blocks, so no block changes r
 bytes. It is decided against the latest staged list, so two decisions in one block both take effect. The checks run in
 this order, and the first that fails is the refusal:
 
-1. `ALREADY_ACTIVE`: the id is recorded at or below the deciding block's height. A feature is never turned off; a
-   correction is a new feature.
-2. `NOT_LATER`: the id is recorded and `height` is not above the recorded one. A pending feature can only be postponed.
-3. `TOO_SOON`: the id is new and `height` is below the deciding block's height + the minimum lag. A postponement needs
-   no lag, so members can still postpone just before the height.
-4. `TOO_FAR`: `height` is more than 1,000,000 blocks above the deciding block's. This catches a mistyped height, which
-   could otherwise never be brought forward.
-5. `TOO_MANY_FEATURES`: the id is new and the list is full.
+1. `ALREADY_ACTIVE`: the id is recorded at or below the deciding block's height. An active feature is never turned off;
+   a correction is a new feature.
+2. `NOT_PENDING`: `height` is 0 and the id is not recorded.
+3. `NOT_LATER`: `height` is not 0, the id is recorded, and `height` is not above the recorded one.
+4. `TOO_SOON`: the id is not recorded and `height` is below the deciding block's height + the minimum lag.
+5. `TOO_MANY_FEATURES`: the id is not recorded and the list is full.
+
+An accepted height 0 removes the pending entry, so the feature never becomes active unless members approve it again with
+the full lag. This is also how a mistyped height is corrected. A postponement and a withdrawal need no lag, so both work
+until the block before the height.
 
 The decision record has no subject, and `from` and `to` are 0; the command bytes it holds carry the id and the height.
 The lag counts from the last approval needed, so members propose a height with some room.
@@ -251,8 +261,8 @@ it catches up normally.
 - Membership or the threshold can change between the approval and the height. Status therefore lists the features the
   build knows and the recorded heights, and the doctor warns when a recorded feature is unknown to its node. Operators
   check every member before the height, and postpone if too few are ready.
-- Members on any build from this release on can approve a postponement, with that confirmation, because recording the
-  command needs no knowledge of the feature. They must do so before the height.
+- Members on any build from this release on can approve a postponement or a withdrawal, with that confirmation, because
+  recording the command needs no knowledge of the feature. They must do so before the height.
 
 **Genesis.** `TRANSFER_BATCH` is part of the base rules and needs no activation. The release that brings the first
 feature also adds a genesis setting that lists features active from height 1. That setting enters the settings digest
@@ -315,7 +325,7 @@ events first, which is a separate decision.
 | Actor | Can | Cannot |
 |---|---|---|
 | Submitting node or member | delay or censor a batch | change, split, reorder or extend it |
-| Payer | refuse to sign; submit late, within the expiry | take one leg only; replay it; withdraw a signature before the expiry |
+| Payer | refuse to sign; submit late, within the expiry | take one leg only; replay it; take back a wallet signature before the expiry without rotating the owner |
 | Outsider with a partly signed batch | read it | submit it with effect |
 | Recipient who pays nothing | receive an amount it did not ask for, as today | |
 | Holder of a payer's session key | sign batches the grant allows, at any price within its limits | exceed the grant's limits, recipients or expiry; sign without `TRANSFER_BATCH` in the grant |
@@ -330,7 +340,7 @@ A partly signed batch reveals its terms to whoever holds it. Once submitted, its
 | B1 | A batch changes balances only if, for every payer, the registered owner or the key of the grant named in the body signed the exact envelope bytes. | D2 |
 | B2 | Either every leg takes effect or none does. | D3 |
 | B3 | A batch preserves the total of every asset. | D3 |
-| B4 | A leg passes only if the same transfer would pass on the state left by the earlier legs, under the same owner or grant. | D2, D3 |
+| B4 | A leg passes only if the same transfer would pass on the state left by the earlier legs, under the same owner or a grant for both actions. | D2, D3 |
 | B5 | A batch takes effect at most once, and never after `notAfterMs`. | D4 |
 | B6 | An incomplete or altered batch writes nothing and does not use up its id. | D2 |
 | B7 | A block executes at most 5,000 batch legs, and a batch skipped for this changes no payment state and stays usable. | D6 |
@@ -381,22 +391,25 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
 ## 7. Verification
 
 - **T1** Codec vectors for the body, kind 3 and action 10, checked by a second encoder outside the Java code.
-- **T2** Authorization: each signature missing, extra, repeated, swapped, over other bytes, or by a former owner; an
-  owner entry for a session payer and the reverse; a grant that is unknown, revoked, expired, of another account, or
+- **T2** Authorization: each signature missing, extra, invalid for its position, over other bytes, or by a former owner;
+  an owner entry for a session payer and the reverse; a grant that is unknown, revoked, expired, of another account, or
   without `TRANSFER_BATCH`; a wrong network, chain, genesis or expiry; a batch envelope in kinds 0, 1 and 2, and another
-  action in kind 3. Each writes nothing and leaves the id usable.
+  action in kind 3. Each writes nothing and leaves the id usable. One key that serves two payers is accepted. A grant
+  revoked or an owner rotated after signing ends the batch.
 - **T3** Differential: a batch gives the balances and grant usage of its transfers run one by one, for random legs and
-  mixed owner and session payers. Session limits are crossed by a single leg, by the sum of legs, and by a batch after
+  mixed owner and session payers, with grants for both actions. A grant for `TRANSFER_BATCH` alone pays legs and no
+  single transfer, and the reverse. Session limits are crossed by a single leg, by the sum of legs, and by a batch after
   single transfers in the same block.
 - **T4** Refusal at every leg position, for every reason code, and `EXIT_MODE`: only the replay entry and the receipt
   remain.
 - **T5** Serial and parallel execution give identical roots on blocks of conflicting batches and transfers.
 - **T6** Leg budget: a block at the budget, one batch above it, and a smaller batch after a skipped one, in serial and
-  parallel execution. Messages at the boundary whose envelope does not decode, or whose signatures are
-  invalid. A skipped batch is resubmitted and succeeds, also on a protected topic with a fresh proof.
-- **T7** Activation: every refusal, a postponement inside the minimum lag, two decisions in one block, and an unknown
-  feature, with golden bytes for each decision record. Two builds, one knowing a test feature and one not, have equal
-  roots up to the height, live and on replay.
+  parallel execution. Messages at the boundary whose envelope does not decode, or whose signatures are invalid. Skipped
+  and zero-count batches add no signature checks. A skipped batch is resubmitted and succeeds, also on a protected topic
+  with a fresh proof.
+- **T7** Activation: every refusal, a postponement and a withdrawal inside the minimum lag, a new activation after a
+  withdrawal, two decisions in one block, and an unknown feature, with golden bytes for each decision record. Two
+  builds, one knowing a test feature and one not, have equal roots up to the height, live and on replay.
 - **T8** At the height the older build commits and votes for nothing, live and after a restart, and logs the feature.
   The other members go on. After its upgrade it catches up to equal roots. A membership change before the height is
   included.
@@ -447,3 +460,6 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
 - **r5** (2026-12-25, records the maintainer's decisions): D7 is again by height, now in the order of composite
   profiles (upgrade, approve, activate), with the setting `feature-governance.min-activation-lag`, default 20;
   postponements need no lag, and `TOO_FAR` is added. No question is open.
+- **r6** (2026-12-25, responds to the reviews of 6ad04cb93): D2 names the action checked for legs and checks signatures
+  by position; D4 says what ends a signature early; D6 chooses the skipped batches before any signature is checked; D7
+  lets members withdraw a pending feature, which replaces `TOO_FAR`.
