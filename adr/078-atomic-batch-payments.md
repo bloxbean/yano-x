@@ -1,6 +1,6 @@
 # ADR-078 — Atomic batch payments and ledger feature activation
 
-- **Status:** Proposed (r1, 2026-12-25). Design only; no implementation.
+- **Status:** Proposed (r2, 2026-12-25; r2 answers the Fable and Codex reviews of r1). Design only; no implementation.
 - **Builds on:** ADR-059 (D13 authorization, D14 ledger and receipts), ADR-066 (D4–D6 controls, D8 composite
   component), ADR-067 (parallel execution), ADR-071 (D6 replay window), ADR app-layer/010.1 (height-gated changes).
 - **Amends:** ADR-059's non-goal "swaps, issuance or lending". Settling a swap that the parties already agreed becomes
@@ -71,12 +71,16 @@ first would need pending state on the chain, and a timeout to undo it).
 - The payers are the distinct `from` accounts, in the order in which they first appear. There are at most **4**.
 - `IntentEnvelopeV1` is unchanged. Its `accountId` must be the first payer, and its authorizer must be the owner.
 - The message is a new kind of `payments_message_v1`: `[1, 3, [1*4 [cose_sign1, cose_key]]]`, with exactly one entry
-  per payer, in payer order. Each part keeps the 16 KiB limit.
-- Every entry must verify under the ADR-059 D13 §1 profile. Every payload must be byte-identical to the first, and the
-  signer of entry *i* must be the registered owner of payer *i*.
+  per payer, in payer order. Each pair keeps today's bound of 16 KiB in total, and the
+  whole message must fit `max-message-bytes`.
+- The envelope passes the same checks as any intent: domain (network, chain, genesis, application), expiry and maximum
+  TTL. Every entry must verify under the ADR-059 D13 §1 profile, with an address on the domain's network. Every payload
+  must be byte-identical to the first, and the signer of entry *i* must be the registered owner of payer *i*.
 - A missing, extra, repeated or misordered signature, a body that does not decode, or a wrong `accountId` means the
   batch **does not authenticate**. It writes nothing and does not use up the `IntentId`.
-- `TRANSFER_BATCH` is valid only in kind 3, and kind 3 carries only `TRANSFER_BATCH`.
+- `TRANSFER_BATCH` is valid only in kind 3, and kind 3 carries only `TRANSFER_BATCH`. Any other pairing **does not
+  authenticate**. It must not be a business refusal: otherwise a holder of the first payer's signature could send it
+  alone in kind 0 and use up the batch's id.
 
 Recipients that pay nothing do not sign, as today. Nobody, including the submitting node, can drop a leg, change an
 amount or extend the expiry.
@@ -104,15 +108,22 @@ No setting is added. The `IntentId` is the hash of the envelope, so it is the sa
 single-use as a whole.
 
 The last signer can wait until the expiry before submitting, so it holds a free option on the price. Clients therefore
-default a multi-payer batch to **5 minutes** and show the time left. A payer can already void a batch it signed by
-moving the funds elsewhere; a cancel intent is later work (D8).
+default a multi-payer batch to **5 minutes**, or the chain's maximum TTL less a minute if that is shorter, and show the
+time left.
+
+**A signature cannot be withdrawn before the expiry.** Moving the funds away is not a cancellation: the batch executes
+if the account is funded again in time, even by an earlier leg. Clients must say so before signing. A cancel intent is
+later work (D8).
 
 ### D5. Receipts keep their format
 
 A batch emits one `ReceiptV1`, under its `IntentId`:
 
-- accepted: `accountId` is the first payer, the asset is empty and the amount is 0;
-- refused by a business rule: the asset and amount of the refused leg, with that leg's reason code.
+- `accountId` is always the first payer;
+- accepted: the asset is empty and the amount is 0;
+- a leg refused: that leg's asset and amount, and the reason `<CODE>#<n>`, where `n` is the leg's position from 1. For
+  example, `UNKNOWN_RECIPIENT#7`;
+- the whole batch refused before any leg (`EXIT_MODE`): the plain code, an empty asset and the amount 0.
 
 The `IntentId` commits to the envelope, and so to every leg. The envelope and an `ACCEPTED` receipt with its proof
 therefore prove each leg. Clients must show the legs from the envelope after checking its hash, never the zero amount.
@@ -121,60 +132,73 @@ As for a transfer, an authenticated batch that a business rule refuses is used u
 
 *Rejected:* a leg list in the receipt. It would store again, for the full retention period, what the id commits to.
 
-### D6. A batch counts as its legs in the block limit
+### D6. A block executes at most 5,000 batch legs *(replaced in r2)*
 
 `block.max-messages` (default 5,000) bounds the work of a block, but it counts messages. With 16 legs, the smallest
 batch is 1,365 bytes, so a 4 MiB block could hold about 3,000 batches, or **49,000 transfers**. (Computed from the
 encodings, before the per-message envelope.)
 
-`AppStateMachine` gains `int messageWeight(AppMessage message)`, default 1. It is a pure function of the topic and body
-and is in `1..64`. The payments ledger returns the number of legs of a decodable kind-3 body, and 1 otherwise. It
-verifies nothing.
+The ledger therefore has a budget of **5,000 batch legs per block**, a constant:
 
-- A block is valid only if the sum of its weights is at most `block.max-messages`. The check sits beside today's count
-  check (`engine/AppChainEngine.java:4804`) and applies to proposals and catch-up alike.
-- The proposer selects by the same sum, and `block.proposer-max-messages` caps the same sum. A message that does not
-  fit stays in the pool.
-- A machine that does not override the method behaves as today.
-- A composite returns 1 for every message in this version, since D9 keeps batches out of composites.
+- Before it executes the block's messages, the ledger walks them in block order and adds up the legs of every body that
+  decodes as kind 3. It verifies no signature for this, so the sum depends only on the block's bytes. It reads the
+  payload the framework hands to the machine, so protected topics need no special case.
+- A batch that would take the sum above the budget is skipped, and its legs are not added. A later, smaller batch may
+  still fit.
+- A skipped batch writes nothing, emits no receipt and does not use up its id. The same signed batch can be submitted
+  again until it expires.
 
-This must ship with batches: adding a block-validity rule later would itself be a consensus change, and one outside the
-ledger's switch (D7).
+Only batches are ever skipped. A full block's work is then at most its messages plus 5,000 legs. The rule lives in the
+ledger, so a later change to it goes through D7.
 
-*Rejected:* relying on the byte limit (the numbers above); a cap inside `apply` (it would refuse valid, signed batches
-because of their position in a block).
+*Rejected:*
+- *(r1's decision)* a weight per message in `block.max-messages`. It is a block-validity rule in the framework, which
+  D7 cannot switch: a later build that decodes more batch forms would judge old blocks differently. It would also touch
+  selection, catch-up, protected topics and every wrapper of a state machine.
+- A smaller leg cap alone: 8 legs still allow several times the transfers of a full block today.
 
 ### D7. Later ledger rules are turned on by a governed height
 
 The switch ships now, before anything needs it, because every node must already understand it (§1.3).
 
 **Command.** `PaymentsGovernanceV1` gains action `[10, feature_id, height]`, `FEATURE_ACTIVATE`. `feature_id` is a
-positive u32 and `height` a positive u64. It is approved by the membership threshold like every other action.
+positive u32 and `height` a
+positive signed 64-bit integer. It is approved by the membership threshold like every other action.
 
 **State.** `ap/features` holds the sorted list `[* [feature_id, height]]`, at most 64 entries. It is absent until the
 first decision.
 
 **Applying the command.** It never depends on whether this build knows the feature, so every build records the same
-bytes:
+bytes. The checks run in this order, and the first that fails is the refusal:
 
-- `height` must be at least the deciding block's height + 100, else `TOO_SOON`.
-- A new id is recorded. A full list refuses with `TOO_MANY_FEATURES`.
-- An id that is not yet active can be moved to a **later** height, never an earlier one (`NOT_LATER`). This is how
-  members postpone a feature after finding a defect.
-- An id that is already active is refused with `ALREADY_ACTIVE`. A feature is never turned off; a correction is a new
-  feature.
+1. `ALREADY_ACTIVE`: the id is recorded at or below the deciding block's height. A feature is never turned off; a
+   correction is a new feature.
+2. `NOT_LATER`: the id is recorded and `height` is not above the recorded one. A pending feature can only be postponed.
+3. `TOO_SOON`: `height` is below the deciding block's height + 100.
+4. `TOO_MANY_FEATURES`: the id is new and the list is full.
+
+The decision record has no subject, and `from` and `to` are 0; the command bytes it holds carry the id and the height.
 
 **Effect.** A feature is active in every block at or above its height. The list is read once at the start of the block.
 Since a decision lies at least 100 blocks ahead, no block changes rules midway.
 
-**A build that does not know an active feature stops.** Before it executes anything in such a block it fails the block
-with an error naming the feature. It does the same at startup when the next block needs one. It then votes for nothing
-and commits nothing, so it cannot diverge. After an upgrade it catches up normally.
+**A build that does not know an active feature stops executing.** At the top of `apply`, before any message, it throws
+and logs the feature and the height itself, because the engine logs only the error type. It must not throw per message:
+those paths turn an error into a dropped message, which would diverge. Startup refuses the same way when the next block
+needs an unknown feature.
 
-**Protection against mistakes.** A node refuses to submit its own approval for a feature its build does not know
-(`UNKNOWN_FEATURE`, in the local submission check). So the approvals come from nodes that run the new code, and there
-are at least a threshold of them, which is also what finality needs. Status lists the features the build knows and the
-recorded heights. The doctor warns when a recorded feature is unknown to its node.
+Such a node proposes no block, votes for none and commits none, so it cannot diverge. It may still sign timeouts, which
+is harmless and helps the others move past its turns as leader; each such turn costs one round timeout. After an upgrade
+it catches up normally.
+
+**Protection against mistakes.** These are safeguards, not guarantees:
+
+- A node refuses to submit its own approval for a feature its build does not know (`UNKNOWN_FEATURE`, in the local
+  submission check, which never affects other members' approvals).
+- Membership or the threshold can change between the approval and the height. Status therefore lists the features the
+  build knows and the recorded heights, and the doctor warns when a recorded feature is unknown to its node. Operators
+  check every member before the height, and postpone if too few are ready.
+- A postponement needs approvals from upgraded nodes, so members approve it **before** rolling any node back.
 
 **Genesis.** `TRANSFER_BATCH` is part of the base rules and needs no activation. The release that brings the first
 feature also adds a genesis setting that lists features active from height 1. That setting enters the settings digest
@@ -202,7 +226,7 @@ Admission uses the candidate height, so a node does not accept a message whose r
 |---|---|
 | Session keys in batches | a new message kind that names each payer's grant; grants need a new action name |
 | Cancel intent | a new action that marks an `IntentId` used, signed by one of its payers |
-| More legs or payers | new caps by height; more than 4,096 body bytes needs a new envelope limit |
+| More legs or payers, or another leg budget | new caps by height; more than 4,096 body bytes needs a new envelope limit |
 | Withdrawal legs | a new body version |
 
 Ledger features do not cover changes to blocks, votes or the framework. Those follow their own ADRs.
@@ -211,7 +235,8 @@ Ledger features do not cover changes to blocks, votes or the framework. Those fo
 
 In a composite, admission rules see one `amount`, `asset` and `toAccount` per intent (ADR-066 D8). A rule such as
 `facts.action != "TRANSFER" || facts.amount <= limit` would let every batch through. A payments component therefore
-does not support `TRANSFER_BATCH`, and treats it as any other unsupported action. Composites need per-leg facts and
+does not support `TRANSFER_BATCH`: its kernel refuses kind 3 at admission and authorization, writing nothing, and its
+domain API neither lists nor encodes the action. Composites need per-leg facts and
 events first, which is a separate decision.
 
 ### D10. Clients and routes
@@ -229,7 +254,7 @@ events first, which is a separate decision.
 | Actor | Can | Cannot |
 |---|---|---|
 | Submitting node or member | delay or censor a batch | change, split, reorder or extend it |
-| Payer | refuse to sign; submit late, within the expiry; void it by moving funds | take one leg only; replay it |
+| Payer | refuse to sign; submit late, within the expiry | take one leg only; replay it; withdraw a signature before the expiry |
 | Outsider with a partly signed batch | read it | submit it with effect |
 | Recipient who pays nothing | receive an amount it did not ask for, as today | |
 | Fewer than a threshold of members | propose a feature | activate one |
@@ -246,20 +271,21 @@ A partly signed batch reveals its terms to whoever holds it. Once submitted, its
 | B4 | A leg passes only if the same transfer would pass on the state left by the earlier legs, with an owner's signature. | D3 |
 | B5 | A batch takes effect at most once, and never after `notAfterMs`. | D4 |
 | B6 | An incomplete or altered batch writes nothing and does not use up its id. | D2 |
-| B7 | The weights of a block's messages sum to at most `block.max-messages`. | D6 |
+| B7 | A block executes at most 5,000 batch legs, and a batch skipped for this writes nothing and stays usable. | D6 |
 | B8 | Every build from this release on writes identical state for every `FEATURE_ACTIVATE` command. | D7 |
-| B9 | A build that does not know an active feature commits no block that needs it. | D7 |
-| B10 | Below its height, a feature changes no state, outcome or receipt. | D7, D8 |
+| B9 | A build that does not know an active feature votes for and commits no block at or above its height. | D7 |
+| B10 | Below its height, a feature changes no state, outcome, receipt or block validity. | D7, D8 |
 
 ## 5. Compatibility
 
-- New: message kind 3, action `TRANSFER_BATCH`, governance action 10, key `ap/features`, `messageWeight`.
+- New: message kind 3, action `TRANSFER_BATCH`, governance action 10, key `ap/features`. The framework does not
+  change.
 - Unchanged: `IntentEnvelopeV1`, `TRANSFER`, session grants, `ReceiptV1`, the settings digest, the vault scripts and
   every L1 format. Exits and proofs of balances do not change.
 - Members must not mix this release with an earlier one on one chain. As with other preview changes, chains are
   redeployed.
 
-Computed message sizes with worst-case ids, assets and amounts:
+Representative message sizes, computed with the longest ids, assets and amounts and a typical wallet signature:
 
 | Legs | Payers | Envelope body | Message |
 |---|---|---|---|
@@ -268,7 +294,9 @@ Computed message sizes with worst-case ids, assets and amounts:
 | 16 | 1 | 2,163 bytes | 2,630 bytes |
 | 16 | 4 | 2,163 bytes | 10,508 bytes |
 
-16 legs fit the 4,096-byte body limit; 32 do not (4,324 bytes). All fit the default `max-message-bytes` of 65,536.
+16 legs fit the 4,096-byte body limit; 32 do not (4,324 bytes). These sizes fit the default `max-message-bytes` of
+65,536.
+Four signatures at their 16 KiB bound would not, so clients check the total before submitting.
 
 **Parallel execution (ADR-067).** `predictedKeys` covers every leg, and the batch's signatures join the block's
 signature batch. Both are node-local. Batches touch more accounts, so they conflict and re-run more often.
@@ -278,47 +306,60 @@ signature batch. Both are node-local. Batches touch more accounts, so they confl
 | ID | Content | Exit criteria |
 |---|---|---|
 | M1 | Codecs, multi-payer authorization, the shared leg rule, receipts, predicted keys | T1–T5 |
-| M2 | `messageWeight` in the framework and the payments ledger | T6 |
+| M2 | The leg budget | T6 |
 | M3 | `FEATURE_ACTIVATE`, the stop rule, status and doctor | T7, T8 |
 | M4 | Routes, payments client, explorer, documentation | T9 |
 | M5 | Cluster acceptance and measurement | T10, T11 |
 
-M1–M3 ship in one release: neither the batch, the weight rule nor the switch can be added to a running chain safely.
+M1–M3 ship in one release: neither the batch, the leg budget nor the switch can be added to a running chain safely.
 
 ## 7. Verification
 
 - **T1** Codec vectors for the body, kind 3 and action 10, checked by a second encoder outside the Java code.
 - **T2** Authorization: each signature missing, extra, repeated, swapped, over other bytes, by a former owner, or by a
-  session. Each writes nothing.
+  session; a wrong network, chain, genesis or expiry; a batch envelope in kinds 0, 1 and 2, and another action in kind
+  3. Each writes nothing and leaves the id usable.
 - **T3** Differential: a batch gives the balances of its transfers run one by one, for random legs.
-- **T4** Refusal at every leg position, for every reason code: only the replay entry and the receipt remain.
+- **T4** Refusal at every leg position, for every reason code, and `EXIT_MODE`: only the replay entry and the receipt
+  remain.
 - **T5** Serial and parallel execution give identical roots on blocks of conflicting batches and transfers.
-- **T6** Weight: a block at the limit is accepted and one above is refused, in proposal and catch-up; other machines
-  accept the same blocks as before.
-- **T7** Activation: too soon, move later, move earlier, already active, full list, unknown feature. Two builds, one
+- **T6** Leg budget: a block at the budget, one batch above it, and a smaller batch after a skipped one, in serial and
+  parallel execution and with a protected intent topic. A skipped batch succeeds in the next block.
+- **T7** Activation: too soon, move later, move earlier, already active, full list, unknown feature,
+  with golden bytes for each decision record. Two builds, one
   knowing a test feature and one not, have equal roots up to the height.
-- **T8** At the height the older build stops with the named error, and catches up to equal roots after its upgrade.
+- **T8** At the height the older build commits and votes for nothing, live and after a restart, and logs the feature.
+  The other members go on. After its upgrade it catches up to equal roots. A membership change before the height is
+  included.
 - **T9** A two-browser swap with CIP-30 wallets, including expiry and a refused leg.
 - **T10** A multi-node cluster: equal height, root, profile and genesis; proofs, restart and catch-up with batches.
-- **T11** Block time for blocks full of 16-leg batches against blocks of transfers with the same weight.
+  A composite chain refuses a batch with no state, marker or receipt.
+- **T11** Block time for blocks full of 16-leg batches against blocks of transfers.
 
 ## 8. Risks
 
 - **Signing prompts.** CIP-30 wallets may show the payload as raw bytes, and hardware wallets may limit its size. M4
   tests real wallets at 16 legs. If one fails, clients use fewer legs; the consensus cap does not change.
-- **Cost per weight.** A leg is assumed to cost at most a transfer. T11 checks it before release.
+- **Longer blocks.** A block full of transfers and legs holds up to twice the transfers of today's. T11 measures it
+  before release; if it is too long for the round timeout, the budget is lowered.
+- **Skipped batches.** On a chain at the leg budget, a client sees no receipt and must submit again before the expiry.
 - **Activation without enough upgraded nodes.** The chain halts at the height rather than diverging. Finality resumes
-  once a threshold has upgraded. The submission check and the doctor make this unlikely.
+  once a threshold has upgraded. The doctor shows it in advance.
 
 ## 9. Open questions
 
 | ID | Question | Lean |
 |---|---|---|
 | Q1 | Are 16 legs and 4 payers the right first caps? | Yes; larger payouts use several batches |
-| Q2 | Is the weight rule (D6) worth a framework method, or should the leg cap be smaller instead? | Weight rule: a cap of 8 still allows several times the transfers of a full block today |
+| Q2 | Is 5,000 the right leg budget for a block? | Yes, unless T11 says otherwise |
 | Q3 | Is 100 blocks enough notice for an activation? | Yes as a floor; operators choose the real height |
 | Q4 | Should session keys sign batches in the first version, for automated payouts? | No; add them as the first feature |
 
 ## 10. Revision history
 
 - **r1** (2026-12-25): initial version.
+- **r2** (2026-12-25, responds to the Fable and Codex reviews of 6e574a86a): D6 is now a leg budget inside the ledger,
+  not a block-validity weight; D2 names the envelope checks and makes a batch in another message kind unauthenticated;
+  D4 withdraws the claim that moving funds voids a batch and bounds the client default by the chain's TTL; D5 names the
+  refused leg and covers whole-batch refusals; D7 fixes the refusal order, the decision record, what a stopped node
+  still does, and drops the claim of a guaranteed quorum; D9 covers the kernel and the domain API.
