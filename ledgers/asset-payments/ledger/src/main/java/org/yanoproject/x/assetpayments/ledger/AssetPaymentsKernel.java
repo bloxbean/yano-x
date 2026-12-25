@@ -1,5 +1,6 @@
 package org.yanoproject.x.assetpayments.ledger;
 
+import org.yanoproject.x.assetpayments.contracts.AssetControlsV1;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.ControlRecords;
 import org.yanoproject.x.assetpayments.contracts.KycAttestationV1;
@@ -50,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 /**
  * ADR-066 D7: the payments kernel. It decides one user intent ({@code Owner}, {@code Session} or {@code Rotation}
@@ -168,7 +170,7 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
     /**
      * Advisory admission of one intent (D14, r28), standalone and on a composite's ingress: authenticated against the
      * committed view (signatures, owner and grant, without the clock), then refused {@code EXPIRED} only when the
-     * committed tip's timestamp is past the {@code notAfterMs} of the envelope that authentication returned, and
+     * committed tip's timestamp is past the {@code notAfterMs} of the envelope or of a session's grant, and
      * {@code REPLAYED} while its replay-window marker exists. The TTL cap is not checked here: on an idle chain the tip
      * is old, so it would refuse every fresh intent; {@code apply} checks it against the block's timestamp. A failed
      * read of the committed state escapes, so the message stays in the pool for a later block.
@@ -177,7 +179,10 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         try {
             AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(admission.committedState()));
             WalletAuthorizer.Authorized authorized = authorize(message, store, Long.MAX_VALUE / 4, false);
-            if (admission.tipTimestampMs() > authorized.envelope().notAfterMs()) {
+            long tip = admission.tipTimestampMs();
+            if (tip > authorized.envelope().notAfterMs() || Stream.concat(authorized.grant().stream(),
+                    authorized.payerGrants().stream().flatMap(Optional::stream))
+                    .anyMatch(grant -> tip > grant.notAfterMs())) {
                 return AdmissionResult.reject("EXPIRED");
             }
             if (store.get(window.markerKey(authorized.intentId().bytes())).isPresent()) {
@@ -796,11 +801,13 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
      * ADR-067 D13: the keys {@code message} is predicted to read, from its unverified envelope: the sender's account
      * record and the intent's replay-window marker; for a session intent, the grant; and for a transfer, the
      * recipient's account record, the asset's registry entries, both exit leaves and the controls, holds and freezes
-     * of the resolved vault, and a session's usage key. For a batch (ADR-078), the same for each payer and leg.
-     * {@code vaults} resolves an asset's vault against the base state. A prediction only steers read-ahead: nothing is
+     * of the resolved vault, the attestations its KYC policy asks for, and a session's usage key. For a batch
+     * (ADR-078), the same for each payer and leg. {@code vaults} resolves an asset's vault, and {@code policies} a
+     * vault's KYC policy, against the base state. A prediction only steers read-ahead: nothing is
      * verified, and a wrong or missing key changes no outcome. Empty when the message does not decode.
      */
-    List<byte[]> predictedKeys(PaymentsMessageV1 message, Function<AssetId, Optional<Hash32>> vaults) {
+    List<byte[]> predictedKeys(PaymentsMessageV1 message, Function<AssetId, Optional<Hash32>> vaults,
+                               Function<Hash32, Optional<AssetControlsV1.KycPolicyV1>> policies) {
         List<byte[]> keys = new ArrayList<>(14);
         try {
             byte[] envelopeBytes = unverifiedEnvelope(message);
@@ -810,7 +817,7 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
                 case AssetPaymentsContract.TRANSFER -> {
                     Optional<Hash32> grant = predictPayer(keys, envelope.accountId(), envelope.authorizer());
                     predictPayment(keys, envelope.accountId(), PaymentsBodies.Transfer.decode(envelope.body()), grant,
-                            vaults);
+                            vaults, policies);
                 }
                 case AssetPaymentsContract.TRANSFER_BATCH -> {
                     PaymentsBodies.TransferBatch batch = PaymentsBodies.TransferBatch.decode(envelope.body());
@@ -818,7 +825,7 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
                             .map(payer -> predictPayer(keys, payer.accountId(), payer.authorizer())).toList();
                     for (PaymentsBodies.TransferBatch.Leg leg : batch.legs()) {
                         predictPayment(keys, batch.payers().get(leg.payer()).accountId(), leg.transfer(),
-                                grants.get(leg.payer()), vaults);
+                                grants.get(leg.payer()), vaults, policies);
                     }
                 }
                 default -> predictPayer(keys, envelope.accountId(), envelope.authorizer());
@@ -842,7 +849,8 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
 
     /** The keys {@link #pay} reads beside the payer's own ({@link #predictPayer}). */
     private void predictPayment(List<byte[]> keys, byte[] from, PaymentsBodies.Transfer body, Optional<Hash32> grant,
-                                Function<AssetId, Optional<Hash32>> vaults) {
+                                Function<AssetId, Optional<Hash32>> vaults,
+                                Function<Hash32, Optional<AssetControlsV1.KycPolicyV1>> policies) {
         byte[] to = body.toAccount();
         keys.add(AssetPaymentsContract.accountKey(to));
         keys.add(AssetPaymentsContract.registryKey(GatewayIds.vaultId(settings.domainId(), body.asset(),
@@ -863,6 +871,12 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         keys.add(AssetPaymentsContract.frozenKey(vaultId, from));
         keys.add(AssetPaymentsContract.frozenKey(vaultId, to));
         grant.ifPresent(id -> keys.add(AssetPaymentsContract.usageKey(id, vaultId)));
+        policies.apply(vaultId).ifPresent(policy -> {
+            for (byte[] verifier : policy.verifiers()) {
+                if (policy.requireSender()) keys.add(AssetPaymentsContract.kycKey(from, verifier));
+                if (policy.requireReceiver()) keys.add(AssetPaymentsContract.kycKey(to, verifier));
+            }
+        });
     }
 
     /** ADR-065 D2: the vault an asset resolves to in {@code state}, as a transfer resolves it. */

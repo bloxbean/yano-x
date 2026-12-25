@@ -761,13 +761,26 @@ class AssetPaymentsDomainApiTest {
         request.put("accountId", HEX.formatHex(alice.accountId())); // named by the body only
         call(AssetPaymentsDomainApi.INTENT_ENCODE, DomainHttpMethod.POST, "intents/encode", Map.of(), Map.of(),
                 request, 400);
+        request.remove("accountId");
+        request.put("notAfterMs", notAfter + 0.5);
+        call(AssetPaymentsDomainApi.INTENT_ENCODE, DomainHttpMethod.POST, "intents/encode", Map.of(), Map.of(),
+                request, 400);
+        request.put("notAfterMs", notAfter);
+        for (String amount : List.of("0", "18446744073709551616")) {
+            Map<String, Object> leg = Map.of("payer", 0, "asset", ada, "toAccount", HEX.formatHex(bob.accountId()),
+                    "amount", amount);
+            request.put("body", Map.of("payers", List.of(Map.of("accountId", HEX.formatHex(alice.accountId()))),
+                    "legs", List.of(leg, leg)));
+            call(AssetPaymentsDomainApi.INTENT_ENCODE, DomainHttpMethod.POST, "intents/encode", Map.of(), Map.of(),
+                    request, 400);
+        }
 
         List<Object> signatures = new java.util.ArrayList<>(java.util.Arrays.asList(null, null));
         JsonNode none = batchMessage(envelope, signatures, 200);
         assertThat(none.path("complete").asBoolean()).isFalse();
         assertThat(none.has("submitBody")).isFalse();
-        assertThat(none.path("validUntilMs").asLong()).isEqualTo(notAfter);
-        // Bob's session signs first; the grant's earlier expiry becomes the batch's.
+        // The envelope names bob's grant, so its earlier expiry is the batch's before anyone signs.
+        assertThat(none.path("validUntilMs").asLong()).isEqualTo(notAfter - 60_000);
         signatures.set(1, Map.of("kind", "SESSION", "signatureHex",
                 HEX.formatHex(WalletEd25519.sign(envelope, SESSION_SEED))));
         JsonNode half = batchMessage(envelope, signatures, 200);

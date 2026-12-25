@@ -131,6 +131,18 @@ public sealed interface PaymentsMessageV1 {
         return body.length > 3 && body[0] == (byte) 0x84 && body[1] == VERSION && body[2] == 3;
     }
 
+    /**
+     * The envelope of a kind-3 message whose array is canonical, whatever its signatures hold; throws
+     * {@link IllegalArgumentException} otherwise.
+     */
+    static byte[] batchEnvelope(byte[] body) {
+        List<DataItem> items = AssetCbor.decodeArray(body, 4, 4).getDataItems();
+        if (AssetCbor.uintLong(items.get(0)) != VERSION || AssetCbor.uintLong(items.get(1)) != 3) {
+            throw AssetCbor.malformed("not a batch message");
+        }
+        return bytes(items.get(2));
+    }
+
     default byte[] encode() {
         Array array = new Array();
         array.add(AssetCbor.uint(VERSION));

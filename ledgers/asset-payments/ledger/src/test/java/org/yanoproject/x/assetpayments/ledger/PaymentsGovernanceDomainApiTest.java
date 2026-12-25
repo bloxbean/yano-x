@@ -45,6 +45,8 @@ class PaymentsGovernanceDomainApiTest {
     }
 
     final List<Submitted> submitted = new ArrayList<>();
+    /** Runs between the two queries of one status answer. */
+    Runnable beforeFeatures = () -> { };
 
     /** One member node's domain API: the host's query facade and privileged seam over this ledger. */
     DomainApi api(int member) {
@@ -52,6 +54,7 @@ class PaymentsGovernanceDomainApiTest {
         DomainQueryService queries = new DomainQueryService() {
             @Override public List<String> chainIds() { return List.of(CHAIN); }
             @Override public AppQueryResult query(String chainId, String path, byte[] params) {
+                if (path.equals(LedgerFeatures.QUERY)) beforeFeatures.run();
                 return new AppQueryResult(chainId, AssetPaymentsContract.STATE_MACHINE_ID, ledger.height,
                         new byte[32], ledger.query(path, params));
             }
@@ -166,6 +169,26 @@ class PaymentsGovernanceDomainApiTest {
         byte[] postpone = new Command(1, new PaymentsGovernanceV1.FeatureActivate(7, 600)).encode();
         assertThat(api(0).handle(post(postpone, Map.of())).status()).isEqualTo(200);
         assertThat(text(api(0).handle(status()))).contains("\"known\":[7]").contains("\"height\":500,\"known\":true");
+    }
+
+    /** The sequence, the proposals and the features of one answer are of one committed block. */
+    @Test
+    void aStatusReadAcrossABlockIsReadAgain() throws Exception {
+        ledger.block(T0);
+        byte[] activate = new Command(0, new PaymentsGovernanceV1.FeatureActivate(7, 500)).encode();
+        Map<String, List<String>> confirmed = Map.of("accept-unknown-feature", List.of("true"));
+        api(0).handle(post(activate, confirmed));
+        sequence(T0 + 1_000);
+        beforeFeatures = () -> {
+            beforeFeatures = () -> { };
+            submitted.add(new Submitted(MEMBERS.get(1), PaymentsGovernanceV1.TOPIC, activate));
+            sequence(T0 + 2_000);
+        };
+        assertThat(text(api(2).handle(status()))).contains("\"sequence\":1").contains("\"openProposals\":[]")
+                .contains("\"height\":" + ledger.height + ",").contains("\"recorded\":[{\"id\":7,");
+        beforeFeatures = () -> ledger.block(T0 + 3_000 + ledger.height);
+        assertThatThrownBy(() -> api(2).handle(status())).isInstanceOfSatisfying(DomainApiException.class,
+                busy -> assertThat(busy.code()).isEqualTo(DomainApiException.Code.BUSY));
     }
 
     @Test

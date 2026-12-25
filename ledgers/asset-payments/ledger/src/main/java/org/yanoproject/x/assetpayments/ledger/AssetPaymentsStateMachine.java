@@ -441,6 +441,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /** A batch's envelope, once its entries match its payers and its owner entries verify, without reading state. */
     private static IntentEnvelopeV1 verifiedOwnerEntries(PaymentsMessageV1.Batch batch) {
         IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(batch.envelope());
+        if (!AssetPaymentsContract.TRANSFER_BATCH.equals(envelope.action())) {
+            throw new IllegalArgumentException("not a TRANSFER_BATCH intent"); // before any signature is checked
+        }
         if (!WalletAuthorizer.entriesMatch(PaymentsBodies.TransferBatch.decode(envelope.body()).payers(),
                 batch.signatures())) {
             throw new IllegalArgumentException("the signatures do not match the payers");
@@ -709,18 +712,13 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /**
      * ADR-067 D13: the predicted keys of the block's intents ({@link AssetPaymentsKernel#predictedKeys}), each once,
      * with the exit-mode flag and the replay window's meta, which the block's close reads; empty for a block without
-     * intents. Each asset's vault is resolved once, against the state after the prologue. Reads only; a store failure
-     * here only shortens the list.
+     * intents. Each asset's vault and each vault's KYC policy is read once, against the state after the prologue. Reads
+     * only; a store failure here only shortens the list.
      */
     private List<byte[]> predictedKeys(AssetAccounts.Store state, List<AppMessage> messages, BatchLegBudget budget) {
-        Map<AssetId, Optional<Hash32>> vaults = new HashMap<>();
-        Function<AssetId, Optional<Hash32>> resolve = asset -> vaults.computeIfAbsent(asset, unresolved -> {
-            try {
-                return intents.resolvedVault(state, unresolved);
-            } catch (RuntimeException | StackOverflowError unreadable) {
-                return Optional.empty();
-            }
-        });
+        Function<AssetId, Optional<Hash32>> resolve = onceEach(asset -> intents.resolvedVault(state, asset));
+        Function<Hash32, Optional<AssetControlsV1.KycPolicyV1>> policies =
+                onceEach(vault -> AssetControls.kycPolicy(state, vault));
         Set<ByteBuffer> seen = new HashSet<>();
         List<byte[]> keys = new ArrayList<>();
         Consumer<byte[]> add = key -> {
@@ -734,12 +732,24 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 add.accept(intents.window().metaKey());
             }
             try {
-                intents.predictedKeys(PaymentsMessageV1.decode(message.getBody()), resolve).forEach(add);
+                intents.predictedKeys(PaymentsMessageV1.decode(message.getBody()), resolve, policies).forEach(add);
             } catch (RuntimeException | StackOverflowError malformed) {
                 // Nothing to predict: the ordered rules decide it, on every node alike (see predictedKeys).
             }
         }
         return keys;
+    }
+
+    /** {@code read}, once per argument; empty where it fails. */
+    private static <K, V> Function<K, Optional<V>> onceEach(Function<K, Optional<V>> read) {
+        Map<K, Optional<V>> values = new HashMap<>();
+        return key -> values.computeIfAbsent(key, unread -> {
+            try {
+                return read.apply(unread);
+            } catch (RuntimeException | StackOverflowError unreadable) {
+                return Optional.empty();
+            }
+        });
     }
 
     /**

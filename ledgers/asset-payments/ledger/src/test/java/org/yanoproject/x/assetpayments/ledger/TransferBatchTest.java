@@ -15,6 +15,8 @@ import org.yanoproject.x.assetpayments.ledger.BatchFixture.Signed;
 import org.yanoproject.x.assetpayments.ledger.BatchFixture.Signer;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
+import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.walletauth.BatchSignature;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
@@ -28,8 +30,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.FREEZER;
 import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.PAUSER;
 import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.REASON;
@@ -104,6 +108,7 @@ class TransferBatchTest {
                 new Pay(Signer.owner(carol), alice, AssetId.ADA, 7)).envelope().encode();
         Map<String, List<BatchSignature>> refused = new LinkedHashMap<>();
         refused.put("the first missing", List.of(good.get(1), good.get(2)));
+        refused.put("the middle one missing", List.of(good.get(0), good.get(2)));
         refused.put("the last missing", List.of(good.get(0), good.get(1)));
         refused.put("one extra", List.of(good.get(0), good.get(1), good.get(2), good.get(2)));
         refused.put("two swapped", List.of(good.get(2), good.get(1), good.get(0)));
@@ -148,6 +153,14 @@ class TransferBatchTest {
             fixture.ledger.block(message);
             assertThat(fixture.payments()).isEqualTo(before);
         }
+        // Another action with a batch's body in kind 3 is refused before any signature is checked.
+        IntentEnvelopeV1 asTransfer = new IntentEnvelopeV1(INTENT_DOMAIN, TRANSFER, alice.accountId(),
+                new IntentEnvelopeV1.Owner(), filled(16, 0x3f), byOwner.envelope().notAfterMs(),
+                byOwner.envelope().body());
+        Message disguised = new Signed(asTransfer, byOwner.payers()).message();
+        long checked = WalletEd25519.computedVerdicts();
+        assertThat(fixture.harness.machine.validate(message(disguised)).isAccepted()).isFalse();
+        assertThat(WalletEd25519.computedVerdicts()).isEqualTo(checked);
         assertThat(fixture.run(byOwner)).isEmpty();
         assertThat(fixture.run(bySession)).isEmpty();
         fixture.ledger.block(intent(BatchFixture.single(pay, single)));
@@ -235,6 +248,50 @@ class TransferBatchTest {
         rotate(fixture, next, alice);
         assertThat(fixture.run(byOwner)).isEmpty();
         assertThat(fixture.run(bySession)).isEqualTo(NONE);
+    }
+
+    /** The registered owner and the grants are those at the batch's place in its block, whoever checked first. */
+    @Test
+    void anEarlierMessageOfTheSameBlockDecidesWhoMaySign() {
+        for (int threads : new int[] {0, 4}) {
+            BatchFixture fixture = funded(threads);
+            TestWallet next = TestWallet.of(0x17);
+            BatchFixture.Grant grant = fixture.grant(bob, 0x41, 500, 1_000, fixture.ledger.now() + 600_000, List.of(),
+                    BATCH);
+            IntentEnvelopeV1 rotation = fixture.ledger.chain.env(alice, WalletAuthorizer.ROTATE_OWNER,
+                    WalletAuthorizer.rotationBody(next.credential()));
+            IntentEnvelopeV1 revocation = fixture.ledger.chain.env(bob, WalletAuthorizer.REVOKE_SESSION,
+                    new PaymentsBodies.RevokeSession(grant.signer().grantId()).encode());
+            Signed[] batches = {paying(fixture, Signer.owner(alice)), paying(fixture, grant.signer()),
+                    paying(fixture, grant.signer()), paying(fixture, Signer.owner(alice)),
+                    paying(fixture, Signer.owner(alice, next)), paying(fixture, grant.signer())};
+            List<Message> messages = new ArrayList<>(List.of(batches[0].message(), batches[1].message(),
+                    grant.message(), batches[2].message(), intent(PaymentsHarness.rotation(alice, next, rotation)),
+                    batches[3].message(), batches[4].message(), intent(PaymentsHarness.owner(bob, revocation)),
+                    batches[5].message()));
+            // Enough signatures for the parallel check ahead of the block.
+            for (int i = 0; i < 40; i++) messages.add(paying(fixture, Signer.owner(carol)).message());
+            fixture.ledger.block(messages.toArray(Message[]::new));
+            assertThat(java.util.Arrays.stream(batches)
+                    .map(batch -> fixture.ledger.chain.reason(batch.envelope())))
+                    .containsExactly("", NONE, "", NONE, "", NONE);
+        }
+    }
+
+    /** Admission refuses a batch once a grant of one payer has expired by the committed tip's time. */
+    @Test
+    void admissionRefusesABatchWithAnExpiredGrant() {
+        BatchFixture fixture = funded();
+        long expiry = fixture.ledger.now() + 60_000;
+        Signer session = fixture.session(bob, 0x41, 500, 1_000, expiry, List.of(), BATCH);
+        Signed batch = fixture.batch(new Pay(Signer.owner(alice), bob, USDM, 1), new Pay(session, alice, USDM, 1));
+        assertThat(admit(fixture, batch, expiry).isAccepted()).isTrue();
+        assertThat(admit(fixture, batch, expiry + 1).reason()).isEqualTo("EXPIRED");
+    }
+
+    private static AppStateMachine.AdmissionResult admit(BatchFixture fixture, Signed batch, long tipTimestamp) {
+        return fixture.harness.machine.validateForBlock(message(batch.message()),
+                new AdmissionContext(fixture.harness.height + 1, fixture.harness.writer(), tipTimestamp));
     }
 
     /** Entries are checked by position, so one key may sign for two accounts it both controls. */
@@ -385,6 +442,43 @@ class TransferBatchTest {
         }
     }
 
+    /** The codes that need a setup of their own: KYC, a full recipient and a session's limits. */
+    @Test
+    void kycOverflowAndSessionLimitsAreRefusedAtTheirLegToo() {
+        record Refusal(String code, Map<String, String> settings, Function<BatchFixture, Pay> leg) { }
+        Pay toBob = new Pay(Signer.owner(alice), bob, USDM, 1);
+        List<Refusal> refusals = List.of(
+                new Refusal(ControlRecords.KYC_REQUIRED, AssetControlsKycTest.settings(true, false),
+                        fixture -> toBob),
+                new Refusal(ControlRecords.RECIPIENT_KYC_REQUIRED, AssetControlsKycTest.settings(false, true),
+                        fixture -> toBob),
+                new Refusal("BALANCE_OVERFLOW", ControlsFixture.settings(), fixture -> {
+                    // bob holds 1,000 already and then the largest amount an account can hold
+                    fixture.ledger.block(fixture.ledger.usdm(bob, Long.MAX_VALUE));
+                    fixture.ledger.block(fixture.ledger.usdm(bob, Long.MAX_VALUE - 999));
+                    return toBob;
+                }),
+                new Refusal("SESSION_LIMIT", ControlsFixture.settings(), fixture -> new Pay(
+                        fixture.session(bob, 0x41, 50, 120, BATCH), carol, USDM, 51)),
+                new Refusal("SESSION_LIMIT", ControlsFixture.settings(), fixture -> new Pay(
+                        fixture.session(bob, 0x43, 50, 120, fixture.ledger.now() + 600_000,
+                                List.of(alice.accountId()), BATCH), carol, USDM, 1)));
+        for (Refusal refusal : refusals) {
+            BatchFixture fixture = new BatchFixture(refusal.settings(), 0);
+            fixture.fund(alice, bob, carol);
+            Pay bad = refusal.leg().apply(fixture);
+            for (int position : new int[] {1, 2, 17, 64}) {
+                Pay[] legs = new Pay[64];
+                java.util.Arrays.fill(legs, new Pay(Signer.owner(alice), bob, AssetId.ADA, 1));
+                legs[position - 1] = bad;
+                Map<String, String> before = fixture.payments();
+                Signed batch = fixture.batch(legs);
+                assertThat(fixture.run(batch)).isEqualTo(refusal.code() + "#" + position);
+                assertThat(fixture.payments()).isEqualTo(before);
+            }
+        }
+    }
+
     @Test
     void exitModeRefusesTheWholeBatchWithThePlainCode() {
         BatchFixture fixture = funded();
@@ -490,6 +584,26 @@ class TransferBatchTest {
                 .containsEntry("intents.skippedOverLegBudget", 1L);
     }
 
+    /** The count comes from the envelope alone, even when the list of signatures does not decode. */
+    @Test
+    void aBatchWhoseSignaturesDoNotDecodeStillCountsItsLegs() {
+        for (int threads : new int[] {0, 4}) {
+            BatchFixture fixture = funded(threads);
+            Signer session = fixture.session(alice, 0x41, 500, 1_000, BATCH);
+            List<Message> messages = new ArrayList<>();
+            for (int i = 0; i < 78; i++) messages.add(payout(fixture, Signer.owner(alice), 64).message());
+            Message valid = payout(fixture, session, 8).message();
+            byte[] body = java.util.Arrays.copyOf(valid.body(), valid.body().length - 68); // [[1, h'64 bytes']]
+            body[body.length - 1] = (byte) 0x80; // []
+            assertThatThrownBy(() -> PaymentsMessageV1.decode(body)).isInstanceOf(IllegalArgumentException.class);
+            Signed last = paying(fixture, Signer.owner(alice));
+            messages.addAll(List.of(new Message(valid.topic(), body, valid.sender()), last.message()));
+            fixture.ledger.block(messages.toArray(Message[]::new));
+            assertThat(fixture.ledger.chain.reason(last.envelope())).isEqualTo(NONE);
+            assertThat(fixture.counters()).containsEntry("intents.skippedOverLegBudget", 1L);
+        }
+    }
+
     /** ADR-078 D6: no signature is checked for a skipped batch, one that counts 0, or one whose entries do not match. */
     @Test
     void skippedAndMismatchedBatchesCostNoSignatureCheck() {
@@ -557,6 +671,32 @@ class TransferBatchTest {
                 AssetPaymentsContract.frozenKey(USDM_VAULT, carol.accountId()))) {
             assertThat(predicted).contains(hex(key));
             assertThat(read).contains(hex(key));
+        }
+    }
+
+    @Test
+    void theAttestationsABatchReadsArePredicted() {
+        BatchFixture fixture = new BatchFixture(AssetControlsKycTest.settings(true, true), 0);
+        fixture.fund(alice, bob, carol);
+        List<Message> attestations = new ArrayList<>();
+        for (TestWallet wallet : List.of(alice, bob, carol)) {
+            attestations.add(AssetControlsKycTest.attest(AssetControlsKycTest.V2, wallet, 1,
+                    AssetControlsKycTest.FAR));
+        }
+        fixture.ledger.block(attestations.toArray(Message[]::new));
+        List<String> predicted = new ArrayList<>();
+        List<String> read = new ArrayList<>();
+        fixture.harness.prefetch = keys -> keys.forEach(key -> predicted.add(hex(key)));
+        fixture.harness.failRead = key -> {
+            read.add(hex(key));
+            return false;
+        };
+        assertThat(fixture.run(paying(fixture, Signer.owner(alice)))).isEmpty();
+        fixture.harness.failRead = key -> false;
+        for (TestWallet wallet : List.of(alice, bob, carol)) {
+            String key = hex(AssetPaymentsContract.kycKey(wallet.accountId(), AssetControlsKycTest.V2.keyHash()));
+            assertThat(read).contains(key);
+            assertThat(predicted).containsOnlyOnce(key);
         }
     }
 

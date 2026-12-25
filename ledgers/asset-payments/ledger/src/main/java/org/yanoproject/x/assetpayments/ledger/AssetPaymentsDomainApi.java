@@ -1451,6 +1451,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
             BatchPayer payer = payers.get(i);
             Map<String, Object> view = payerView(payer);
             committedAccount(chain, payer.accountId(), accounts); // the grant lookup reads it
+            if (payer.authorizer() instanceof IntentEnvelopeV1.Session session) { // signed yet or not
+                Optional<SessionGrantV1> grant = grants.grant(session.grantId());
+                if (grant.isPresent()) validUntil = Math.min(validUntil, grant.get().notAfterMs());
+            }
             view.put("signed", !entries.get(i).isNull());
             views.add(view);
             if (entries.get(i).isNull()) {
@@ -1459,9 +1463,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             }
             try {
                 BatchSignature signature = PaymentsIntentJson.batchSignature(entries.get(i), bytes);
-                Optional<SessionGrantV1> grant = authorizer.authorizePayer(bytes, payer, signature, owners, grants,
-                        now);
-                if (grant.isPresent()) validUntil = Math.min(validUntil, grant.get().notAfterMs());
+                authorizer.authorizePayer(bytes, payer, signature, owners, grants, now);
                 signatures.add(signature);
                 normalized.add(PaymentsIntentJson.batchSignatureView(signature));
             } catch (WalletAuthException | IllegalArgumentException refused) {
@@ -1479,7 +1481,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("payers", views);
         out.put("signatures", normalized);
         out.put("notAfterMs", envelope.notAfterMs());
-        out.put("validUntilMs", validUntil); // the earliest of the envelope's and the signing grants' expiries
+        out.put("validUntilMs", validUntil); // the earliest of the envelope's and the named grants' expiries
         out.put("checkedAtMs", now);
         boolean complete = signatures.size() == payers.size();
         out.put("complete", complete);

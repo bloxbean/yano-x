@@ -88,7 +88,11 @@ final class BatchFixture {
 
     /** With {@code threads}, every block is applied under the parallel executor. */
     BatchFixture(int threads) {
-        ledger = new ControlsFixture.Ledger();
+        this(ControlsFixture.settings(), threads);
+    }
+
+    BatchFixture(Map<String, String> settings, int threads) {
+        ledger = new ControlsFixture.Ledger(settings);
         harness = ledger.ledger.withoutReference();
         harness.executorThreads = threads;
     }
@@ -144,6 +148,18 @@ final class BatchFixture {
 
     Signer session(TestWallet wallet, int seedByte, long perPayment, long cumulative, long notAfterMs,
                    List<byte[]> recipients, String... actions) {
+        Grant grant = grant(wallet, seedByte, perPayment, cumulative, notAfterMs, recipients, actions);
+        ledger.block(grant.message());
+        assertThat(ledger.chain.reason(grant.envelope())).isEmpty();
+        return grant.signer();
+    }
+
+    /** A grant not yet in a block, and the session it authorizes. */
+    record Grant(Signer signer, IntentEnvelopeV1 envelope, Message message) {
+    }
+
+    Grant grant(TestWallet wallet, int seedByte, long perPayment, long cumulative, long notAfterMs,
+                List<byte[]> recipients, String... actions) {
         byte[] seed = PaymentsHarness.filled(32, seedByte);
         IntentEnvelopeV1 grant = ledger.chain.env(wallet, WalletAuthorizer.AUTHORIZE_SESSION,
                 new PaymentsBodies.AuthorizeSession(KeyGenUtil.getPublicKeyFromPrivateKey(seed), List.of(actions),
@@ -151,8 +167,8 @@ final class BatchFixture {
                                 BigInteger.valueOf(cumulative)), new SessionGrantV1.Limit(ADA_VAULT,
                                 BigInteger.valueOf(5_000_000), BigInteger.valueOf(50_000_000))), recipients,
                         notAfterMs).encode());
-        assertThat(ledger.intent(wallet, grant)).isEmpty();
-        return Signer.session(wallet, PaymentsHarness.intentId(grant), seed);
+        return new Grant(Signer.session(wallet, PaymentsHarness.intentId(grant), seed), grant,
+                PaymentsHarness.intent(PaymentsHarness.owner(wallet, grant)));
     }
 
     /** The whole state except the replay window's keys. */

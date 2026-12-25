@@ -193,9 +193,11 @@ expiry, so a replacement signed before then could execute as well and pay twice.
 
 Only batches are ever skipped. With `block.max-messages = M`, a block performs at most `min(64 × M, M + 5,000)`
 transfers: about twice today's bound at the default 5,000, but up to 64 times on a chain with a small `M`. The
-skipped batches are chosen before any signature is checked. No signature is checked for a skipped batch, for a kind-3
+skipped batches are chosen before any signature is checked. When a block is executed, no signature is checked for a
+skipped batch, for a kind-3
 message that counts 0, or for one whose entries do not match its payers in number and type. Every payer has a leg, so
-the budget also bounds the signatures that batches add. The rule lives in the ledger, so a later change to
+the budget also bounds the signatures that batches add. (Admission
+checks each candidate's own signatures once, as for every intent, before a member votes or proposes.) The rule lives in the ledger, so a later change to
 it goes through D7.
 
 *Rejected:*

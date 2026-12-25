@@ -76,11 +76,11 @@ final class PaymentsIntentJson {
     }
 
     private static long notAfter(JsonNode json) {
-        long notAfter = json.path("notAfterMs").asLong(-1);
-        if (!json.path("notAfterMs").canConvertToLong() || notAfter < 0) {
+        JsonNode notAfter = json.path("notAfterMs");
+        if (!notAfter.isIntegralNumber() || !notAfter.canConvertToLong() || notAfter.asLong() < 0) {
             throw new IllegalArgumentException("notAfterMs must be a non-negative integer");
         }
-        return notAfter;
+        return notAfter.asLong();
     }
 
     private static IntentEnvelopeV1.Authorizer authorizer(JsonNode who) {
@@ -113,8 +113,12 @@ final class PaymentsIntentJson {
 
     private static PaymentsBodies.Transfer transfer(JsonNode body) {
         JsonNode asset = body.path("asset");
+        BigInteger amount = amount(body, "amount");
+        if (amount.signum() == 0 || amount.bitLength() > 64) {
+            throw new IllegalArgumentException("amount must be from 1 to 2^64 - 1");
+        }
         return new PaymentsBodies.Transfer(AssetId.of(hex(asset, "policyId", UP_TO_32),
-                hex(asset, "assetName", UP_TO_32)), hex(body, "toAccount", 28), amount(body, "amount"));
+                hex(asset, "assetName", UP_TO_32)), hex(body, "toAccount", 28), amount);
     }
 
     /** One payer's entry of a batch; a CIP-30 result must be over {@code envelope} and is kept without it. */

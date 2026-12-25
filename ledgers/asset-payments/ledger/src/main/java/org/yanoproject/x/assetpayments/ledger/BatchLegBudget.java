@@ -46,11 +46,10 @@ final class BatchLegBudget {
         return skipped.isEmpty() && legs == 0 ? NONE : new BatchLegBudget(skipped, legs);
     }
 
-    /** The legs of a kind-3 message; 0 when anything in it does not decode, and then it cannot authenticate. */
+    /** The legs of a kind-3 message's envelope, whatever its signatures; 0 when it is no batch's, which cannot run. */
     private static int legs(byte[] body) {
         try {
-            if (!(PaymentsMessageV1.decode(body) instanceof PaymentsMessageV1.Batch batch)) return 0;
-            IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(batch.envelope());
+            IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(PaymentsMessageV1.batchEnvelope(body));
             return AssetPaymentsContract.TRANSFER_BATCH.equals(envelope.action())
                     ? PaymentsBodies.TransferBatch.decode(envelope.body()).legs().size() : 0;
         } catch (RuntimeException malformed) {

@@ -15,6 +15,7 @@ import org.yanoproject.x.framework.api.plugin.domain.DomainApiRoute;
 import org.yanoproject.x.framework.api.plugin.domain.DomainHttpMethod;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -58,6 +59,8 @@ final class PaymentsGovernanceDomainApi implements DomainApi {
     /** ADR-078 D7: the operator's confirmation of a feature this node's build does not know. */
     static final String ACCEPT_UNKNOWN_FEATURE = "accept-unknown-feature";
 
+    private static final int MAX_RETRIES = 3;
+
     private final DomainApiContext context;
 
     PaymentsGovernanceDomainApi(DomainApiContext context) {
@@ -90,8 +93,18 @@ final class PaymentsGovernanceDomainApi implements DomainApi {
         AppQueryResult featuresResult;
         LedgerFeatures.View features;
         try {
-            status = PaymentsGovernanceV1.Status.decode(query(chainId, PaymentsGovernanceV1.STATUS_QUERY).payload());
+            AppQueryResult statusResult = query(chainId, PaymentsGovernanceV1.STATUS_QUERY);
             featuresResult = query(chainId, LedgerFeatures.QUERY);
+            // Both answers come from one committed point: read again when a block was committed in between.
+            for (int retries = 0; !samePoint(statusResult, featuresResult); retries++) {
+                if (retries == MAX_RETRIES) {
+                    throw new DomainApiException(DomainApiException.Code.BUSY,
+                            "The chain moved during every read; try again");
+                }
+                statusResult = query(chainId, PaymentsGovernanceV1.STATUS_QUERY);
+                featuresResult = query(chainId, LedgerFeatures.QUERY);
+            }
+            status = PaymentsGovernanceV1.Status.decode(statusResult.payload());
             features = LedgerFeatures.View.decode(featuresResult.payload());
         } catch (AppQueryException unavailable) {
             if (unavailable.code() == AppQueryException.Code.UNSUPPORTED) {
@@ -134,6 +147,10 @@ final class PaymentsGovernanceDomainApi implements DomainApi {
                         .collect(Collectors.joining(",", "[", "]")))
                 .append("}}");
         return json(200, out.toString());
+    }
+
+    private static boolean samePoint(AppQueryResult one, AppQueryResult other) {
+        return one.committedHeight() == other.committedHeight() && Arrays.equals(one.stateRoot(), other.stateRoot());
     }
 
     /**

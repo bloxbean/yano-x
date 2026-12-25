@@ -206,6 +206,21 @@ class AssetPaymentsCompositeDomainApiTest {
                 .isEqualTo(HEX.formatHex(new PaymentsMessageV1.Owner(cose[0], cose[1]).encode()));
     }
 
+    /** ADR-078 D9: a payments component takes no batch, so its routes prepare none. */
+    @Test
+    void aBatchIsNotPreparedForAComponent() throws Exception {
+        AssetPaymentsDomainApi api = api(profile(INGRESS));
+        assertThat(call(api, AssetPaymentsDomainApi.INFO, DomainHttpMethod.GET, "info", Map.of(), null, 200)
+                .path("actions").toString()).doesNotContain(AssetPaymentsContract.TRANSFER_BATCH);
+        for (Map.Entry<String, Map<String, Object>> request : Map.<String, Map<String, Object>>of(
+                "intents/encode", Map.of("action", AssetPaymentsContract.TRANSFER_BATCH),
+                "intents/message", Map.of("kind", "BATCH")).entrySet()) {
+            call(api, request.getKey().endsWith("encode") ? AssetPaymentsDomainApi.INTENT_ENCODE
+                    : AssetPaymentsDomainApi.INTENT_MESSAGE, DomainHttpMethod.POST, request.getKey(), Map.of(),
+                    request.getValue(), 422);
+        }
+    }
+
     /** A chain with two payments components has no single ledger to answer for. */
     @Test
     void aChainWithoutExactlyOnePaymentsComponentIsNotAPaymentsChain() throws Exception {

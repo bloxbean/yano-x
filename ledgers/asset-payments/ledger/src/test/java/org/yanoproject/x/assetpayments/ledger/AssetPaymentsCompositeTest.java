@@ -53,6 +53,8 @@ import org.yanoproject.x.framework.api.appchain.transition.TransitionEvent;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionPlan;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionScalars;
+import org.yanoproject.x.walletauth.BatchPayer;
+import org.yanoproject.x.walletauth.CoseSign1Verifier;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
 
@@ -141,6 +143,28 @@ class AssetPaymentsCompositeTest {
         var replay = chain.machine.validateForBlock(message, new org.yanoproject.x.framework.api.appchain
                 .AdmissionContext(chain.height + 1, chain.writer(), tip + 1_000));
         assertThat(replay.reason()).isEqualTo("REPLAYED");
+    }
+
+    /** ADR-078 D9: a payments component takes no batch, at admission and in a block. */
+    @Test
+    void aBatchIsRefusedAndWritesNothingInTheComponent() {
+        Composite chain = new Composite(BindingIrV1.Limits.DEFAULT, false);
+        chain.fund(this);
+        BatchPayer payer = new BatchPayer(alice.accountId(), new IntentEnvelopeV1.Owner());
+        PaymentsBodies.TransferBatch.Leg leg = new PaymentsBodies.TransferBatch.Leg(0, new PaymentsBodies.Transfer(
+                PaymentsHarness.USDM, bob.accountId(), BigInteger.ONE));
+        IntentEnvelopeV1 envelope = envelope(alice.accountId(), AssetPaymentsContract.TRANSFER_BATCH, OWNER, ++nonce,
+                EXPIRY, new PaymentsBodies.TransferBatch(List.of(payer), List.of(leg, leg)).encode());
+        byte[][] cose = alice.signData(envelope.encode());
+        AppMessage batch = chain.intent(new PaymentsMessageV1.Batch(envelope.encode(),
+                List.of(CoseSign1Verifier.detach(cose[0], cose[1], envelope.encode()))));
+        assertThat(chain.machine.validateForBlock(batch, new org.yanoproject.x.framework.api.appchain
+                .AdmissionContext(chain.height + 1, chain.writer(), T0)).isAccepted()).isFalse();
+        chain.block(batch);
+        assertThat(chain.receipt(batch).accepted()).isFalse();
+        assertThat(chain.balance(alice)).isEqualTo(100);
+        assertThat(chain.payments(AssetPaymentsContract.intentMarkerKey(intentId(envelope)))).isEmpty();
+        assertThat(chain.paymentsReceipt(intentId(envelope))).isEmpty();
     }
 
     @Test
