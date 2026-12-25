@@ -1,6 +1,7 @@
 # ADR-078 — Atomic batch payments and ledger feature activation
 
-- **Status:** Proposed (r4, 2026-12-25; r4 records the maintainer's answers to Q1–Q4). Design only; no implementation.
+- **Status:** Proposed (r5, 2026-12-25; r4 and r5 record the maintainer's answers to Q1–Q4). Design only; no
+  implementation.
 - **Builds on:** ADR-059 (D13 authorization, D14 ledger and receipts), ADR-066 (D4–D6 controls, D8 composite
   component), ADR-067 (parallel execution), ADR-071 (D6 replay window), ADR app-layer/010.1 (height-gated changes).
 - **Amends:** ADR-059's non-goal "swaps, issuance or lending". Settling a swap that the parties already agreed becomes
@@ -193,55 +194,50 @@ it goes through D7.
   selection, catch-up, protected topics and every wrapper of a state machine.
 - A smaller leg cap alone: even 8 legs allow several times the transfers of a full block today.
 
-### D7. Later ledger rules are turned on at a governed date
+### D7. Later ledger rules are turned on at a governed height
 
 The switch ships now, before anything needs it, because every node must already understand it (§1.3). It belongs to the
 payments ledger. Other state machines and the framework are not affected.
 
-**Command.** `PaymentsGovernanceV1` gains action `[10, feature_id, not_before_ms]`, `FEATURE_ACTIVATE`. `feature_id` is
-a positive u32 and `not_before_ms` a positive signed 64-bit integer, in Unix milliseconds. It is approved by the
-membership threshold like every other action.
+**Order of a change.** It follows governed composite profiles (ADR app-layer/015): operators first install the new build
+on every node, then members approve, and the rules change at an agreed height soon after. The upgrade time is therefore
+before the approval, and the wait after it only has to be a short margin.
 
-**Setting.** `feature-notice-ms` is the minimum notice: default **432,000,000 (5 days)**, from 1 to 7,776,000,000 (90
-days). It is a consensus setting of the payments ledger, equal on every member and fixed at genesis like
-`max-intent-ttl-ms`. Test chains can use a short one.
+**Command.** `PaymentsGovernanceV1` gains action `[10, feature_id, height]`, `FEATURE_ACTIVATE`. `feature_id` is a
+positive u32 and `height` a positive signed 64-bit integer. It is approved by the membership threshold like every other
+action.
 
-**State.** `ap/features` holds the list `[* [feature_id, not_before_ms, active_from]]`, sorted by id, at most 64
-entries. `active_from` is a block height, 0 while the feature is pending. The list is absent until the first decision.
+**Setting.** `feature-governance.min-activation-lag` is the least number of blocks between the deciding block and the
+height: default **20**, from 1 to 100,000, the default and range of the composite's `min-activation-lag`. It is a
+consensus setting of the payments ledger, equal on every member and fixed at genesis like `max-intent-ttl-ms`. Members
+can always choose a later height for a feature.
 
-**From date to height.** At the start of each block, before any message, the ledger sets `active_from` to the block's
-height + 1 for every pending feature whose `not_before_ms` is at or below the block's timestamp. A feature is active in
-every block at or above its `active_from`. So:
+**State.** `ap/features` holds the list `[* [feature_id, height]]`, sorted by id, at most 64 entries. It is absent until
+the first decision.
 
-- the first block at or after the date fixes the height, and the rules change with the next block;
-- every member picks the same height, live and on replay, because it depends only on the block and the state;
-- the time is reliable enough. A block's timestamp never precedes its parent's (`engine/AppChainEngine.java:2310`), and
-  voters refuse one that leads their own clock by more than `block-time.max-forward-skew-ms`, 5 seconds by default
-  (`:2318`). So a switch can come early only by that much. A slow proposer or a quiet chain can delay it, for all
-  members together;
-- everything else is decided by height: admission by the candidate height, and startup by the next height;
-- a chain with no traffic makes no block, and switches once traffic resumes.
+**Effect.** A feature is active in every block at or above its height. The rules in force are read once, at the start of
+the block, and a decision only ever concerns later blocks, so no block changes rules midway.
 
 **Applying the command.** It never depends on whether this build knows the feature, so every build records the same
 bytes. It is decided against the latest staged list, so two decisions in one block both take effect. The checks run in
-this order, with the deciding block's timestamp, and the first that fails is the refusal:
+this order, and the first that fails is the refusal:
 
-1. `ALREADY_ACTIVE`: the id has an `active_from`. A feature is never turned off; a correction is a new feature.
-2. `NOT_LATER`: the id is pending and `not_before_ms` is not above the recorded one. A pending feature can only be
-   postponed.
-3. `TOO_SOON`: the id is new and `not_before_ms` is below the timestamp + `feature-notice-ms`. A postponement needs no
-   new notice, so members can still postpone on the last day.
-4. `TOO_FAR`: `not_before_ms` is above the timestamp + 365 days. This catches a mistyped date, which could otherwise
-   never be brought forward.
+1. `ALREADY_ACTIVE`: the id is recorded at or below the deciding block's height. A feature is never turned off; a
+   correction is a new feature.
+2. `NOT_LATER`: the id is recorded and `height` is not above the recorded one. A pending feature can only be postponed.
+3. `TOO_SOON`: the id is new and `height` is below the deciding block's height + the minimum lag. A postponement needs
+   no lag, so members can still postpone just before the height.
+4. `TOO_FAR`: `height` is more than 1,000,000 blocks above the deciding block's. This catches a mistyped height, which
+   could otherwise never be brought forward.
 5. `TOO_MANY_FEATURES`: the id is new and the list is full.
 
-The decision record has no subject, and `from` and `to` are 0; the command bytes it holds carry the id and the date.
-The notice counts from the last approval needed, so members propose a date with some room.
+The decision record has no subject, and `from` and `to` are 0; the command bytes it holds carry the id and the height.
+The lag counts from the last approval needed, so members propose a height with some room.
 
 **A build that does not know an active feature stops executing.** At the top of `apply`, before any message, it throws
 and logs the feature and the height itself, because the engine logs only the error type. It must not throw per message:
 those paths turn an error into a dropped message, which would diverge. Startup refuses the same way when the next block
-needs an unknown feature. The block that sets `active_from` still runs under the old rules, so every build executes it.
+needs an unknown feature.
 
 Such a node proposes no block, votes for none and commits none, so it cannot diverge. It may still sign timeouts, which
 is harmless and helps the others move past its turns as leader; each such turn costs one round timeout. After an upgrade
@@ -250,22 +246,23 @@ it catches up normally.
 **Protection against mistakes.** These are safeguards, not guarantees:
 
 - The governance route and the CLI refuse to submit an approval for a feature their build does not know, unless the
-  operator confirms it. This check is outside the state machine and affects no other member.
-- Membership or the threshold can change between the approval and the date. Status therefore lists the features the
-  build knows and the recorded dates and heights, and the doctor warns when a recorded feature is unknown to its node.
-  Operators check every member before the date, and postpone if too few are ready.
+  operator confirms it. An approval therefore normally means that the member's node is ready. This check is outside the
+  state machine and affects no other member.
+- Membership or the threshold can change between the approval and the height. Status therefore lists the features the
+  build knows and the recorded heights, and the doctor warns when a recorded feature is unknown to its node. Operators
+  check every member before the height, and postpone if too few are ready.
 - Members on any build from this release on can approve a postponement, with that confirmation, because recording the
-  command needs no knowledge of the feature. They must do so before the date.
+  command needs no knowledge of the feature. They must do so before the height.
 
 **Genesis.** `TRANSFER_BATCH` is part of the base rules and needs no activation. The release that brings the first
 feature also adds a genesis setting that lists features active from height 1. That setting enters the settings digest
 only when it is not empty, so existing chains keep their digest.
 
 *Rejected:*
-- *(r3's decision)* a height with a notice of 100 blocks. Blocks are made only when there are messages, so 100 blocks
-  can be two minutes or weeks. Operators need a predictable time to upgrade.
-- Comparing the date with each block's timestamp wherever a rule is used: admission and startup do not know the next
-  block's timestamp.
+- *(r4's decision, never reviewed)* a date with 5 days' notice. It gave time to upgrade after the approval, but nodes
+  are upgraded before it. It needed a rule to turn the date into a height, and it delayed urgent fixes.
+- A separate readiness message from every member, as for composite profiles. One offline member could then block a
+  feature. Here a threshold is enough: a node without the feature stops and catches up after its upgrade.
 - One switch in the framework for every state machine: only payments needs it now. It can move there when a second one
   does.
 - `ActivationSchedule` in configuration: nothing detects a member with a different height until roots differ, and the
@@ -337,16 +334,16 @@ A partly signed batch reveals its terms to whoever holds it. Once submitted, its
 | B5 | A batch takes effect at most once, and never after `notAfterMs`. | D4 |
 | B6 | An incomplete or altered batch writes nothing and does not use up its id. | D2 |
 | B7 | A block executes at most 5,000 batch legs, and a batch skipped for this changes no payment state and stays usable. | D6 |
-| B8 | Every build from this release on writes identical state for every `FEATURE_ACTIVATE` command and the same `active_from` for every feature. | D7 |
-| B9 | A build that does not know an active feature votes for and commits no block at or above its `active_from`. | D7 |
-| B10 | Below its `active_from`, a feature changes no state, outcome, receipt or block validity. | D7, D8 |
+| B8 | Every build from this release on writes identical state for every `FEATURE_ACTIVATE` command. | D7 |
+| B9 | A build that does not know an active feature votes for and commits no block at or above its height. | D7 |
+| B10 | Below its height, a feature changes no state, outcome, receipt or block validity. | D7, D8 |
 
 ## 5. Compatibility
 
-- New: message kind 3, action `TRANSFER_BATCH`, governance action 10, key `ap/features`, setting `feature-notice-ms`.
-  The framework does not change.
+- New: message kind 3, action `TRANSFER_BATCH`, governance action 10, key `ap/features`, setting
+  `feature-governance.min-activation-lag`. The framework does not change.
 - Changed in place: the envelope's body limit for `TRANSFER_BATCH`, the actions a grant may list, and the settings
-  digest, which now covers `feature-notice-ms`.
+  digest, which now covers `feature-governance.min-activation-lag`.
 - Unchanged: the formats of `IntentEnvelopeV1`, `TRANSFER`, session grants and `ReceiptV1`, the vault scripts and every
   L1 format. Exits and proofs of balances do not change.
 - Members must not mix this release with an earlier one on one chain. As with other preview changes, chains are
@@ -387,8 +384,7 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
 - **T2** Authorization: each signature missing, extra, repeated, swapped, over other bytes, or by a former owner; an
   owner entry for a session payer and the reverse; a grant that is unknown, revoked, expired, of another account, or
   without `TRANSFER_BATCH`; a wrong network, chain, genesis or expiry; a batch envelope in kinds 0, 1 and 2, and another
-  action in kind
-  3. Each writes nothing and leaves the id usable.
+  action in kind 3. Each writes nothing and leaves the id usable.
 - **T3** Differential: a batch gives the balances and grant usage of its transfers run one by one, for random legs and
   mixed owner and session payers. Session limits are crossed by a single leg, by the sum of legs, and by a batch after
   single transfers in the same block.
@@ -398,12 +394,11 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
 - **T6** Leg budget: a block at the budget, one batch above it, and a smaller batch after a skipped one, in serial and
   parallel execution. Messages at the boundary whose envelope does not decode, or whose signatures are
   invalid. A skipped batch is resubmitted and succeeds, also on a protected topic with a fresh proof.
-- **T7** Activation: every refusal, a postponement inside the notice period, two decisions in one block, and an unknown
-  feature, with golden bytes for each decision record. Blocks just before, at and after the date, several blocks with
-  one timestamp, and a decision in the block that fixes the height. Two builds, one knowing a test feature and one not,
-  have equal roots through that block, live and on replay.
-- **T8** At `active_from` the older build commits and votes for nothing, live and after a restart, and logs the feature.
-  The other members go on. After its upgrade it catches up to equal roots. A membership change before the date is
+- **T7** Activation: every refusal, a postponement inside the minimum lag, two decisions in one block, and an unknown
+  feature, with golden bytes for each decision record. Two builds, one knowing a test feature and one not, have equal
+  roots up to the height, live and on replay.
+- **T8** At the height the older build commits and votes for nothing, live and after a restart, and logs the feature.
+  The other members go on. After its upgrade it catches up to equal roots. A membership change before the height is
   included.
 - **T9** A two-browser swap with CIP-30 wallets, and a payout signed by a session key, including expiry, a refused leg,
   and a batch that was skipped and then accepted.
@@ -422,19 +417,17 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
   before the expiry.
 - **Stolen session key.** It can now pay many recipients at once or agree to a bad swap. The grant's cumulative limit,
   recipients and expiry bound the loss, and the owner must opt in.
-- **Urgent rule fixes.** They also wait for the notice period. Members can stop the chain meanwhile, and a chain that
-  needs faster fixes chooses a shorter notice at genesis.
-- **Activation without enough upgraded nodes.** The chain halts at `active_from` rather than diverging. Finality resumes
+- **Activation without enough upgraded nodes.** The chain halts at the height rather than diverging. Finality resumes
   once a threshold has upgraded. The doctor shows it in advance.
 
 ## 9. Maintainer decisions
 
-| ID | Question | State |
+| ID | Question | Decision (2026-12-25) |
 |---|---|---|
-| Q1 | Caps per batch? | Decided 2026-12-25: 64 legs. 16 payers is proposed, to confirm |
-| Q2 | Leg budget per block? | Decided: 5,000, unless T11 shows it is too slow |
-| Q3 | Notice before a feature? | Decided: a rule of the payments ledger only. Time instead of blocks, and the 5-day default, are proposed, to confirm |
-| Q4 | Session keys in the first version? | Decided: yes |
+| Q1 | Caps per batch? | 64 legs and 16 payers |
+| Q2 | Leg budget per block? | 5,000, unless T11 shows it is too slow |
+| Q3 | Notice before a feature? | Aligned with composite profiles: at least 20 blocks by default, a setting of the payments ledger |
+| Q4 | Session keys in the first version? | Yes |
 
 ## 10. Revision history
 
@@ -448,7 +441,9 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
   leg count, the retry rule and the general bound; D7 decides commands against the staged list and moves the
   unknown-feature check to the submission tools, so any member can approve a postponement; D4's client default suits
   short TTLs; D10 covers a skipped and later accepted batch; T10 allows a composite's binding receipt.
-- **r4** (2026-12-25, records the maintainer's answers after both reviews approved r3, 3c812d832): D1 and D2 raise the
-  caps, carry the envelope once and let each payer sign with a wallet or a session key; D3 applies the grant's limits to
-  each leg; D6 counts the legs of the one envelope; D7 replaces the height in the command by a date and the setting
-  `feature-notice-ms`, fixes the height on the chain, and adds `TOO_FAR`.
+- **r4** (2026-12-25, after both reviews approved r3, 3c812d832): D1 and D2 raise the caps, carry the envelope once and
+  let each payer sign with a wallet or a session key; D3 applies the grant's limits to each leg; D6 counts the legs of
+  the one envelope; D7 activated a feature by date (withdrawn in r5).
+- **r5** (2026-12-25, records the maintainer's decisions): D7 is again by height, now in the order of composite
+  profiles (upgrade, approve, activate), with the setting `feature-governance.min-activation-lag`, default 20;
+  postponements need no lag, and `TOO_FAR` is added. No question is open.
