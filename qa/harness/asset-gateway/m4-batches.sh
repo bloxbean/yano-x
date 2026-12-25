@@ -63,7 +63,8 @@ check "every batch is decided and accepted once with C down" \
   $(echo "$FILL" | jq -e ".undecided == 0 and .outcomes == {\"ACCEPTED \": $BATCHES}" >/dev/null; echo $?)
 # The fullest block carries more batches than it decided: it skipped the others, and they were accepted later.
 FULL=$(echo "$FILL" | jq -r '.batchesPerHeight | to_entries | max_by(.value) | .key')
-CARRIED=$(curl -s "http://localhost:$HTTP_A/api/v1/app-chain/blocks/$FULL" | jq '.messages | length')
+CARRIED=$(curl -s "http://localhost:$HTTP_A/api/v1/app-chain/blocks/$FULL" \
+  | jq '[.messages[] | select(.topic == "asset-payments.intents")] | length')
 check "block $FULL carried $CARRIED batches and skipped some, which were accepted later as the same bytes" \
   $(echo "$FILL" | jq -e --argjson n "${CARRIED:-0}" '([.batchesPerHeight[]] | max) < $n' >/dev/null; echo $?)
 check "no block carries more than 5,000 batch legs" \
