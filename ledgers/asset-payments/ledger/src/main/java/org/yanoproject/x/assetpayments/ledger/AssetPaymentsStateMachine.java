@@ -7,6 +7,7 @@ import org.yanoproject.x.assetpayments.contracts.ControlRecords;
 import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
 import org.yanoproject.x.assetpayments.contracts.KycAttestationV1;
 import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
+import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
@@ -77,6 +78,8 @@ import org.yanoproject.x.framework.api.appchain.transition.TransitionDecision;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionPlan;
 import org.yanoproject.x.walletauth.CardanoCredential;
+import org.yanoproject.x.walletauth.BatchPayer;
+import org.yanoproject.x.walletauth.BatchSignature;
 import org.yanoproject.x.walletauth.CoseSign1Verifier;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.SessionGrantV1;
@@ -294,10 +297,14 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         return Optional.of(componentKernel);
     }
 
-    /** The user actions this chain executes: ADR-065's two only with an open vault, so I55 keeps every other chain. */
+    /**
+     * The user actions this chain executes: ADR-065's two only with an open vault, so I55 keeps every other chain, and
+     * {@code TRANSFER_BATCH} only on a standalone ledger (ADR-078 D9).
+     */
     boolean supported(String action) {
-        return AssetPaymentsContract.ACTIONS.contains(action) || (settings.openVault().isPresent()
-                && AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action));
+        return AssetPaymentsContract.ACTIONS.contains(action)
+                || (settings.componentId().isEmpty() && AssetPaymentsContract.TRANSFER_BATCH.equals(action))
+                || (settings.openVault().isPresent() && AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action));
     }
 
     /** The ~l1 topics of the observers this ledger reads beside deposits, wiring and payouts (ADR-065). */
@@ -406,21 +413,42 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return AdmissionResult.reject("asset-payments accepts only topic " + AssetPaymentsContract.INTENT_TOPIC);
         }
         try {
-            IntentEnvelopeV1 envelope = switch (PaymentsMessageV1.decode(message.getBody())) {
+            PaymentsMessageV1 decoded = PaymentsMessageV1.decode(message.getBody());
+            IntentEnvelopeV1 envelope = switch (decoded) {
                 case PaymentsMessageV1.Owner owner ->
                         IntentEnvelopeV1.decode(CoseSign1Verifier.verify(owner.coseSign1(), owner.coseKey()).payload());
                 case PaymentsMessageV1.Session session -> IntentEnvelopeV1.decode(session.envelope());
                 case PaymentsMessageV1.Rotation rotation -> IntentEnvelopeV1.decode(
                         CoseSign1Verifier.verify(rotation.currentSign1(), rotation.currentKey()).payload());
+                case PaymentsMessageV1.Batch batch -> verifiedOwnerEntries(batch);
             };
             if (!envelope.domain().equals(settings.intentDomain())) return AdmissionResult.reject("WRONG_DOMAIN");
             if (!supported(envelope.action())) {
                 return AdmissionResult.reject("UNSUPPORTED_ACTION");
             }
-            return AdmissionResult.accept();
+            // ADR-078 D2: a batch travels only in its own message kind, and that kind carries nothing else.
+            return AssetPaymentsContract.TRANSFER_BATCH.equals(envelope.action())
+                    == decoded instanceof PaymentsMessageV1.Batch
+                    ? AdmissionResult.accept() : AdmissionResult.reject("INVALID_INTENT");
         } catch (RuntimeException invalid) {
             return AdmissionResult.reject("INVALID_INTENT");
         }
+    }
+
+    /** A batch's envelope, once its entries match its payers and its owner entries verify, without reading state. */
+    private static IntentEnvelopeV1 verifiedOwnerEntries(PaymentsMessageV1.Batch batch) {
+        IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(batch.envelope());
+        if (!WalletAuthorizer.entriesMatch(PaymentsBodies.TransferBatch.decode(envelope.body()).payers(),
+                batch.signatures())) {
+            throw new IllegalArgumentException("the signatures do not match the payers");
+        }
+        for (BatchSignature signature : batch.signatures()) {
+            if (signature instanceof BatchSignature.Owner owner) {
+                CoseSign1Verifier.verifyDetached(owner.protectedHeader(), owner.publicKey(), owner.signature(),
+                        batch.envelope());
+            }
+        }
+        return envelope;
     }
 
     /**
@@ -582,18 +610,20 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         // tasks' keys: a read-ahead here would only hold the pool's workers the executor needs.
         Optional<ParallelExecutor> executor = AssetPaymentsParallelDriver.executor(context,
                 settings.componentId().isEmpty());
+        // ADR-078 D6: the batches past the block's leg budget are chosen before any signature is checked.
+        BatchLegBudget budget = settings.componentId().isEmpty() ? BatchLegBudget.of(messages) : BatchLegBudget.NONE;
         if (settings.componentId().isEmpty() && context.prefetchAvailable() && executor.isEmpty()) {
-            context.prefetch(predictedKeys(state, messages));
+            context.prefetch(predictedKeys(state, messages, budget));
         }
         // ADR-066 D8: only a composite component with a subscribing binding ever receives a subscription.
         AfterCommitEvents.Subscription after = context.afterCommitSubscription().orElse(null);
         // ADR-059 D13 §1: the block's wallet signatures are verified in parallel first; the loop still decides each
         // message in order, with the same outcome (WalletSignatureBatch).
-        walletSignatures(state, messages, block.timestamp()).verifyThenRun(() -> {
+        walletSignatures(state, messages, budget, block.timestamp()).verifyThenRun(() -> {
             if (executor.isPresent()) {
-                parallel.applyMessages(context, executor.get(), writer, state, block, messages, after, window);
+                parallel.applyMessages(context, executor.get(), writer, state, block, messages, budget, after, window);
             } else {
-                applyMessages(context, state, block, messages, after, window);
+                applyMessages(context, state, block, messages, budget, after, window);
             }
         });
         if (window != null) {
@@ -604,10 +634,10 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     private void applyMessages(AppBlockExecutionContext context, AssetAccounts.Store state, AppBlock block,
-                               List<AppMessage> messages, AfterCommitEvents.Subscription after,
-                               ReplayWindow.BlockWork window) {
+                               List<AppMessage> messages, BatchLegBudget budget,
+                               AfterCommitEvents.Subscription after, ReplayWindow.BlockWork window) {
         for (int visible = 0; visible < messages.size(); visible++) {
-            applyMessage(context, state, block, messages, visible, after, window);
+            applyMessage(context, state, block, messages, budget, visible, after, window);
         }
     }
 
@@ -616,8 +646,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * intents' window: present for a standalone ledger, which takes intents here, and null for a component.
      */
     void applyMessage(AppBlockExecutionContext context, AssetAccounts.Store state, AppBlock block,
-                      List<AppMessage> messages, int visible, AfterCommitEvents.Subscription after,
-                      ReplayWindow.BlockWork window) {
+                      List<AppMessage> messages, BatchLegBudget budget, int visible,
+                      AfterCommitEvents.Subscription after, ReplayWindow.BlockWork window) {
         AppMessage message = messages.get(visible);
         String topic = message.getTopic();
         Emit emit = after == null ? null : new Emit(after, new AfterCommitEvents.Origin(message.getSender(),
@@ -645,7 +675,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     .ifPresent(observation -> recordGateFact(state, topic, observation, block));
         } else if (AssetPaymentsContract.INTENT_TOPIC.equals(topic) && settings.componentId().isEmpty()) {
             // Codex N5: a composite component takes intents only through its ingress and the kernel.
-            processIntent(state, message, context.originalMessageIndex(visible), block, context.outcomes(), window);
+            if (budget.skips(visible)) {
+                mergeIntent(OVER_LEG_BUDGET, state, block.height(), context.outcomes(), window);
+            } else {
+                processIntent(state, message, context.originalMessageIndex(visible), block, context.outcomes(), window);
+            }
         } else if (PaymentsGovernanceV1.TOPIC.equals(topic)) {
             processGovernance(state, message, block);
         } else if (IssuerCommandV1.TOPIC.equals(topic)) {
@@ -673,7 +707,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * intents. Each asset's vault is resolved once, against the state after the prologue. Reads only; a store failure
      * here only shortens the list.
      */
-    private List<byte[]> predictedKeys(AssetAccounts.Store state, List<AppMessage> messages) {
+    private List<byte[]> predictedKeys(AssetAccounts.Store state, List<AppMessage> messages, BatchLegBudget budget) {
         Map<AssetId, Optional<Hash32>> vaults = new HashMap<>();
         Function<AssetId, Optional<Hash32>> resolve = asset -> vaults.computeIfAbsent(asset, unresolved -> {
             try {
@@ -687,8 +721,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         Consumer<byte[]> add = key -> {
             if (seen.add(ByteBuffer.wrap(key))) keys.add(key);
         };
-        for (AppMessage message : messages) {
-            if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) continue;
+        for (int visible = 0; visible < messages.size(); visible++) {
+            AppMessage message = messages.get(visible);
+            if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic()) || budget.skips(visible)) continue;
             if (keys.isEmpty()) {
                 add.accept(AssetPaymentsContract.exitModeKey());
                 add.accept(intents.window().metaKey());
@@ -710,15 +745,17 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * component takes through its ingress.
      */
     private WalletSignatureBatch walletSignatures(AssetAccounts.Store state, List<AppMessage> messages,
-                                                  long blockTimeMs) {
+                                                  BatchLegBudget budget, long blockTimeMs) {
         WalletSignatureBatch batch = new WalletSignatureBatch();
+        // ADR-078: a batch has at most one signature per leg, so the legs bound what the batches add.
         if (settings.componentId().isPresent() || messages.stream().filter(message ->
-                AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())).count()
+                AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())).count() + budget.legs()
                 < WalletSignatureBatch.PARALLEL_THRESHOLD) {
             return batch; // checked by the ordered rules alone, without reading anything twice
         }
-        for (AppMessage message : messages) {
-            if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) continue;
+        for (int visible = 0; visible < messages.size(); visible++) {
+            AppMessage message = messages.get(visible);
+            if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic()) || budget.skips(visible)) continue;
             try {
                 switch (PaymentsMessageV1.decode(message.getBody())) {
                     case PaymentsMessageV1.Owner owner -> batch.addCose(owner.coseSign1(), owner.coseKey());
@@ -736,12 +773,36 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                                             grant.sessionKey()));
                         }
                     }
+                    case PaymentsMessageV1.Batch signed -> addSignatures(batch, signed, state, blockTimeMs);
                 }
             } catch (RuntimeException undecidedHere) {
                 // The ordered rules decide this message, exactly as without the batch.
             }
         }
         return batch;
+    }
+
+    /** A batch's entries, when the ordered rules would reach its signatures (ADR-078 D6); otherwise none. */
+    private void addSignatures(WalletSignatureBatch into, PaymentsMessageV1.Batch signed, AssetAccounts.Store state,
+                               long blockTimeMs) {
+        byte[] bytes = signed.envelope();
+        IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(bytes);
+        List<BatchPayer> payers = AssetPaymentsContract.TRANSFER_BATCH.equals(envelope.action())
+                ? PaymentsBodies.TransferBatch.decode(envelope.body()).payers() : List.of();
+        if (!envelope.domain().equals(settings.intentDomain()) || blockTimeMs > envelope.notAfterMs()
+                || !WalletAuthorizer.entriesMatch(payers, signed.signatures())) {
+            return;
+        }
+        for (int i = 0; i < payers.size(); i++) {
+            switch (signed.signatures().get(i)) {
+                case BatchSignature.Owner owner -> into.addDetached(owner, bytes);
+                case BatchSignature.Session session -> {
+                    Hash32 grantId = ((IntentEnvelopeV1.Session) payers.get(i).authorizer()).grantId();
+                    state.get(AssetPaymentsContract.grantKey(grantId)).map(SessionGrantV1::decode)
+                            .ifPresent(grant -> into.addSession(bytes, session.signature(), grant.sessionKey()));
+                }
+            }
+        }
     }
 
     @Override
@@ -1546,6 +1607,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         mergeIntent(decideIntent(state, message, originalIndex, block), state, block.height(), outcomes, window);
     }
 
+    /** ADR-078 D6: a batch past the block's leg budget: nothing is written, and its id stays usable. */
+    static final IntentDecision OVER_LEG_BUDGET = new IntentDecision.Counted("intents.skippedOverLegBudget");
+
     /**
      * ADR-067 D13: one intent's decision, which its merge carries out: what to count, what to drop, or the writes,
      * the replay-window entry and the receipts to record. Making it reads only, writes nothing and counts nothing.
@@ -1620,7 +1684,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             }
             WalletAuthorizer.Authorized authorized = decided.authorized().orElseThrow();
             String counter = decided.disposition() == AssetPaymentsKernel.Disposition.ACCEPTED
-                    ? "intents.accepted." + authorized.envelope().action() : "intents.rejected." + decided.code();
+                    ? "intents.accepted." + authorized.envelope().action()
+                    // ADR-078 D5: a batch's reason names the refused leg; the counter keeps the reason alone.
+                    : "intents.rejected." + decided.code().replaceFirst("#.*", "");
             return new IntentDecision.Recorded(writes, authorized.intentId(), authorized.envelope().notAfterMs(),
                     receipts, counter);
         } catch (StagedStore.StoreFailure failure) {

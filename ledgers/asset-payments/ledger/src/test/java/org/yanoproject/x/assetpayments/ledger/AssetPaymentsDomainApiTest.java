@@ -718,6 +718,97 @@ class AssetPaymentsDomainApiTest {
                         "signatureHex", HEX.formatHex(WalletEd25519.sign(pay.encode(), filled(32, 0x78)))), 422);
     }
 
+    /** ADR-078 D10: a batch is encoded, then signed payer by payer; the last signature makes it submittable. */
+    @Test
+    void aBatchIsPreparedOnePayerAtATime() throws Exception {
+        long now = System.currentTimeMillis();
+        long notAfter = now + 120_000;
+        byte[] sessionKey = com.bloxbean.cardano.client.crypto.KeyGenUtil.getPublicKeyFromPrivateKey(SESSION_SEED);
+        ledger.withoutReference();
+        IntentEnvelopeV1 grant = new IntentEnvelopeV1(INTENT_DOMAIN, WalletAuthorizer.AUTHORIZE_SESSION,
+                bob.accountId(), new IntentEnvelopeV1.Owner(), filled(16, 0xb2), notAfter,
+                new PaymentsBodies.AuthorizeSession(sessionKey, List.of(AssetPaymentsContract.TRANSFER_BATCH),
+                        List.of(new SessionGrantV1.Limit(ADA_VAULT, BigInteger.TEN, BigInteger.TEN)), List.of(),
+                        notAfter - 60_000).encode());
+        IntentEnvelopeV1 alices = new IntentEnvelopeV1(INTENT_DOMAIN, WalletAuthorizer.REGISTER_ACCOUNT,
+                alice.accountId(), new IntentEnvelopeV1.Owner(), filled(16, 0xb0), notAfter,
+                PaymentsBodies.REGISTER_ACCOUNT);
+        IntentEnvelopeV1 bobs = new IntentEnvelopeV1(INTENT_DOMAIN, WalletAuthorizer.REGISTER_ACCOUNT,
+                bob.accountId(), new IntentEnvelopeV1.Owner(), filled(16, 0xb1), notAfter,
+                PaymentsBodies.REGISTER_ACCOUNT);
+        ledger.block(now, intent(owner(alice, alices)), intent(owner(bob, bobs)), intent(owner(bob, grant)));
+        JsonNode info = get(AssetPaymentsDomainApi.INFO, "info", Map.of());
+        assertThat(info.path("actions").toString()).contains("\"TRANSFER_BATCH\"");
+        assertThat(info.path("sessionActions").toString()).isEqualTo("[\"TRANSFER\",\"TRANSFER_BATCH\"]");
+
+        Map<String, Object> ada = Map.of("policyId", "", "assetName", "");
+        Map<String, Object> body = Map.of("payers", List.of(
+                        Map.of("accountId", HEX.formatHex(alice.accountId())),
+                        Map.of("accountId", HEX.formatHex(bob.accountId()), "authorizer",
+                                Map.of("kind", "SESSION", "grantId", intentId(grant).hex()))),
+                "legs", List.of(
+                        Map.of("payer", 0, "asset", ada, "toAccount", HEX.formatHex(bob.accountId()), "amount", "5"),
+                        Map.of("payer", 1, "asset", ada, "toAccount", HEX.formatHex(alice.accountId()),
+                                "amount", "3")));
+        Map<String, Object> request = new LinkedHashMap<>(Map.of("action", AssetPaymentsContract.TRANSFER_BATCH,
+                "nonce", "c0".repeat(16), "notAfterMs", notAfter, "body", body));
+        JsonNode encoded = call(AssetPaymentsDomainApi.INTENT_ENCODE, DomainHttpMethod.POST, "intents/encode",
+                Map.of(), Map.of(), request, 200);
+        byte[] envelope = HEX.parseHex(encoded.path("envelopeHex").asText());
+        assertThat(encoded.path("payers").path(1).path("authorizer").path("grantId").asText())
+                .isEqualTo(intentId(grant).hex());
+        assertThat(IntentEnvelopeV1.decode(envelope).accountId()).isEqualTo(alice.accountId());
+        request.put("accountId", HEX.formatHex(alice.accountId())); // named by the body only
+        call(AssetPaymentsDomainApi.INTENT_ENCODE, DomainHttpMethod.POST, "intents/encode", Map.of(), Map.of(),
+                request, 400);
+
+        List<Object> signatures = new java.util.ArrayList<>(java.util.Arrays.asList(null, null));
+        JsonNode none = batchMessage(envelope, signatures, 200);
+        assertThat(none.path("complete").asBoolean()).isFalse();
+        assertThat(none.has("submitBody")).isFalse();
+        assertThat(none.path("validUntilMs").asLong()).isEqualTo(notAfter);
+        // Bob's session signs first; the grant's earlier expiry becomes the batch's.
+        signatures.set(1, Map.of("kind", "SESSION", "signatureHex",
+                HEX.formatHex(WalletEd25519.sign(envelope, SESSION_SEED))));
+        JsonNode half = batchMessage(envelope, signatures, 200);
+        assertThat(half.path("payers").path(0).path("signed").asBoolean()).isFalse();
+        assertThat(half.path("payers").path(1).path("signed").asBoolean()).isTrue();
+        assertThat(half.path("validUntilMs").asLong()).isEqualTo(notAfter - 60_000);
+        assertThat(half.path("complete").asBoolean()).isFalse();
+        // Alice's CIP-30 result completes it; a result over other bytes, or by bob, does not.
+        byte[][] wrongBytes = alice.signData(alices.encode());
+        byte[][] wrongWallet = bob.signData(envelope);
+        for (byte[][] wrong : List.of(wrongBytes, wrongWallet)) {
+            signatures.set(0, Map.of("kind", "OWNER", "coseSign1Hex", HEX.formatHex(wrong[0]),
+                    "coseKeyHex", HEX.formatHex(wrong[1])));
+            assertThat(batchMessage(envelope, signatures, 422).path("message").asText()).startsWith("payer 0: ");
+        }
+        byte[][] cose = alice.signData(envelope);
+        signatures.set(0, Map.of("kind", "OWNER", "coseSign1Hex", HEX.formatHex(cose[0]),
+                "coseKeyHex", HEX.formatHex(cose[1])));
+        JsonNode complete = batchMessage(envelope, signatures, 200);
+        assertThat(complete.path("complete").asBoolean()).isTrue();
+        // The entries it returns are the compact ones, and prepare the same message again.
+        JsonNode again = batchMessage(envelope, List.of(complete.path("signatures").path(0),
+                complete.path("signatures").path(1)), 200);
+        assertThat(again.path("bodyHex").asText()).isEqualTo(complete.path("bodyHex").asText());
+        assertThat(PaymentsMessageV1.decode(HEX.parseHex(complete.path("bodyHex").asText())))
+                .isInstanceOf(PaymentsMessageV1.Batch.class);
+        batchMessage(envelope, List.of(signatures.get(0)), 400);
+
+        ledger.block(System.currentTimeMillis(), new PaymentsHarness.Message(AssetPaymentsContract.INTENT_TOPIC,
+                HEX.parseHex(complete.path("submitBody").path("bodyHex").asText())));
+        assertThat(ledger.receipt(GatewayIds.intentId(envelope)).orElseThrow().reason())
+                .isEqualTo("INSUFFICIENT_BALANCE#1"); // authenticated; nobody has funds here
+        assertThat(batchMessage(envelope, signatures, 409).path("error").asText()).isEqualTo("ALREADY_USED");
+    }
+
+    private JsonNode batchMessage(byte[] envelope, List<?> signatures, int status) throws Exception {
+        return call(AssetPaymentsDomainApi.INTENT_MESSAGE, DomainHttpMethod.POST, "intents/message", Map.of(),
+                Map.of(), Map.of("kind", "BATCH", "envelopeHex", HEX.formatHex(envelope), "signatures", signatures),
+                status);
+    }
+
     @Test
     void addressesDeriveTheAccountTheWalletWillOwnAndBadInputIsA400() throws Exception {
         JsonNode derived = get(AssetPaymentsDomainApi.ADDRESS, "addresses/x",

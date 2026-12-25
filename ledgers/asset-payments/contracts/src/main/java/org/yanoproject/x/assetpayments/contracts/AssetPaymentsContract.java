@@ -2,6 +2,7 @@ package org.yanoproject.x.assetpayments.contracts;
 
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.framework.api.appchain.replay.ReplayWindow;
+import org.yanoproject.x.walletauth.WalletAuthorizer;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
@@ -98,6 +99,8 @@ public final class AssetPaymentsContract {
     public static final String INTENT_TOPIC = "asset-payments.intents";
 
     public static final String TRANSFER = "TRANSFER";
+    /** ADR-078: transfers between several accounts, all or none; only a standalone ledger executes it (D9). */
+    public static final String TRANSFER_BATCH = WalletAuthorizer.TRANSFER_BATCH;
     /** Owner only (D14): checks feasibility, reserves and writes the claim (D7). */
     public static final String REQUEST_WITHDRAWAL = "REQUEST_WITHDRAWAL";
     /** ADR-065 D8: owner only; credits a held open-vault deposit once its lane is creditable. */
@@ -109,8 +112,10 @@ public final class AssetPaymentsContract {
     /** The user actions this ledger executes; governed commands ride {@link PaymentsGovernanceV1#TOPIC} instead. */
     public static final Set<String> ACTIONS = Set.of("REGISTER_ACCOUNT", "AUTHORIZE_SESSION",
             "REVOKE_SESSION", "ROTATE_OWNER", TRANSFER, REQUEST_WITHDRAWAL);
-    /** The only action a session grant may carry: a session never withdraws (I11). */
-    public static final Set<String> SESSION_ACTIONS = Set.of(TRANSFER);
+    /** The only actions a session grant may carry: a session never withdraws (I11). */
+    public static final Set<String> SESSION_ACTIONS = Set.of(TRANSFER, TRANSFER_BATCH);
+    /** ADR-078 D6: the most batch legs a block executes; a batch past it is skipped and stays usable. */
+    public static final int MAX_BATCH_LEGS_PER_BLOCK = 5_000;
 
     public static final int MAX_VAULTS = org.yanoproject.x.assets.contracts.ShardBootstrapObservationV1
             .MAX_DEDICATED_VAULTS;

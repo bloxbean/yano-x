@@ -372,7 +372,7 @@ final class PaymentsHarness {
      * turns it off), every block runs on it too, from the same pre-state, and must produce the same state, effects,
      * failure, admission answers and diagnostics as the machine under test.
      */
-    final AppStateMachine reference;
+    private AppStateMachine reference;
     private final TreeMap<String, byte[]> referenceState = new TreeMap<>();
     private final List<Map.Entry<EffectId, EffectIntent>> referenceEmitted = new ArrayList<>();
     private final AppEffectEmitter referenceEffects;
@@ -395,6 +395,12 @@ final class PaymentsHarness {
             target.onEffectResult(view, result, state, emitter);
             target.apply(view, state, emitter);
         }));
+    }
+
+    /** For blocks with what the frozen reference predates (ADR-078): they run on the machine alone. */
+    PaymentsHarness withoutReference() {
+        reference = null;
+        return this;
     }
 
     private interface Step {

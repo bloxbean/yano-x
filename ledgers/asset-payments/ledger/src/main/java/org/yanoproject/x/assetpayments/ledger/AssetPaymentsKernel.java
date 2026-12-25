@@ -130,6 +130,8 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
     @Override
     public AdmissionResult admit(PaymentsMessageV1 command) {
         if (!componentMode) return AdmissionResult.accept();
+        // ADR-078 D9: admission rules see one amount, asset and recipient per intent, so a component takes no batch.
+        if (command instanceof PaymentsMessageV1.Batch) return AdmissionResult.reject("UNSUPPORTED_ACTION");
         return unverifiedAmount(command).filter(amount -> amount.compareTo(MAX_INT64) > 0).isPresent()
                 ? AdmissionResult.reject(AMOUNT_UNREPRESENTABLE) : AdmissionResult.accept();
     }
@@ -149,6 +151,7 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
             case PaymentsMessageV1.Owner owner -> CoseSign1Verifier.unverifiedPayload(owner.coseSign1());
             case PaymentsMessageV1.Session session -> session.envelope();
             case PaymentsMessageV1.Rotation rotation -> CoseSign1Verifier.unverifiedPayload(rotation.currentSign1());
+            case PaymentsMessageV1.Batch batch -> batch.envelope();
         };
     }
 
@@ -408,6 +411,9 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
 
     WalletAuthorizer.Authorized authorize(PaymentsMessageV1 message, AssetAccounts.Store state,
                                                   long blockTimeMs, boolean checkClock) {
+        if (componentMode && message instanceof PaymentsMessageV1.Batch) {
+            throw new WalletAuthException("a composite component takes no batch"); // ADR-078 D9
+        }
         WalletAuthorizer.OwnerLookup owners = accountId -> account(state, accountId).map(record ->
                 new CardanoCredential(CardanoCredential.Kind.values()[record.credentialKind()], record.keyHash(),
                         settings.addressNetworkId()));
@@ -421,6 +427,9 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
                     auth.authorizeSession(session.envelope(), session.signature(), grants, time);
             case PaymentsMessageV1.Rotation rotation -> auth.authorizeRotation(rotation.currentSign1(),
                     rotation.currentKey(), rotation.newSign1(), rotation.newKey(), owners, time);
+            case PaymentsMessageV1.Batch batch -> auth.authorizeBatch(batch.envelope(),
+                    PaymentsBodies.TransferBatch.decode(IntentEnvelopeV1.decode(batch.envelope()).body()).payers(),
+                    batch.signatures(), owners, grants, time);
         };
         if (!supported(authorized.envelope().action())) {
             throw new WalletAuthException("action is not supported by this ledger");
@@ -440,6 +449,7 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
             case WalletAuthorizer.REVOKE_SESSION -> revokeSession(state, accountId, envelope.body());
             case WalletAuthorizer.ROTATE_OWNER -> rotateOwner(state, authorized);
             case AssetPaymentsContract.TRANSFER -> transfer(state, authorized, blockTimeMs);
+            case AssetPaymentsContract.TRANSFER_BATCH -> transferBatch(state, authorized, blockTimeMs);
             case AssetPaymentsContract.REQUEST_WITHDRAWAL -> requestWithdrawal(state, authorized, height, blockTimeMs);
             case AssetPaymentsContract.CLAIM_DEPOSIT -> claimDeposit(state, authorized, height);
             case AssetPaymentsContract.RELEASE_DEPOSIT -> releaseDeposit(state, authorized, height);
@@ -559,13 +569,42 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         } catch (IllegalArgumentException invalid) {
             return Result.rejected("BAD_BODY");
         }
+        return pay(state, authorized.envelope().accountId(), body, authorized.grant(),
+                AssetPaymentsContract.TRANSFER, blockTimeMs);
+    }
+
+    /**
+     * ADR-078 D3: the legs in order over the batch's one write buffer, so each sees the earlier ones. The first refused
+     * leg refuses the batch, with that leg's asset and amount and its position from 1 in the reason (D5); the buffer
+     * is then dropped whole.
+     */
+    private Result transferBatch(StagedStore state, WalletAuthorizer.Authorized authorized, long blockTimeMs) {
+        // Authorization decoded the body: one that does not decode never authenticates (D2).
+        PaymentsBodies.TransferBatch batch = PaymentsBodies.TransferBatch.decode(authorized.envelope().body());
+        for (int i = 0; i < batch.legs().size(); i++) {
+            PaymentsBodies.TransferBatch.Leg leg = batch.legs().get(i);
+            Result paid = pay(state, batch.payers().get(leg.payer()).accountId(), leg.transfer(),
+                    authorized.payerGrants().get(leg.payer()), AssetPaymentsContract.TRANSFER_BATCH, blockTimeMs);
+            if (!paid.rejection().isEmpty()) {
+                return new Result(paid.rejection() + "#" + (i + 1), paid.asset(), paid.amount());
+            }
+        }
+        return Result.accepted();
+    }
+
+    /**
+     * One payment from {@code from}, under every rule of a transfer: the single rule set of {@code TRANSFER} and of
+     * each leg of a {@code TRANSFER_BATCH}. {@code session} is the grant of a session signature, checked for
+     * {@code action}; it is empty when the owner signed.
+     */
+    private Result pay(StagedStore state, byte[] from, PaymentsBodies.Transfer body, Optional<SessionGrantV1> session,
+                       String action, long blockTimeMs) {
         Optional<RegistryEntryV1> entry = resolve(state, body.asset());
         if (entry.isEmpty()) return Result.rejected("UNKNOWN_ASSET").about(body.asset(), body.amount());
         Hash32 vaultId = entry.get().vaultId();
         if (!entry.get().status().transfersEnabled()) {
             return Result.rejected("TRANSFERS_PAUSED").about(body.asset(), body.amount());
         }
-        byte[] from = authorized.envelope().accountId();
         byte[] to = body.toAccount();
         if (Arrays.equals(from, to)) return Result.rejected("SELF_TRANSFER").about(body.asset(), body.amount());
         Optional<AccountRecordV1> recipient = account(state, to);
@@ -573,12 +612,12 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         // ADR-066 D4, D5a, D6: an issuer pause, a hold or a freeze of either side refuses the transfer.
         String control = AssetControls.transferRefusal(state, vaultId, from, to, blockTimeMs);
         if (control != null) return Result.rejected(control).about(body.asset(), body.amount());
-        if (authorized.grant().isPresent()) {
-            SessionGrantV1 grant = authorized.grant().get();
+        if (session.isPresent()) {
+            SessionGrantV1 grant = session.get();
             byte[] usageKey = AssetPaymentsContract.usageKey(grant.grantId(), vaultId);
             BigInteger used = state.get(usageKey).map(PaymentsRecords::decodeAmount).orElse(BigInteger.ZERO);
             try {
-                grant.checkPayment(AssetPaymentsContract.TRANSFER, vaultId, body.amount(), used, to, blockTimeMs);
+                grant.checkPayment(action, vaultId, body.amount(), used, to, blockTimeMs);
             } catch (WalletAuthException limit) {
                 return Result.rejected("SESSION_LIMIT").about(body.asset(), body.amount());
             }
@@ -757,53 +796,73 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
      * ADR-067 D13: the keys {@code message} is predicted to read, from its unverified envelope: the sender's account
      * record and the intent's replay-window marker; for a session intent, the grant; and for a transfer, the
      * recipient's account record, the asset's registry entries, both exit leaves and the controls, holds and freezes
-     * of the resolved vault, and a session's usage key. {@code vaults} resolves an asset's vault against the base
-     * state. A prediction only steers read-ahead: nothing is verified, and a wrong or missing key changes no outcome.
-     * Empty when the message does not decode.
+     * of the resolved vault, and a session's usage key. For a batch (ADR-078), the same for each payer and leg.
+     * {@code vaults} resolves an asset's vault against the base state. A prediction only steers read-ahead: nothing is
+     * verified, and a wrong or missing key changes no outcome. Empty when the message does not decode.
      */
     List<byte[]> predictedKeys(PaymentsMessageV1 message, Function<AssetId, Optional<Hash32>> vaults) {
         List<byte[]> keys = new ArrayList<>(14);
         try {
             byte[] envelopeBytes = unverifiedEnvelope(message);
             IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(envelopeBytes);
-            byte[] from = envelope.accountId();
-            keys.add(AssetPaymentsContract.accountKey(from));
             keys.add(window.markerKey(GatewayIds.intentId(envelopeBytes).bytes()));
-            Optional<Hash32> grant = envelope.authorizer() instanceof IntentEnvelopeV1.Session session
-                    ? Optional.of(session.grantId()) : Optional.empty();
-            grant.ifPresent(id -> keys.add(AssetPaymentsContract.grantKey(id)));
-            if (!AssetPaymentsContract.TRANSFER.equals(envelope.action())) {
-                return keys;
+            switch (envelope.action()) {
+                case AssetPaymentsContract.TRANSFER -> {
+                    Optional<Hash32> grant = predictPayer(keys, envelope.accountId(), envelope.authorizer());
+                    predictPayment(keys, envelope.accountId(), PaymentsBodies.Transfer.decode(envelope.body()), grant,
+                            vaults);
+                }
+                case AssetPaymentsContract.TRANSFER_BATCH -> {
+                    PaymentsBodies.TransferBatch batch = PaymentsBodies.TransferBatch.decode(envelope.body());
+                    List<Optional<Hash32>> grants = batch.payers().stream()
+                            .map(payer -> predictPayer(keys, payer.accountId(), payer.authorizer())).toList();
+                    for (PaymentsBodies.TransferBatch.Leg leg : batch.legs()) {
+                        predictPayment(keys, batch.payers().get(leg.payer()).accountId(), leg.transfer(),
+                                grants.get(leg.payer()), vaults);
+                    }
+                }
+                default -> predictPayer(keys, envelope.accountId(), envelope.authorizer());
             }
-            PaymentsBodies.Transfer body = PaymentsBodies.Transfer.decode(envelope.body());
-            byte[] to = body.toAccount();
-            keys.add(AssetPaymentsContract.accountKey(to));
-            keys.add(AssetPaymentsContract.registryKey(GatewayIds.vaultId(settings.domainId(), body.asset(),
-                    GatewayIds.DEDICATED_ORDINAL)));
-            if (settings.openVault().isPresent() && !body.asset().isAda()) {
-                keys.add(AssetPaymentsContract.registryKey(GatewayIds.laneId(settings.domainId(), body.asset())));
-            }
-            Optional<Hash32> vault = vaults.apply(body.asset());
-            if (vault.isEmpty()) {
-                return keys;
-            }
-            Hash32 vaultId = vault.get();
-            AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, NO_STORE);
-            keys.add(accounts.exitLeafKey(vaultId, from));
-            keys.add(accounts.exitLeafKey(vaultId, to));
-            keys.add(AssetPaymentsContract.controlsKey(vaultId));
-            keys.add(AssetPaymentsContract.issuerPauseKey(vaultId));
-            keys.add(AssetPaymentsContract.accountHoldKey(from));
-            keys.add(AssetPaymentsContract.accountHoldKey(to));
-            keys.add(AssetPaymentsContract.frozenKey(vaultId, from));
-            keys.add(AssetPaymentsContract.frozenKey(vaultId, to));
-            grant.ifPresent(id -> keys.add(AssetPaymentsContract.usageKey(id, vaultId)));
         } catch (RuntimeException | StackOverflowError undecodable) {
             // Predicted no further: the ordered rules decide the message as always. The prediction runs only on a
             // node that reads ahead, so even a decoder's stack overflow on a hostile body stays a prediction failure
             // here; the ordered rules then meet the same body on every node alike.
         }
         return keys;
+    }
+
+    /** The payer's account record and, for a session, its grant record; returns the grant's id. */
+    private static Optional<Hash32> predictPayer(List<byte[]> keys, byte[] from,
+                                                 IntentEnvelopeV1.Authorizer authorizer) {
+        keys.add(AssetPaymentsContract.accountKey(from));
+        if (!(authorizer instanceof IntentEnvelopeV1.Session session)) return Optional.empty();
+        keys.add(AssetPaymentsContract.grantKey(session.grantId()));
+        return Optional.of(session.grantId());
+    }
+
+    /** The keys {@link #pay} reads beside the payer's own ({@link #predictPayer}). */
+    private void predictPayment(List<byte[]> keys, byte[] from, PaymentsBodies.Transfer body, Optional<Hash32> grant,
+                                Function<AssetId, Optional<Hash32>> vaults) {
+        byte[] to = body.toAccount();
+        keys.add(AssetPaymentsContract.accountKey(to));
+        keys.add(AssetPaymentsContract.registryKey(GatewayIds.vaultId(settings.domainId(), body.asset(),
+                GatewayIds.DEDICATED_ORDINAL)));
+        if (settings.openVault().isPresent() && !body.asset().isAda()) {
+            keys.add(AssetPaymentsContract.registryKey(GatewayIds.laneId(settings.domainId(), body.asset())));
+        }
+        Optional<Hash32> vault = vaults.apply(body.asset());
+        if (vault.isEmpty()) return;
+        Hash32 vaultId = vault.get();
+        AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, NO_STORE);
+        keys.add(accounts.exitLeafKey(vaultId, from));
+        keys.add(accounts.exitLeafKey(vaultId, to));
+        keys.add(AssetPaymentsContract.controlsKey(vaultId));
+        keys.add(AssetPaymentsContract.issuerPauseKey(vaultId));
+        keys.add(AssetPaymentsContract.accountHoldKey(from));
+        keys.add(AssetPaymentsContract.accountHoldKey(to));
+        keys.add(AssetPaymentsContract.frozenKey(vaultId, from));
+        keys.add(AssetPaymentsContract.frozenKey(vaultId, to));
+        grant.ifPresent(id -> keys.add(AssetPaymentsContract.usageKey(id, vaultId)));
     }
 
     /** ADR-065 D2: the vault an asset resolves to in {@code state}, as a transfer resolves it. */
