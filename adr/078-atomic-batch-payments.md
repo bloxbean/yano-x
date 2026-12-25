@@ -134,8 +134,8 @@ As for a transfer, an authenticated batch that a business rule refuses is used u
 
 ### D6. A block executes at most 5,000 batch legs *(replaced in r2)*
 
-`block.max-messages` (default 5,000) bounds the work of a block, but it counts messages. With 16 legs, the smallest
-batch is 1,365 bytes, so a 4 MiB block could hold about 3,000 batches, or **49,000 transfers**. (Computed from the
+`block.max-messages` (default 5,000) bounds the work of a block, but it counts messages. A compact 16-leg
+batch is about 1.36 KB, so a 4 MiB block could hold about 3,000 batches, or **49,000 transfers**. (Computed from the
 encodings, before the per-message envelope.)
 
 The ledger therefore has a budget of **5,000 batch legs per block**, a constant:
