@@ -3,6 +3,7 @@ package org.yanoproject.x.assetpayments.ledger;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.framework.api.appchain.AppQueryException;
+import org.yanoproject.x.framework.api.appchain.AppQueryResult;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApi;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiAccess;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiContext;
@@ -19,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * The members' operator route for the ledger's governed commands (ADR-059 D14 {@code ASSET_*}, D8a and D15
@@ -31,11 +33,15 @@ import java.util.Set;
  * <ul>
  *   <li>{@code GET chains/{chain_id}/payments-governance} ({@code READ}): the committed governance sequence, the open
  *       proposals with their exact command bytes (so another member can approve one by posting the same bytes) and
- *       the {@code PAUSE} / {@code RESUME} commands for the current sequence, as JSON.</li>
- *   <li>{@code POST chains/{chain_id}/payments-governance/commands[?dry-run=true]} ({@code PRIVILEGED}): the body is
+ *       the {@code PAUSE} / {@code RESUME} commands for the current sequence, as JSON; and the ledger's features
+ *       (ADR-078 D7): the ids this node's build knows, the recorded heights and the least activation lag.</li>
+ *   <li>{@code POST chains/{chain_id}/payments-governance/commands[?dry-run=true][&accept-unknown-feature=true]}
+ *       ({@code PRIVILEGED}): the body is
  *       one {@link PaymentsGovernanceV1.Command} in its CBOR encoding. It is decoded here, checked by the ledger's
  *       privileged admission ({@code validatePrivilegedSystemSubmission}), and submitted, or with {@code dry-run} only
- *       checked.</li>
+ *       checked. A {@code FEATURE_ACTIVATE} of a feature this node's build does not know is refused
+ *       {@code UNKNOWN_FEATURE} unless the operator confirms it with {@code accept-unknown-feature}: this node would
+ *       stop at the feature's height.</li>
  * </ul>
  *
  * <p>The routes live under their own {@code payments-governance} path and route ids, so they combine with the
@@ -48,6 +54,9 @@ final class PaymentsGovernanceDomainApi implements DomainApi {
     static final List<DomainApiRoute> ROUTES = List.of(
             new DomainApiRoute(STATUS, DomainHttpMethod.GET, BASE, DomainApiAccess.READ),
             new DomainApiRoute(COMMAND, DomainHttpMethod.POST, BASE + "/commands", DomainApiAccess.PRIVILEGED));
+
+    /** ADR-078 D7: the operator's confirmation of a feature this node's build does not know. */
+    static final String ACCEPT_UNKNOWN_FEATURE = "accept-unknown-feature";
 
     private final DomainApiContext context;
 
@@ -78,8 +87,12 @@ final class PaymentsGovernanceDomainApi implements DomainApi {
     private DomainApiResponse status(DomainApiRequest request, String chainId) {
         if (request.method() != DomainHttpMethod.GET || !request.queryParameters().isEmpty()) throw invalid();
         PaymentsGovernanceV1.Status status;
+        AppQueryResult featuresResult;
+        LedgerFeatures.View features;
         try {
-            status = PaymentsGovernanceV1.Status.decode(statusQuery(chainId));
+            status = PaymentsGovernanceV1.Status.decode(query(chainId, PaymentsGovernanceV1.STATUS_QUERY).payload());
+            featuresResult = query(chainId, LedgerFeatures.QUERY);
+            features = LedgerFeatures.View.decode(featuresResult.payload());
         } catch (AppQueryException unavailable) {
             if (unavailable.code() == AppQueryException.Code.UNSUPPORTED) {
                 return json(404, "{\"error\":\"capability-unavailable\"}");
@@ -112,37 +125,52 @@ final class PaymentsGovernanceDomainApi implements DomainApi {
                 .append("\",\"resumeCommandHex\":\"")
                 .append(hex.formatHex(new PaymentsGovernanceV1.Command(status.sequence(),
                         new PaymentsGovernanceV1.Resume()).encode()))
-                .append("\"}");
+                .append("\",\"height\":").append(featuresResult.committedHeight())
+                .append(",\"features\":{\"minActivationLag\":").append(features.minActivationLag())
+                .append(",\"known\":").append(features.known().stream().map(String::valueOf)
+                        .collect(Collectors.joining(",", "[", "]")))
+                .append(",\"recorded\":").append(features.recorded().stream().map(feature -> "{\"id\":" + feature.id()
+                        + ",\"height\":" + feature.height() + ",\"known\":" + features.knows(feature.id()) + "}")
+                        .collect(Collectors.joining(",", "[", "]")))
+                .append("}}");
         return json(200, out.toString());
     }
 
     /**
-     * The ledger's governance status: the chain's own query when {@code asset-payments} is its state machine, else its
+     * A query of the ledger: the chain's own when {@code asset-payments} is its state machine, else its
      * payments component's scoped query (ADR-066 D8 item 4).
      */
-    private byte[] statusQuery(String chainId) {
+    private AppQueryResult query(String chainId, String path) {
         try {
-            return context.queryService().query(chainId, PaymentsGovernanceV1.STATUS_QUERY, new byte[0]).payload();
+            return context.queryService().query(chainId, path, new byte[0]);
         } catch (AppQueryException unsupported) {
             if (unsupported.code() != AppQueryException.Code.UNSUPPORTED) throw unsupported;
             ProofKeyLayout layout = PaymentsComponent.layout(context.queryService(), chainId)
                     .orElseThrow(() -> unsupported);
-            return context.queryService().query(chainId, layout.queryPath(PaymentsGovernanceV1.STATUS_QUERY),
-                    new byte[0]).payload();
+            return context.queryService().query(chainId, layout.queryPath(path), new byte[0]);
         }
     }
 
     private DomainApiResponse command(DomainApiRequest request, String chainId) {
         if (request.method() != DomainHttpMethod.POST
-                || !request.queryParameters().keySet().stream().allMatch("dry-run"::equals)) {
+                || !Set.of("dry-run", ACCEPT_UNKNOWN_FEATURE).containsAll(request.queryParameters().keySet())) {
             throw invalid();
         }
         byte[] command = request.body();
         if (command.length == 0 || command.length > PaymentsGovernanceV1.MAX_COMMAND_BYTES) throw invalid();
+        PaymentsGovernanceV1.Command decoded;
         try {
-            PaymentsGovernanceV1.Command.decode(command);
+            decoded = PaymentsGovernanceV1.Command.decode(command);
         } catch (IllegalArgumentException malformed) {
             throw invalid();
+        }
+        boolean confirmed = booleanParameter(request.queryParameters(), ACCEPT_UNKNOWN_FEATURE);
+        if (decoded.action() instanceof PaymentsGovernanceV1.FeatureActivate change && !confirmed
+                && !LedgerFeatures.View.decode(query(chainId, LedgerFeatures.QUERY).payload())
+                .knows(change.featureId())) {
+            return json(409, "{\"error\":\"UNKNOWN_FEATURE\",\"featureId\":" + change.featureId() + ",\"message\":\""
+                    + "this node's build does not know the feature and would stop at its height; upgrade it first, or"
+                    + " confirm with " + ACCEPT_UNKNOWN_FEATURE + "=true\"}");
         }
         String commandHex = HexFormat.of().formatHex(command);
         if (booleanParameter(request.queryParameters(), "dry-run")) {

@@ -39,6 +39,8 @@ import java.util.Optional;
  *   [8, account_id(28)]     ACCOUNT_RESUME: lift an account hold (ADR-066 D6)
  *   [9, vault_id, powers]   ASSET_CONTROLS_RELAX: clear issuer power bits of a controlled vault, never set one
  *                           (ADR-066 D6)
+ *   [10, feature_id, height] FEATURE_ACTIVATE: turn a later ledger rule on at a block height; height 0 withdraws a
+ *                           pending one (ADR-078 D7)
  * </pre>
  * {@code ASSET_STATUS} never moves an asset into or out of {@code ISSUER_HOLD}: only {@code ASSET_HOLD} and
  * {@code ASSET_RESUME} do.
@@ -73,7 +75,7 @@ public final class PaymentsGovernanceV1 {
 
     /** One governed action. */
     public sealed interface Action permits AssetStatusChange, Pause, Resume, AssetHold, AssetResume, AssetRewire,
-            AssetRegister, AccountHold, AccountResume, AssetControlsRelax {
+            AssetRegister, AccountHold, AccountResume, AssetControlsRelax, FeatureActivate {
         int code();
     }
 
@@ -280,6 +282,76 @@ public final class PaymentsGovernanceV1 {
         }
     }
 
+    /**
+     * ADR-078 D7 {@code FEATURE_ACTIVATE(featureId, height)}: the ledger rule {@code featureId} applies in every block
+     * from {@code height} on. Height 0 withdraws a feature that is not active yet. Every build records the command the
+     * same way, also one that does not know the feature.
+     */
+    public record FeatureActivate(long featureId, long height) implements Action {
+        public FeatureActivate {
+            requireFeature(featureId);
+            if (height < 0) throw new IllegalArgumentException("FEATURE_ACTIVATE height");
+        }
+
+        @Override
+        public int code() {
+            return 10;
+        }
+    }
+
+    /** The most features the ledger records (ADR-078 D7). */
+    public static final int MAX_FEATURES = 64;
+
+    /** ADR-078 D7: a recorded feature, active in every block at or above {@code height}. */
+    public record Feature(long id, long height) {
+        public Feature {
+            requireFeature(id);
+            if (height < 1) throw new IllegalArgumentException("feature height");
+        }
+    }
+
+    private static void requireFeature(long id) {
+        if (id < 1 || id > 0xFFFF_FFFFL) throw new IllegalArgumentException("a feature id is a positive u32");
+    }
+
+    /** {@code ap/features}: {@code [* [feature_id, height]]}, 1-64 entries in ascending id order. */
+    public static byte[] encodeFeatures(List<Feature> features) {
+        requireAscending(features);
+        Array array = new Array();
+        for (Feature feature : features) {
+            Array item = new Array();
+            item.add(AssetCbor.uint(feature.id()));
+            item.add(AssetCbor.uint(feature.height()));
+            array.add(item);
+        }
+        return AssetCbor.encode(array);
+    }
+
+    public static List<Feature> decodeFeatures(byte[] bytes) {
+        List<Feature> out = new ArrayList<>();
+        try {
+            for (DataItem item : AssetCbor.decodeArray(bytes, arities(MAX_FEATURES)).getDataItems()) {
+                List<DataItem> fields = AssetCbor.array(item, 2, 2).getDataItems();
+                out.add(new Feature(AssetCbor.uintLong(fields.get(0)), AssetCbor.uintLong(fields.get(1))));
+            }
+            requireAscending(out);
+        } catch (IllegalArgumentException invalid) {
+            throw AssetCbor.malformed(invalid.getMessage());
+        }
+        return List.copyOf(out);
+    }
+
+    private static void requireAscending(List<Feature> features) {
+        if (features.isEmpty() || features.size() > MAX_FEATURES) {
+            throw new IllegalArgumentException("1-" + MAX_FEATURES + " features");
+        }
+        for (int i = 1; i < features.size(); i++) {
+            if (features.get(i - 1).id() >= features.get(i).id()) {
+                throw new IllegalArgumentException("features are in ascending id order");
+            }
+        }
+    }
+
     /** {@code ASSET_STATUS}: a lifecycle change of one registry entry. */
     public record AssetStatusChange(Hash32 vaultId, AssetStatus status) implements Action {
         public AssetStatusChange {
@@ -355,6 +427,10 @@ public final class PaymentsGovernanceV1 {
                     body.add(AssetCbor.bstr(relax.vaultId().bytes()));
                     body.add(AssetCbor.uint(relax.powers()));
                 }
+                case FeatureActivate feature -> {
+                    body.add(AssetCbor.uint(feature.featureId()));
+                    body.add(AssetCbor.uint(feature.height()));
+                }
                 case Pause ignored -> { }
                 case Resume ignored -> { }
             }
@@ -426,6 +502,12 @@ public final class PaymentsGovernanceV1 {
                         throw AssetCbor.malformed("ASSET_CONTROLS_RELAX powers");
                     }
                     yield new AssetControlsRelax(Hash32.of(AssetCbor.bytes(body.get(1), 32, 32)), (int) powers);
+                }
+                case 10 -> {
+                    if (body.size() != 3) throw AssetCbor.malformed("FEATURE_ACTIVATE takes a feature and a height");
+                    long feature = AssetCbor.uintLong(body.get(1));
+                    if (feature < 1 || feature > 0xFFFF_FFFFL) throw AssetCbor.malformed("FEATURE_ACTIVATE feature");
+                    yield new FeatureActivate(feature, AssetCbor.uintLong(body.get(2)));
                 }
                 default -> throw AssetCbor.malformed("unknown governance action");
             };
@@ -574,7 +656,8 @@ public final class PaymentsGovernanceV1 {
      * The history record of one decided command: {@code [1, sequence, command, height, block_time_ms,
      * [* approver(32)], subject, from, to, outcome, reason]}. {@code subject} is the vault id for {@code ASSET_STATUS}
      * and empty for the domain status leaf; {@code from} and {@code to} are {@link AssetStatus} or
-     * {@link DomainStatusV1.Status} codes; {@code to} equals {@code from} when the command was refused.
+     * {@link DomainStatusV1.Status} codes; {@code to} equals {@code from} when the command was refused. A
+     * {@code FEATURE_ACTIVATE} has no subject and 0 for both: its command carries the feature and the height.
      */
     public record DecisionV1(long sequence, byte[] command, long height, long blockTimeMs, List<byte[]> approvers,
                              Optional<Hash32> subject, int from, int to, Outcome outcome, String reason) {

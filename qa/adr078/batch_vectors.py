@@ -52,6 +52,16 @@ SIGNATURES = [[0, b"\xa2\x01\x27\x67address\x58\x1d\x60" + b"\x11" * 28, b"\x22"
               [1, b"\x44" * 64]]
 
 
+APPROVERS = [b"\x01" * 32, b"\x02" * 32]
+ACTIVATE = cbor([1, 7, [10, 4_294_967_295, 9_223_372_036_854_775_807]])
+WITHDRAW = cbor([1, 8, [10, 1, 0]])
+
+
+def decision(command, outcome, reason):
+    """DecisionV1: no subject, from and to 0."""
+    return cbor([1, 7, command, 500, 1_800_000_000_000, APPROVERS, b"", 0, 0, outcome, reason]).hex()
+
+
 def vectors():
     envelope_bytes = b"\x05" * 40  # opaque to the message codec
     return {
@@ -60,6 +70,25 @@ def vectors():
         "largestBodyHex": cbor(LARGEST).hex(),
         "messageEnvelopeHex": envelope_bytes.hex(),
         "messageHex": cbor([1, 3, envelope_bytes, SIGNATURES]).hex(),
+        "activateHex": ACTIVATE.hex(),
+        "withdrawHex": WITHDRAW.hex(),
+        "featuresHex": cbor([[1, 21], [300, 20], [4_294_967_295, 9_223_372_036_854_775_807]]).hex(),
+        "decisions": {reason or "APPLIED": decision(ACTIVATE, 1 if reason else 0, reason) for reason in (
+            "", "ALREADY_ACTIVE", "NOT_PENDING", "NOT_LATER", "TOO_SOON", "TOO_MANY_FEATURES")},
+        "invalidCommands": {
+            "feature 0": cbor([1, 0, [10, 0, 5]]).hex(),
+            "a feature above u32": cbor([1, 0, [10, 1 << 32, 5]]).hex(),
+            "a height above i64": cbor([1, 0, [10, 1, 1 << 63]]).hex(),
+            "no height": cbor([1, 0, [10, 1]]).hex(),
+            "an extra field": cbor([1, 0, [10, 1, 5, 5]]).hex(),
+        },
+        "invalidFeatures": {
+            "empty": cbor([]).hex(),
+            "out of order": cbor([[2, 5], [1, 5]]).hex(),
+            "repeated": cbor([[1, 5], [1, 6]]).hex(),
+            "height 0": cbor([[1, 0]]).hex(),
+            "65 entries": cbor([[i, 5] for i in range(1, 66)]).hex(),
+        },
         "invalidBodies": {
             "version 2": cbor([2] + SWAP[1:]).hex(),
             "one leg": cbor(batch(SWAP[1][:1], SWAP[2][:1])).hex(),

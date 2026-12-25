@@ -1,6 +1,6 @@
 # ADR-078 — Atomic batch payments and ledger feature activation
 
-- **Status:** Proposed (r7, 2026-12-25; r4 and r5 record the maintainer's answers to Q1–Q4). Design only; no
+- **Status:** Proposed (r8, 2026-12-25; r4 and r5 record the maintainer's answers to Q1–Q4). Design only; no
   implementation.
 - **Builds on:** ADR-059 (D13 authorization, D14 ledger and receipts), ADR-066 (D4–D6 controls, D8 composite
   component), ADR-067 (parallel execution), ADR-071 (D6 replay window), ADR app-layer/010.1 (height-gated changes).
@@ -257,12 +257,12 @@ it catches up normally.
 
 **Protection against mistakes.** These are safeguards, not guarantees:
 
-- The governance route and the CLI refuse to submit an approval for a feature their build does not know, unless the
-  operator confirms it. An approval therefore normally means that the member's node is ready. This check is outside the
-  state machine and affects no other member.
+- The governance route, the only way to submit one, refuses an approval for a feature its build does not know, unless
+  the operator confirms it. An approval therefore normally means that the member's node is ready. This check is outside
+  the state machine and affects no other member.
 - Membership or the threshold can change between the approval and the height. Status therefore lists the features the
-  build knows and the recorded heights, and the doctor warns when a recorded feature is unknown to its node. Operators
-  check every member before the height, and postpone if too few are ready.
+  build knows and the recorded heights, and a node logs a warning when a recorded feature is unknown to its build.
+  Operators check every member before the height, and postpone if too few are ready.
 - Members on any build from this release on can approve a postponement or a withdrawal, with that confirmation, because
   recording the command needs no knowledge of the feature. They must do so before the height.
 
@@ -384,7 +384,7 @@ signature batch. Both are node-local. Batches touch more accounts, so they confl
 |---|---|---|
 | M1 | Codecs, multi-payer authorization, the shared leg rule, receipts, predicted keys | T1–T5 |
 | M2 | The leg budget | T6 |
-| M3 | `FEATURE_ACTIVATE`, the stop rule, status and doctor | T7, T8 |
+| M3 | `FEATURE_ACTIVATE`, the stop rule, status and the warning | T7, T8 |
 | M4 | Routes, payments client, explorer, documentation | T9 |
 | M5 | Cluster acceptance and measurement | T10, T11 |
 
@@ -434,7 +434,7 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
 - **Stolen session key.** It can now pay many recipients at once or agree to a bad swap. The grant's cumulative limit,
   recipients and expiry bound the loss, and the owner must opt in.
 - **Activation without enough upgraded nodes.** The chain halts at the height rather than diverging. Finality resumes
-  once a threshold has upgraded. The doctor shows it in advance.
+  once a threshold has upgraded. The governance status and the log show it in advance.
 
 ## 9. Maintainer decisions
 
@@ -468,3 +468,5 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
   lets members withdraw a pending feature, which replaces `TOO_FAR`.
 - **r7** (2026-12-25, responds to the reviews of 570e3bbae; Fable approved it): D2 and D4 correct the wording on shared
   keys and on rotating back to an earlier owner; D7 deletes the empty list.
+- **r8** (2026-12-25, wording found while implementing M3; no rule changes): D7's protections name what exists. There is
+  no payments CLI, and the ledger itself warns on every node instead of a gateway tool.

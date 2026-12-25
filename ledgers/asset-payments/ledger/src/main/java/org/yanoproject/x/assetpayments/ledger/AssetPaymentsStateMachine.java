@@ -219,6 +219,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /** ADR-066 D7: the intents' kernel as the standalone driver runs it, and as a composite component runs it. */
     private final AssetPaymentsKernel intents;
     private final AssetPaymentsKernel componentKernel;
+    /** ADR-078 D7: the governed features and the ones this build knows; only a test sets others. */
+    LedgerFeatures features = new LedgerFeatures(LedgerFeatures.KNOWN);
     /** ADR-067 M3: the opt-in to the parallel executor; used only when the runtime binds one. */
     private final AssetPaymentsParallelDriver parallel;
     /**
@@ -340,7 +342,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             SettlementQueries.CIP113_WIRING,
             OpenVaultQueries.LANES, OpenVaultQueries.HELD, OpenVaultQueries.LANE_FLOOR,
             OpenVaultQueries.OPEN_VAULT_GATE, OpenVaultQueries.EXIT_MODE,
-            PaymentsGovernanceV1.STATUS_QUERY,
+            PaymentsGovernanceV1.STATUS_QUERY, LedgerFeatures.QUERY,
             PaymentsViewQueries.INFO, PaymentsViewQueries.ACCOUNT, PaymentsViewQueries.INTENT_USED,
             PaymentsViewQueries.DATA_AVAILABILITY,
             PaymentsViewQueries.CLAIM, PaymentsViewQueries.CLAIMS_OF, PaymentsViewQueries.INTENT_CLAIM,
@@ -393,6 +395,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             throw refused;
         }
         startup.warnings().forEach(warning -> LOG.warn("{}", warning));
+        features.requireKnown(StagedStore.readOnly(state), state.committedHeight() + 1);
     }
 
     // ------------------------------------------------------------------ admission (advisory)
@@ -593,9 +596,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     @Override
     public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
         AppBlock block = context.block();
+        AssetAccounts.Store state = StagedStore.over(writer);
+        // ADR-078 D7: before anything else, and never per message, where a failure would only drop the message.
+        features.requireKnown(state, block.height());
         AssetPaymentsParallelDriver.beginDiagnostics(diagnostics, context, block.height(),
                 settings.componentId().isEmpty());
-        AssetAccounts.Store state = StagedStore.over(writer);
         ensureGenesis(state, block);
         // ADR-059 D14 (r28): the sweep budget comes from the full block, which a component's routed view keeps, so
         // markers that workflows create later in this block are covered too.
@@ -2529,6 +2534,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         PaymentsGovernance.sequence(store),
                         store.get(AssetPaymentsContract.governanceProposalsKey())
                                 .map(PaymentsGovernanceV1::decodeProposals).orElse(List.of())).encode();
+                case LedgerFeatures.QUERY -> features.view(store, settings.minActivationLag());
                 // The read-only views of the payments domain API (#109 §7) live in their own class.
                 default -> views.query(path, request, store).orElseThrow(() -> new AppQueryException(
                         AppQueryException.Code.UNSUPPORTED, "unknown asset-payments query " + path));

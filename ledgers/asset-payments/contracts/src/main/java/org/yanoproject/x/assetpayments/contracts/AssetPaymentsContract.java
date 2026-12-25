@@ -39,6 +39,8 @@ import java.util.Set;
  * ap/gov-seq                     [next]              governance commands decided so far (PaymentsGovernanceV1)
  * ap/gov-proposals               [* Proposal]        open governance proposals, at most one per proposing member
  * ap/gov-history/&lt;u64 be&gt;       DecisionV1          one write-once record per decided governance command
+ * ap/features                    [* [id, height]]    ADR-078 D7: the features members recorded, by ascending id; absent
+ *                                                    while there are none
  * ap/wind-down/&lt;VaultId&gt;         [height, block_ms]  when the vault last entered WIND_DOWN; present only while
  *                                                    it is in WIND_DOWN (RETIRED waits out the window from here)
  * ap/exit-mode                   ExitModeV1          ADR-065 D16: the finalized asset-exit-mode-v1 freeze; written
@@ -266,6 +268,11 @@ public final class AssetPaymentsContract {
 
     public static byte[] governanceHistoryKey(long sequence) {
         return concat(PREFIX, ascii("gov-history/"), u64(sequence));
+    }
+
+    /** ADR-078 D7: the recorded features ({@link PaymentsGovernanceV1#encodeFeatures}). */
+    public static byte[] featuresKey() {
+        return concat(PREFIX, ascii("features"));
     }
 
     /** When the vault entered {@code WIND_DOWN}: the deciding block's height and timestamp (D14 retirement). */

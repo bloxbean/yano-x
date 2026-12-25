@@ -245,6 +245,8 @@ class AssetPaymentsCompositeDomainApiTest {
                             payload = profile(INGRESS);
                         } else if (path.equals("components/payments/" + PaymentsGovernanceV1.STATUS_QUERY)) {
                             payload = ledger.query(PaymentsGovernanceV1.STATUS_QUERY, params);
+                        } else if (path.equals("components/payments/" + LedgerFeatures.QUERY)) {
+                            payload = ledger.query(LedgerFeatures.QUERY, params);
                         } else {
                             throw new AppQueryException(AppQueryException.Code.UNSUPPORTED, "unsupported");
                         }
@@ -256,7 +258,9 @@ class AssetPaymentsCompositeDomainApiTest {
                 Map.of(), new byte[0]));
         assertThat(response.status()).isEqualTo(200);
         assertThat(json.readTree(response.body()).path("sequence").asLong()).isZero();
-        assertThat(paths).contains("components/payments/" + PaymentsGovernanceV1.STATUS_QUERY);
+        assertThat(json.readTree(response.body()).path("features").path("minActivationLag").asLong()).isEqualTo(20);
+        assertThat(paths).contains("components/payments/" + PaymentsGovernanceV1.STATUS_QUERY,
+                "components/payments/" + LedgerFeatures.QUERY);
     }
 
     // ------------------------------------------------------------------ helpers

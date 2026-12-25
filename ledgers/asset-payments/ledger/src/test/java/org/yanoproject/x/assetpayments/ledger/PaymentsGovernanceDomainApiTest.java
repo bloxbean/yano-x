@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -138,6 +139,33 @@ class PaymentsGovernanceDomainApiTest {
         assertThat(domain()).isEqualTo(new DomainStatusV1(DomainStatusV1.Status.PAUSED, ledger.height, T0 + 2_000,
                 86_400_000L));
         assertThat(text(api(1).handle(status()))).contains("\"sequence\":1").contains("\"openProposals\":[]");
+    }
+
+    /** ADR-078 D7: an approval of a feature this node could not execute needs the operator's confirmation. */
+    @Test
+    void anUnknownFeatureIsSubmittedOnlyWhenConfirmedAndTheStatusShowsIt() throws Exception {
+        ledger.block(T0);
+        assertThat(text(api(0).handle(status()))).contains("\"height\":" + ledger.height
+                + ",\"features\":{\"minActivationLag\":20,\"known\":[],\"recorded\":[]}");
+        byte[] activate = new Command(0, new PaymentsGovernanceV1.FeatureActivate(7, 500)).encode();
+        for (Map<String, List<String>> query : List.of(Map.<String, List<String>>of(),
+                Map.of("dry-run", List.of("true")), Map.of("accept-unknown-feature", List.of("false")))) {
+            DomainApiResponse refused = api(0).handle(post(activate, query));
+            assertThat(refused.status()).isEqualTo(409);
+            assertThat(text(refused)).contains("\"error\":\"UNKNOWN_FEATURE\"").contains("\"featureId\":7");
+        }
+        assertThat(submitted).isEmpty();
+        Map<String, List<String>> confirmed = Map.of("accept-unknown-feature", List.of("true"));
+        assertThat(api(0).handle(post(activate, confirmed)).status()).isEqualTo(200);
+        assertThat(api(1).handle(post(activate, confirmed)).status()).isEqualTo(200);
+        sequence(T0 + 1_000);
+        assertThat(text(api(2).handle(status()))).contains(
+                "\"recorded\":[{\"id\":7,\"height\":500,\"known\":false}]");
+        // A build that knows the feature needs no confirmation.
+        ((AssetPaymentsStateMachine) ledger.machine).features = new LedgerFeatures(Set.of(7L));
+        byte[] postpone = new Command(1, new PaymentsGovernanceV1.FeatureActivate(7, 600)).encode();
+        assertThat(api(0).handle(post(postpone, Map.of())).status()).isEqualTo(200);
+        assertThat(text(api(0).handle(status()))).contains("\"known\":[7]").contains("\"height\":500,\"known\":true");
     }
 
     @Test

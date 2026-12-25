@@ -316,6 +316,7 @@ public final class GatewayDevnet {
                               issuer-raw <bodyHex> <wallet>... | kyc-raw <bodyHex> <wallet>   (submit without the
                                               domain API's pre-check)
                               gov hold <user|account> <reasonHex> | resume <user|account> | relax <vault> <powers>
+                                  | feature <id> <height>
                                   <appBase>...   (members' governance) | gov-history <count>
                               test-key <wallet>   (a fixed devnet key as the live UI specs' injected test wallet)""");
             return;
@@ -1316,8 +1317,9 @@ public final class GatewayDevnet {
     }
 
     /**
-     * {@code gov <hold <user|accountHex> <reasonHex> | resume <user|accountHex> | relax <vaultIndex> <powers>>
-     * <appBase>...}: a members' threshold governance command, signed by each named node's member key.
+     * {@code gov <hold <user|accountHex> <reasonHex> | resume <user|accountHex> | relax <vaultIndex> <powers>
+     * | feature <id> <height>> <appBase>...}: a members' threshold governance command, signed by each named node's
+     * member key. {@code feature} confirms a feature the build does not know (ADR-078 D7), as a test chain needs.
      */
     static void gov(String[] args) throws Exception {
         JsonNode status = JSON.readTree(get(plugin() + "payments-governance"));
@@ -1338,14 +1340,19 @@ public final class GatewayDevnet {
                         Integer.parseInt(args[2]));
                 next = 3;
             }
-            default -> throw new IllegalArgumentException("hold | resume | relax");
+            case "feature" -> {
+                action = new PaymentsGovernanceV1.FeatureActivate(Long.parseLong(args[1]), Long.parseLong(args[2]));
+                next = 3;
+            }
+            default -> throw new IllegalArgumentException("hold | resume | relax | feature");
         }
         byte[] command = new PaymentsGovernanceV1.Command(sequence, action).encode();
         System.out.println("{\"sequence\":" + sequence + ",\"commandHex\":\"" + HEX.formatHex(command) + "\"}");
         for (int i = next; i < args.length; i++) {
             String base = args[i].endsWith("/") ? args[i] : args[i] + "/";
             String url = base.replace("/app-chain/", "/plugins/org.yanoproject.x.asset-payments/chains/"
-                    + need("chain-id") + "/") + "payments-governance/commands";
+                    + need("chain-id") + "/") + "payments-governance/commands"
+                    + (args[0].equals("feature") ? "?accept-unknown-feature=true" : "");
             System.out.println(post(url, command, "application/octet-stream"));
         }
     }

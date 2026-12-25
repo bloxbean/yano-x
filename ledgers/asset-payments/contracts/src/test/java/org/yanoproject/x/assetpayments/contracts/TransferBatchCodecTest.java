@@ -3,6 +3,11 @@ package org.yanoproject.x.assetpayments.contracts;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies.Transfer;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies.TransferBatch;
+import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.Command;
+import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.DecisionV1;
+import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.Feature;
+import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.FeatureActivate;
+import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.Outcome;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.walletauth.BatchPayer;
@@ -17,6 +22,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -66,6 +72,43 @@ class TransferBatchCodecTest {
         assertThat(PaymentsMessageV1.isBatch(new PaymentsMessageV1.Session(filled(4, 1), filled(64, 1)).encode()))
                 .isFalse();
         assertThat(PaymentsMessageV1.isBatch(new byte[] {(byte) 0x84, 1, 3})).isFalse();
+    }
+
+    /** ADR-078 D7: the command, the state and every decision record a {@code FEATURE_ACTIVATE} can leave. */
+    @Test
+    void theFeatureRecordsAreTheSecondEncodersBytes() {
+        Command activate = new Command(7, new FeatureActivate(0xFFFF_FFFFL, Long.MAX_VALUE));
+        assertThat(HEX.formatHex(activate.encode())).isEqualTo(vectors.get("activateHex"));
+        assertThat(Command.decode(activate.encode())).isEqualTo(activate);
+        Command withdraw = new Command(8, new FeatureActivate(1, 0));
+        assertThat(HEX.formatHex(withdraw.encode())).isEqualTo(vectors.get("withdrawHex"));
+        assertThat(Command.decode(withdraw.encode())).isEqualTo(withdraw);
+
+        List<Feature> features = List.of(new Feature(1, 21), new Feature(300, 20),
+                new Feature(0xFFFF_FFFFL, Long.MAX_VALUE));
+        assertThat(HEX.formatHex(PaymentsGovernanceV1.encodeFeatures(features))).isEqualTo(vectors.get("featuresHex"));
+        assertThat(PaymentsGovernanceV1.decodeFeatures(HEX.parseHex(vectors.get("featuresHex")))).isEqualTo(features);
+
+        List<String> decisions = vectors.keySet().stream().filter(name -> name.startsWith("decisions.")).toList();
+        assertThat(decisions).hasSize(6);
+        for (String name : decisions) {
+            String reason = name.substring("decisions.".length());
+            boolean applied = reason.equals("APPLIED");
+            DecisionV1 decision = new DecisionV1(7, activate.encode(), 500, 1_800_000_000_000L,
+                    List.of(filled(32, 1), filled(32, 2)), Optional.empty(), 0, 0,
+                    applied ? Outcome.APPLIED : Outcome.REFUSED, applied ? "" : reason);
+            assertThat(HEX.formatHex(decision.encode())).as(name).isEqualTo(vectors.get(name));
+            assertThat(DecisionV1.decode(decision.encode())).isEqualTo(decision);
+        }
+        for (String name : vectors.keySet()) {
+            byte[] bytes = name.startsWith("invalid") ? HEX.parseHex(vectors.get(name)) : null;
+            if (name.startsWith("invalidCommands.")) {
+                assertThatThrownBy(() -> Command.decode(bytes)).as(name).isInstanceOf(IllegalArgumentException.class);
+            } else if (name.startsWith("invalidFeatures.")) {
+                assertThatThrownBy(() -> PaymentsGovernanceV1.decodeFeatures(bytes)).as(name)
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        }
     }
 
     @Test

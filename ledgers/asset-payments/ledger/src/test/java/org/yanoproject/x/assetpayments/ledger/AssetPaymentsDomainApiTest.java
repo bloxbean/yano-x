@@ -1837,7 +1837,7 @@ class AssetPaymentsDomainApiTest {
         // The INFO view bytes of this chain after its first block: unchanged in shape since e122cb507 (before ADR-065
         // OV4); re-pinned at ADR-059 r28, whose settings digest (inside the domain record) always carries the
         // data-availability settings, at ADR-071 M1, which removed receipts.retention from that digest, and at the
-        // gateway readiness gates, whose observers join the digest.
+        // gateway readiness gates, whose observers join the digest, and at ADR-078 D7, whose activation lag joins it.
         String baseline = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(
                 "src/test/resources/asset-payments/info-dedicated-only-r28.hex"))).strip();
         ledger.block(T0);
