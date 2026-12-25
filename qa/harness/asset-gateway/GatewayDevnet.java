@@ -67,7 +67,10 @@ import org.yanoproject.x.framework.publication.PublicationKeys;
 import org.yanoproject.x.framework.publication.PublicationPointerV1;
 import org.yanoproject.x.framework.publication.RebuildClient;
 import org.yanoproject.x.framework.publication.UnixFsCid;
+import org.yanoproject.x.walletauth.BatchPayer;
+import org.yanoproject.x.walletauth.BatchSignature;
 import org.yanoproject.x.walletauth.CardanoCredential;
+import org.yanoproject.x.walletauth.CoseSign1Verifier;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
 import org.yanoproject.x.walletauth.internal.WalletEd25519;
@@ -254,6 +257,9 @@ public final class GatewayDevnet {
                               withdraw <user> <vault> <amount> <vaultLovelace> [recipientWallet] [base]
                               transfer <fromUser> <toUser> <vault> <amount>
                               transfer-many <fromUser> <toUser> <vault> <amount> <count> [intervalMs]
+                              batch <ttlMs> <fromUser:toUser:vault:amount>...   (ADR-078: all or none, all payers sign)
+                              batch-fill <count> <fromUser>...   (one-payer batches of 64 at once; those a full block
+                                              skipped go again as the same bytes)
                               pointer <txHash>   (the label-7015 publication pointer of a transaction, from GW_INDEXER)
                               cip30-wallet <wallet>   (the exit app's build request wallet: CIP-30 UTxOs and change)
                               l1-proxy <port> <upstreamApiBase> <n2nHost:port>   (a devnet L1 API that also serves
@@ -409,6 +415,8 @@ public final class GatewayDevnet {
                     rest.length > 2 ? Integer.parseInt(rest[2]) : 1800);
             case "transfer-many" -> transferMany(rest[0], rest[1], Integer.parseInt(rest[2]), new BigInteger(rest[3]),
                     Integer.parseInt(rest[4]), rest.length > 5 ? Long.parseLong(rest[5]) : 250);
+            case "batch" -> batch(rest);
+            case "batch-fill" -> batchFill(Integer.parseInt(rest[0]), Arrays.copyOfRange(rest, 1, rest.length));
             case "l1-proxy" -> l1Proxy(Integer.parseInt(rest[0]), rest[1], rest[2]);
             case "cip30-wallet" -> cip30Wallet(rest[0]);
             case "pointer" -> System.out.println(pointerJson(rest[0]));
@@ -698,6 +706,8 @@ public final class GatewayDevnet {
             plan.add(new String[] {"shardseed2", "60"});
             plan.add(new String[] {"ovissuer", "100"});
         }
+        // The bootstrap spends the seed (the first anchor output) for identity only; this pays its fee and collateral.
+        plan.add(new String[] {"anchor", "100"});
         Tx tx = new Tx().collectFrom(List.of(hub)).from(walletAddress("hub"));
         for (String[] entry : plan) tx.payToAddress(walletAddress(entry[0]), Amount.ada(Long.parseLong(entry[1])));
         String hash = submit("distribute", builder().compose(tx).mergeOutputs(false)
@@ -1954,8 +1964,7 @@ public final class GatewayDevnet {
      * not node settings there: they are the payments component's committed configuration inside the compiled binding
      * IR ({@code composite-doc}, then {@code yano.sh appchain bindings compile} into {@code $GW_DIR/composite.ir}).
      * Observers and the executor stay chain-level settings, which the composite forwards to the component; the
-     * executor names the component. Without an open vault no component owns {@code ~l1/shardboot}, so that observer
-     * is left out.
+     * executor names the component.
      */
     static List<String> compositeArgs(List<String> standalone) throws IOException {
         Path ir = dir.resolve("composite.ir");
@@ -1968,7 +1977,6 @@ public final class GatewayDevnet {
         args.add("-Dyano.app-chain.machines.composite.binding-ir=" + Files.readString(ir).trim());
         for (String arg : standalone) {
             if (arg.startsWith("-Dyano.app-chain.state-machine=") || arg.startsWith(LEDGER_ARG)) continue;
-            if (!openVault() && arg.startsWith("-Dyano.app-chain.observers.shardboot.")) continue;
             args.add(arg);
         }
         args.add("-Dyano.app-chain.effects.executors.asset-settlement.component-id=" + need("component-id"));
@@ -1991,8 +1999,10 @@ public final class GatewayDevnet {
             String key = setting.substring(0, setting.indexOf('='));
             String value = setting.substring(setting.indexOf('=') + 1);
             if (key.startsWith("machines.asset-payments.")) ledger.put(key, value);
-            else if (key.startsWith("observers.") && !(key.startsWith("observers.shardboot.") && !openVault())
-                    || key.startsWith("effects.executors.")) chainLevel.put(key, value);
+            else if (key.startsWith("observers.")
+                    || key.startsWith("effects.executors.") || key.startsWith("anchor-profile.")) {
+                chainLevel.put(key, value);
+            }
         }
         chainLevel.put("effects.executors.asset-settlement.component-id", id);
         // The ledger's own projection of its settings into the component configuration (package-private).
@@ -2008,8 +2018,8 @@ public final class GatewayDevnet {
                     : value instanceof Long number ? number.toString() : JSON.writeValueAsString(value.toString());
             config.append("        ").append(entry.getKey()).append(": ").append(yamlValue).append('\n');
         }
-        String owned = "[~l1/deposits, ~l1/payouts, ~l1/exitmode, ~l1/forced, ~governance/asset-payments,"
-                + " asset-payments.issuer, asset-payments.kyc]";
+        String owned = "[~l1/deposits, ~l1/payouts, ~l1/shardboot, ~l1/anchor, ~l1/exitmode, ~l1/forced,"
+                + " ~governance/asset-payments, asset-payments.issuer, asset-payments.kyc]";
         String document = """
                 # ADR-066 M3 composite drill (generated by GatewayDevnet composite-doc; QA only).
                 composite:
@@ -2065,6 +2075,7 @@ public final class GatewayDevnet {
         consensus.put("l1StabilityDepth", Integer.parseInt(need("stability-depth")));
         consensus.put("epochStabilityDepth", Integer.parseInt(need("stability-depth")));
         consensus.put("blockMaxForwardSkewMs", 5000);
+        consensus.put("maxTtlSeconds", org.yanoproject.x.framework.api.appchain.AppChainConfig.DEFAULT_MAX_TTL_SECONDS);
         consensus.put("enforceSenderSeq", false);
         consensus.put("effectsEnabled", true);
         consensus.put("effectsMaxPerBlock", 256);
@@ -6470,6 +6481,94 @@ public final class GatewayDevnet {
         }
         System.out.println("{\"submitted\":" + count + ",\"accepted\":" + accepted + ",\"lastIntentId\":\"" + last
                 + "\",\"ms\":" + (System.currentTimeMillis() - start) + "}");
+    }
+
+    /** One payment of a drill batch. */
+    record BatchLeg(String from, String to, int vault, BigInteger amount) { }
+
+    /** A batch every payer has signed with its wallet, as the message to submit. */
+    record SignedBatch(Hash32 intentId, byte[] message) { }
+
+    static SignedBatch signedBatch(List<BatchLeg> legs, long ttlMs) {
+        List<String> users = legs.stream().map(BatchLeg::from).distinct().toList();
+        List<BatchPayer> payers = users.stream()
+                .map(user -> new BatchPayer(accountId(user), new IntentEnvelopeV1.Owner())).toList();
+        byte[] body = new PaymentsBodies.TransferBatch(payers, legs.stream()
+                .map(leg -> new PaymentsBodies.TransferBatch.Leg(users.indexOf(leg.from()), new PaymentsBodies.Transfer(
+                        asset(leg.vault()), accountId(leg.to()), leg.amount()))).toList()).encode();
+        byte[] nonce = new byte[16];
+        new SecureRandom().nextBytes(nonce);
+        byte[] envelope = new IntentEnvelopeV1(intentDomain(), AssetPaymentsContract.TRANSFER_BATCH,
+                accountId(users.getFirst()), new IntentEnvelopeV1.Owner(), nonce, System.currentTimeMillis() + ttlMs,
+                body).encode();
+        List<BatchSignature> signatures = users.stream().map(user -> {
+            byte[][] cose = signData(user, envelope);
+            return (BatchSignature) CoseSign1Verifier.detach(cose[0], cose[1], envelope);
+        }).toList();
+        return new SignedBatch(GatewayIds.intentId(envelope),
+                new PaymentsMessageV1.Batch(envelope, signatures).encode());
+    }
+
+    static String submitBatch(SignedBatch batch) throws Exception {
+        ObjectNode request = JSON.createObjectNode();
+        request.put("topic", intentTopic());
+        request.put("bodyHex", HEX.formatHex(batch.message()));
+        return post(app() + "messages", JSON.writeValueAsBytes(request), "application/json");
+    }
+
+    static void batch(String[] args) throws Exception {
+        List<BatchLeg> legs = Arrays.stream(args).skip(1).map(text -> text.split(":"))
+                .map(leg -> new BatchLeg(leg[0], leg[1], Integer.parseInt(leg[2]), new BigInteger(leg[3]))).toList();
+        SignedBatch signed = signedBatch(legs, Long.parseLong(args[0]));
+        ObjectNode out = JSON.createObjectNode();
+        out.put("intentId", signed.intentId().hex());
+        out.set("response", JSON.readTree(submitBatch(signed)));
+        System.out.println(out);
+    }
+
+    /**
+     * {@code batch-fill <count> <user>...}: {@code count} batches of 64 one-unit payments from the users in turn to the
+     * next user, signed first and then submitted together, so that some blocks hold more legs than a block's budget
+     * (ADR-078 D6). A batch without a receipt is submitted again as the same bytes until every one is decided.
+     */
+    static void batchFill(int count, String[] users) throws Exception {
+        List<SignedBatch> pending = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            BatchLeg leg = new BatchLeg(users[i % users.length], users[(i + 1) % users.length], 0, BigInteger.ONE);
+            pending.add(signedBatch(java.util.Collections.nCopies(64, leg), 300_000));
+        }
+        Map<String, Integer> outcomes = new TreeMap<>();
+        Map<Long, Integer> batchesPerHeight = new TreeMap<>();
+        ArrayNode rounds = JSON.createArrayNode();
+        for (int round = 0; round < 10 && !pending.isEmpty(); round++) {
+            for (SignedBatch batch : pending) submitBatch(batch);
+            Set<Hash32> decided = new HashSet<>();
+            // Several blocks: whatever has no receipt by then was skipped.
+            for (int poll = 0; poll < 12 && decided.size() < pending.size(); poll++) {
+                Thread.sleep(1_000);
+                for (SignedBatch batch : pending) {
+                    if (decided.contains(batch.intentId())) continue;
+                    JsonNode view = JSON.readTree(get(plugin() + "payments/receipts/" + batch.intentId().hex()));
+                    if (!view.path("found").asBoolean(false)) continue;
+                    decided.add(batch.intentId());
+                    JsonNode receipt = view.path("receipt");
+                    outcomes.merge(receipt.path("outcome").asText() + " " + receipt.path("reason").asText(""), 1,
+                            Integer::sum);
+                    batchesPerHeight.merge(receipt.path("height").asLong(), 1, Integer::sum);
+                }
+            }
+            ObjectNode row = rounds.addObject();
+            row.put("submitted", pending.size());
+            row.put("decided", decided.size());
+            pending.removeIf(batch -> decided.contains(batch.intentId()));
+        }
+        ObjectNode out = JSON.createObjectNode();
+        out.put("batches", count);
+        out.put("undecided", pending.size());
+        out.set("rounds", rounds);
+        out.set("outcomes", JSON.valueToTree(outcomes));
+        out.set("batchesPerHeight", JSON.valueToTree(batchesPerHeight));
+        System.out.println(out);
     }
 
     /**

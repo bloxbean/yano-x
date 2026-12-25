@@ -126,3 +126,14 @@ gwn() { # <node> <gw args...>: run the tool against node n's REST
   local p; p=$(http_port "$1"); shift
   GW_L1=http://localhost:$HTTP_A/api/v1/ GW_APP=http://localhost:$p/api/v1/app-chain/ gw "$@"
 }
+
+compile_composite() { # the composite document, compiled by the distribution's CLI against its own plugin bundles
+  gw composite-doc "$RUN/composite.yaml" "$RUN/composite-context.json" || return 1
+  (cd "$DIST" && ./yano.sh appchain bindings compile "$RUN/composite.yaml" --plugins-directory "$DIST/plugins" \
+    --context "$RUN/composite-context.json") > "$GW_DIR/composite.ir.tmp" 2> "$RUN/composite-compile.log" \
+    || { cat "$RUN/composite-compile.log" >&2; return 1; }
+  grep -Eo '^[0-9a-f]{64,}$' "$GW_DIR/composite.ir.tmp" | tail -1 > "$GW_DIR/composite.ir"
+  rm -f "$GW_DIR/composite.ir.tmp"
+  [ -s "$GW_DIR/composite.ir" ] || { echo "the compiler printed no IR (see $RUN/composite-compile.log)" >&2; return 1; }
+  log "compiled the composite: $(wc -c < "$GW_DIR/composite.ir") hex characters of binding IR"
+}
