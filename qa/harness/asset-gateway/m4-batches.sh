@@ -27,12 +27,13 @@ if grep -q '^component-id=' "$GW_DIR/deploy.properties"; then # D9: a composite'
   BEFORE=$(tip a)
   B=$(gwn a batch 300000 user1:user2:0:1 user1:user3:0:1); echo "  $B"
   check "a composite chain refuses a batch at submission" \
-    $(echo "$B" | jq -e '.response.messageId == null' >/dev/null; echo $?)
+    $(echo "$B" | jq -e '.refused | contains("UNSUPPORTED_ACTION")' >/dev/null; echo $?)
   sleep 4; R=$(gwn a receipt "$(echo "$B" | jq -r .intentId)")
-  check "with no receipt and no replay marker" $(echo "$R" | jq -e '.receipt == null and .used == false' >/dev/null; echo $?)
+  check "with no receipt and no replay marker" \
+    $(echo "$R" | jq -e '.receipt == null and .used == false' >/dev/null; echo $?)
   check "and no new block or state" $([ "$BEFORE" = "$(tip a)" ]; echo $?)
-  T=$(gwn a transfer user1 user2 0 1 | jq -r .intentId); R=$(settle a "$T")
-  check "while a transfer is still decided ($(echo "$R" | jq -c '[.outcome, .reason]'))" \
+  T=$(gwn a register user1 | jq -r .intentId); R=$(settle a "$T")
+  check "while another intent is still decided ($(echo "$R" | jq -c '[.outcome, .reason]'))" \
     $(echo "$R" | jq -e '.outcome != null' >/dev/null; echo $?)
   T=$(same_tip); check "equal height and root on every node ($T)" $?
   [ ${#FAILS[@]} -eq 0 ] && echo "BATCHES: PASS" || { echo "BATCHES: FAIL (${FAILS[*]})"; exit 1; }

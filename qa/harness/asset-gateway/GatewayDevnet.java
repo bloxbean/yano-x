@@ -6522,7 +6522,11 @@ public final class GatewayDevnet {
         SignedBatch signed = signedBatch(legs, Long.parseLong(args[0]));
         ObjectNode out = JSON.createObjectNode();
         out.put("intentId", signed.intentId().hex());
-        out.set("response", JSON.readTree(submitBatch(signed)));
+        try {
+            out.set("response", JSON.readTree(submitBatch(signed)));
+        } catch (IllegalStateException refused) {
+            out.put("refused", refused.getMessage());
+        }
         System.out.println(out);
     }
 
