@@ -1,6 +1,6 @@
 # ADR-078 — Atomic batch payments and ledger feature activation
 
-- **Status:** Proposed (r6, 2026-12-25; r4 and r5 record the maintainer's answers to Q1–Q4). Design only; no
+- **Status:** Proposed (r7, 2026-12-25; r4 and r5 record the maintainer's answers to Q1–Q4). Design only; no
   implementation.
 - **Builds on:** ADR-059 (D13 authorization, D14 ledger and receipts), ADR-066 (D4–D6 controls, D8 composite
   component), ADR-067 (parallel execution), ADR-071 (D6 replay window), ADR app-layer/010.1 (height-gated changes).
@@ -98,8 +98,8 @@ first would need pending state on the chain, and a timeout to undo it).
   registered for that account, unexpired and list `TRANSFER_BATCH`.
 - The envelope passes the same checks as any intent: domain (network, chain, genesis, application), expiry and maximum
   TTL.
-- Entries are checked by position: entry *i* must verify for payer *i*. The same key, and so the same signature, may
-  serve two payers when each payer's owner or grant names that key.
+- Entries are checked by position: entry *i* must verify for payer *i*. The same key may serve several payers, and
+  identical signatures are allowed wherever each verifies for its own payer.
 - A missing, extra, misordered or invalid signature, an entry whose type differs from the payer's authorizer, a body
   that does not decode, or a wrong `accountId` or authorizer means the batch **does not authenticate**. It writes
   nothing and does not use up the `IntentId`.
@@ -145,10 +145,12 @@ default a multi-payer batch to **5 minutes**, or half the chain's maximum TTL if
 time left.
 
 **A wallet signature cannot be taken back alone before the expiry.** Moving the funds away is not a cancellation: the
-batch executes if the account is funded again in time, even by an earlier leg. Clients must say so before signing. What
-can end it earlier is the payer's authorization, judged at execution: an owner rotation ends its wallet and session
-signatures, and a session signature also ends when its grant expires or is revoked. The batch then does not
-authenticate. Clients show the earliest of the envelope's and the grants' expiries. A cancel intent is later work (D8).
+batch executes if the account is funded again in time, even by an earlier leg. Clients must say so before signing. The
+payer's authorization is judged at execution. A wallet signature does not authenticate while another credential owns the
+account, but it is valid again if the account rotates back before the expiry. A session signature ends for good when its
+grant expires or is revoked, and an owner rotation revokes every grant. A payer therefore signs a replacement only after
+the expiry, or after its session signature has ended. Clients show the earliest of the envelope's and the grants'
+expiries. A cancel intent is later work (D8).
 
 ### D5. Receipts keep their format
 
@@ -237,9 +239,9 @@ this order, and the first that fails is the refusal:
 4. `TOO_SOON`: the id is not recorded and `height` is below the deciding block's height + the minimum lag.
 5. `TOO_MANY_FEATURES`: the id is not recorded and the list is full.
 
-An accepted height 0 removes the pending entry, so the feature never becomes active unless members approve it again with
-the full lag. This is also how a mistyped height is corrected. A postponement and a withdrawal need no lag, so both work
-until the block before the height.
+An accepted height 0 removes the pending entry, and the key itself when the list becomes empty, so the feature never
+becomes active unless members approve it again with the full lag. This is also how a mistyped height is corrected. A
+postponement and a withdrawal need no lag, so both work until the block before the height.
 
 The decision record has no subject, and `from` and `to` are 0; the command bytes it holds carry the id and the height.
 The lag counts from the last approval needed, so members propose a height with some room.
@@ -325,7 +327,7 @@ events first, which is a separate decision.
 | Actor | Can | Cannot |
 |---|---|---|
 | Submitting node or member | delay or censor a batch | change, split, reorder or extend it |
-| Payer | refuse to sign; submit late, within the expiry | take one leg only; replay it; take back a wallet signature before the expiry without rotating the owner |
+| Payer | refuse to sign; submit late, within the expiry | take one leg only; replay it; take back a wallet signature before the expiry; an owner rotation only suspends it |
 | Outsider with a partly signed batch | read it | submit it with effect |
 | Recipient who pays nothing | receive an amount it did not ask for, as today | |
 | Holder of a payer's session key | sign batches the grant allows, at any price within its limits | exceed the grant's limits, recipients or expiry; sign without `TRANSFER_BATCH` in the grant |
@@ -395,7 +397,8 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
   an owner entry for a session payer and the reverse; a grant that is unknown, revoked, expired, of another account, or
   without `TRANSFER_BATCH`; a wrong network, chain, genesis or expiry; a batch envelope in kinds 0, 1 and 2, and another
   action in kind 3. Each writes nothing and leaves the id usable. One key that serves two payers is accepted. A grant
-  revoked or an owner rotated after signing ends the batch.
+  revoked or an owner rotated after signing stops the batch. After a rotation from A to B and back to A, a wallet
+  signature of A authenticates again and a session signature does not.
 - **T3** Differential: a batch gives the balances and grant usage of its transfers run one by one, for random legs and
   mixed owner and session payers, with grants for both actions. A grant for `TRANSFER_BATCH` alone pays legs and no
   single transfer, and the reverse. Session limits are crossed by a single leg, by the sum of legs, and by a batch after
@@ -463,3 +466,5 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
 - **r6** (2026-12-25, responds to the reviews of 6ad04cb93): D2 names the action checked for legs and checks signatures
   by position; D4 says what ends a signature early; D6 chooses the skipped batches before any signature is checked; D7
   lets members withdraw a pending feature, which replaces `TOO_FAR`.
+- **r7** (2026-12-25, responds to the reviews of 570e3bbae; Fable approved it): D2 and D4 correct the wording on shared
+  keys and on rotating back to an earlier owner; D7 deletes the empty list.
