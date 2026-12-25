@@ -194,11 +194,10 @@ expiry, so a replacement signed before then could execute as well and pay twice.
 Only batches are ever skipped. With `block.max-messages = M`, a block performs at most `min(64 × M, M + 5,000)`
 transfers: about twice today's bound at the default 5,000, but up to 64 times on a chain with a small `M`. The
 skipped batches are chosen before any signature is checked. When a block is executed, no signature is checked for a
-skipped batch, for a kind-3
-message that counts 0, or for one whose entries do not match its payers in number and type. Every payer has a leg, so
-the budget also bounds the signatures that batches add. (Admission
-checks each candidate's own signatures once, as for every intent, before a member votes or proposes.) The rule lives in the ledger, so a later change to
-it goes through D7.
+skipped batch, for a kind-3 message that counts 0, or for one whose entries do not match its payers in number and type.
+Every payer has a leg, so the budget also bounds the signatures that batches add. (Admission checks each candidate's own
+signatures once, as for every intent, before a member votes or proposes.) The rule lives in the ledger, so a later
+change to it goes through D7.
 
 *Rejected:*
 - *(r1's decision)* a weight per message in `block.max-messages`. It is a block-validity rule in the framework, which
@@ -425,6 +424,11 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
   records the rejection.
 - **T11** Block time for blocks full of 64-leg batches, with one and with 16 payers, against blocks of transfers.
 
+  Measured with `TransferBatchBlockBenchmark` (execution and commit on the real store, 16-core laptop under other load,
+  medians of 3 × 5 blocks, new signatures, serial): 1,000 transfers 65 ms, 5,000 transfers 213 ms, 5,000 legs in
+  one-payer batches 58 ms, and 5,000 legs in 16-payer batches 94 ms. A block full of batches costs less than one with as
+  many transfers, so the budget of 5,000 stands.
+
 ## 8. Risks
 
 - **Signing prompts.** CIP-30 wallets may show the payload as raw bytes, and hardware wallets may limit its size. M4
@@ -472,3 +476,5 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
   keys and on rotating back to an earlier owner; D7 deletes the empty list.
 - **r8** (2026-12-25, wording found while implementing M3; no rule changes): D7's protections name what exists. There is
   no payments CLI, and the ledger itself warns on every node instead of a gateway tool.
+- **r9** (2026-12-25, responds to the implementation reviews of a9c78ad1e; no rule changes): D6 says that its promise
+  about unchecked signatures is about executing a block, not about admission.

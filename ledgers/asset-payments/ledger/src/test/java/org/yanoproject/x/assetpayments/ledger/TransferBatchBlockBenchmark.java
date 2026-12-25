@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.yanoproject.x.assetpayments.ledger.AssetPaymentsExecutorStoreBenchmark.median;
 import static org.yanoproject.x.assetpayments.ledger.AssetPaymentsExecutorStoreBenchmark.message;
@@ -27,7 +28,7 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.USDM;
  * ADR-078 T11: how long a block takes to execute and commit on the real state store when it is full of batches (5,000
  * legs in batches of 64, from one and from 16 payers each), against blocks of 1,000 and 5,000 transfers over the same
  * accounts. Not a test; run its {@code main} with the test runtime class path and {@code -Dpayments.parity=false}.
- * Arguments: blocks (4), repetitions (3). Every signature is a wallet's. "New" signatures were not seen before on this
+ * Arguments: blocks (5), repetitions (3). Every signature is a wallet's. "New" signatures were not seen before on this
  * node; "known" ones are in its memory, as after admission.
  */
 public final class TransferBatchBlockBenchmark {
@@ -38,7 +39,7 @@ public final class TransferBatchBlockBenchmark {
     }
 
     public static void main(String[] arguments) {
-        int blocks = arguments.length > 0 ? Integer.parseInt(arguments[0]) : 4;
+        int blocks = arguments.length > 0 ? Integer.parseInt(arguments[0]) : 5;
         int repetitions = arguments.length > 1 ? Integer.parseInt(arguments[1]) : 3;
         List<TestWallet> wallets = IntStream.range(0, 2 * ACCOUNTS + 1)
                 .mapToObj(AssetPaymentsExecutorBenchmark::wallet).toList();
@@ -75,8 +76,9 @@ public final class TransferBatchBlockBenchmark {
                 serial.add((known - base) / blocks);
                 parallel.add((executor - base) / blocks);
             }
-            System.out.printf("%-28s %22.1f %22.1f %22.1f%n", shape, median(checked), median(serial),
-                    median(parallel));
+            System.out.printf("%-28s %22.1f %22.1f %22.1f   samples %s%n", shape, median(checked), median(serial),
+                    median(parallel), Stream.of(checked, serial, parallel).map(samples -> samples.stream()
+                            .map(Math::round).toList()).toList());
         }
     }
 
