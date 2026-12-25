@@ -385,7 +385,9 @@ that every node already understands it.
    `GET chains/{chain_id}/payments-governance` lists the feature under
    `features.known`.
 2. **Approve a height.** A threshold of members submits the same command,
-   `[10, feature_id, height]`, to `payments-governance/commands`. The height must
+   the CBOR array `[1, sequence, [10, feature_id, height]]`, to
+   `payments-governance/commands`. `sequence` is the one that
+   `payments-governance` shows, and all members use the same. The height must
    be at least `feature-governance.min-activation-lag` blocks (default 20, a
    setting fixed at genesis) above the block that decides it.
 3. **Check** `features.recorded` on every member before the height: each must show

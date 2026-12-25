@@ -150,7 +150,9 @@ function IntentCard({ item }: { item: IntentActivity }) {
 function SubmitAgain({ item, link }: { item: IntentActivity; link: string }) {
   const { flow, info, now, toast } = usePayments();
   const action = useAction();
-  if (now < item.createdAtMs + SUBMIT_AGAIN_AFTER_MS || now >= item.notAfterMs) return null;
+  // Sooner for a batch that ends soon, so that there is always time to submit it again.
+  const wait = Math.min(SUBMIT_AGAIN_AFTER_MS, (item.notAfterMs - item.createdAtMs) / 2);
+  if (now < item.createdAtMs + wait || now >= item.notAfterMs) return null;
   return (
     <div className="space-y-2 text-xs text-muted" data-testid="submit-again">
       <p>No receipt yet. A full block may have skipped the batch. Submitting the same signed batch again is safe: it is

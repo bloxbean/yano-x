@@ -1,7 +1,6 @@
 # ADR-078 — Atomic batch payments and ledger feature activation
 
-- **Status:** Proposed (r8, 2026-12-25; r4 and r5 record the maintainer's answers to Q1–Q4). Design only; no
-  implementation.
+- **Status:** Proposed (r10, 2026-12-26; r4 and r5 record the maintainer's answers to Q1–Q4).
 - **Builds on:** ADR-059 (D13 authorization, D14 ledger and receipts), ADR-066 (D4–D6 controls, D8 composite
   component), ADR-067 (parallel execution), ADR-071 (D6 replay window), ADR app-layer/010.1 (height-gated changes).
 - **Amends:** ADR-059's non-goal "swaps, issuance or lending". Settling a swap that the parties already agreed becomes
@@ -374,7 +373,7 @@ Representative message sizes, computed with the longest ids, assets and amounts 
 
 The body column is for wallets; with 64 legs and 16 session payers the body is 7,861 bytes, the largest possible, so it
 fits the 8,192-byte limit. Every size fits the default `max-message-bytes` of 65,536. A chain that lowers it may not
-fit every batch, so clients check the total first.
+fit every batch: the host refuses a larger message at submission, and nothing is executed.
 
 **Parallel execution (ADR-067).** `predictedKeys` covers every leg, and the batch's signatures join the block's
 signature batch. Both are node-local. Batches touch more accounts, so they conflict and re-run more often.
@@ -404,8 +403,8 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
   mixed owner and session payers, with grants for both actions. A grant for `TRANSFER_BATCH` alone pays legs and no
   single transfer, and the reverse. Session limits are crossed by a single leg, by the sum of legs, and by a batch after
   single transfers in the same block.
-- **T4** Refusal at every leg position, for every reason code, and `EXIT_MODE`: only the replay entry and the receipt
-  remain.
+- **T4** Refusal at the first, second, a middle and the last leg position, for every reason code, and `EXIT_MODE`: only
+  the replay entry and the receipt remain.
 - **T5** Serial and parallel execution give identical roots on blocks of conflicting batches and transfers.
 - **T6** Leg budget: a block at the budget, one batch above it, and a smaller batch after a skipped one, in serial and
   parallel execution. Messages at the boundary whose envelope does not decode, or whose signatures are invalid. Skipped
@@ -478,3 +477,5 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
   no payments CLI, and the ledger itself warns on every node instead of a gateway tool.
 - **r9** (2026-12-25, responds to the implementation reviews of a9c78ad1e; no rule changes): D6 says that its promise
   about unchecked signatures is about executing a block, not about admission.
+- **r10** (2026-12-26, responds to the implementation reviews of 8800a7697; no rule changes): §5 leaves a lowered message
+  limit to the host's check at submission; T4 names the positions tested, since every leg runs the same code.

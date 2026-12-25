@@ -36,9 +36,6 @@ import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
-import org.yanoproject.x.framework.api.appchain.topics.TopicPayloadMessage;
-import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
-import org.yanoproject.x.framework.api.appchain.topics.TopicWriteRules;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.internal.WalletEd25519;
 
@@ -579,6 +576,8 @@ final class PaymentsHarness {
 
     /** The timestamp of the latest block applied, which a committed query reads as its block time. */
     long lastTimestamp;
+    /** The body of the last message sent, as the chain carries it. */
+    byte[] lastBody;
     /** A query context that cannot give the committed block's time (H3), as a host without it would. */
     boolean blockTimeUnavailable;
 
@@ -628,8 +627,9 @@ final class PaymentsHarness {
         List<AppMessage> appMessages = new ArrayList<>();
         for (Message message : messages) {
             long sequence = ++senderSeq;
-            byte[] body = framed(message.topic()) ? concat(topicProof, message.body())
-                    : message.body();
+            byte[] body = protectedTopic != null && AssetPaymentsContract.INTENT_TOPIC.equals(message.topic())
+                    ? protectedTopic.frame(message.body(), timestamp) : message.body();
+            lastBody = body;
             appMessages.add(AppMessage.builder()
                     .messageId(AppMessage.computeMessageId(CHAIN, message.topic(), message.sender(), sequence,
                             4_000_000_000L, body))
@@ -642,44 +642,18 @@ final class PaymentsHarness {
         prevHash = AppBlockCodec.blockHash(block);
         AppBlockExecutionContext outcomes = withOutcomes(viewed(block));
         AppBlockExecutionContext context = prefetch == null ? outcomes : outcomes.withPrefetch(prefetch);
-        run(context, topicProof == null ? appMessages : context.messages(), (target, writer, emitter) -> {
+        run(context, protectedTopic == null ? appMessages : context.messages(), (target, writer, emitter) -> {
             executing(target, context, writer, (view, state) -> target.apply(view, state, emitter));
             if (componentMode && target == machine) decideIntents(target, context, writer, emitter, componentId);
         });
     }
 
-    /**
-     * When set, the intent topic is a protected topic of the registry: a block's messages carry this write proof in
-     * front of their payload, and the machine gets the payload views that the runtime makes of them.
-     */
-    byte[] topicProof;
-
-    private boolean framed(String topic) {
-        return topicProof != null && AssetPaymentsContract.INTENT_TOPIC.equals(topic);
-    }
-
-    private static byte[] concat(byte[] first, byte[] second) {
-        byte[] out = java.util.Arrays.copyOf(first, first.length + second.length);
-        System.arraycopy(second, 0, out, first.length, second.length);
-        return out;
-    }
+    /** When set, the intent topic is a protected topic, and the machine gets the payload views the runtime makes. */
+    ProtectedTopic protectedTopic;
 
     private AppBlockExecutionContext viewed(AppBlock block) {
         AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block);
-        if (topicProof == null) return context;
-        TopicWire.EffectiveOutcome outcome = new TopicWire.EffectiveOutcome(TopicWire.OutcomeKind.POLICY,
-                new TopicWire.ResolvedPolicy(TopicWire.Writers.OPEN, List.of(), 3_600_000, "", 65_536, false), 1L,
-                List.of());
-        Map<Integer, AppMessage> views = new java.util.HashMap<>();
-        for (int i = 0; i < block.messages().size(); i++) {
-            AppMessage message = block.messages().get(i);
-            if (!framed(message.getTopic())) continue;
-            byte[] payload = java.util.Arrays.copyOfRange(message.getBody(), topicProof.length,
-                    message.getBody().length);
-            views.put(i, TopicPayloadMessage.of(message,
-                    new TopicWriteRules.Result(null, null, outcome, payload, null, null, 0)));
-        }
-        return context.withPayloadViews(views);
+        return protectedTopic == null ? context : context.withPayloadViews(protectedTopic.views(block));
     }
 
     /**

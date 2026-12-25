@@ -17,6 +17,7 @@ import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
+import org.yanoproject.x.framework.api.appchain.topics.TopicRefusal;
 import org.yanoproject.x.walletauth.BatchSignature;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
@@ -29,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -574,7 +576,8 @@ class TransferBatchTest {
         for (int threads : new int[] {0, 4}) {
             BatchFixture fixture = funded(threads);
             Signer payer = Signer.owner(alice);
-            fixture.harness.topicProof = filled(96, 1);
+            ProtectedTopic topic = new ProtectedTopic();
+            fixture.harness.protectedTopic = topic;
             List<Message> messages = new ArrayList<>();
             for (int i = 0; i < 78; i++) messages.add(payout(fixture, payer, 64).message());
             Signed skipped = payout(fixture, payer, 64);
@@ -584,8 +587,12 @@ class TransferBatchTest {
                     .containsEntry("intents.skippedOverLegBudget", 1L);
             assertThat(fixture.ledger.chain.reason(skipped.envelope())).isEqualTo(NONE);
 
-            fixture.harness.topicProof = filled(96, 2);
+            // The write proof of the skipped message is used, so only a fresh one carries the bytes again.
+            byte[] sent = fixture.harness.lastBody;
+            assertThat(topic.check(sent, fixture.harness.lastTimestamp, Set.of()).refusal())
+                    .isEqualTo(TopicRefusal.TOPIC_PROOF_REPLAYED);
             assertThat(fixture.run(skipped)).isEmpty();
+            assertThat(fixture.harness.lastBody).isNotEqualTo(sent);
             assertThat(fixture.counters()).containsEntry("intents.accepted.TRANSFER_BATCH", 79L);
         }
     }

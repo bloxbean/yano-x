@@ -5,6 +5,7 @@ import {
   batchFields, buildBatch, checkBatchSignatures, sharedTtlMs, signBatch, submitBatch, trackedBatch, type BatchLegInput
 } from '../../flows';
 import { batchLink, isComplete, parseBatchLink, payerIndex, type SharedBatch } from '../../lib/batch';
+import { ApiError } from '../../lib/api';
 import { inputTicker } from '../../lib/display';
 import { errorMessage } from '../../lib/errors';
 import { accountIdBech32, shortId } from '../../lib/ids';
@@ -203,6 +204,8 @@ function SharedView({ shared, onChange, onClose }: {
   const toSign = index >= 0 && !shared.signatures[index];
   const last = toSign && shared.signatures.filter((entry) => entry === null).length === 1;
   const untilMs = check.data?.validUntilMs ?? shared.notAfterMs;
+  // The node judged the signatures and one does not count, e.g. its session has ended: no copy can be submitted.
+  const refused = check.error instanceof ApiError && check.error.status === 422;
   const expired = untilMs <= now;
   const seconds = Math.max(0, Math.round((untilMs - now) / 1_000));
 
@@ -265,7 +268,7 @@ function SharedView({ shared, onChange, onClose }: {
       <div className="flex justify-end gap-2">
         {toSign && <Button onClick={() => void sign()} busy={action.busy} disabled={expired || !fields.rows}
           data-testid="batch-sign">{last ? 'Review, sign & submit' : 'Review & sign'}</Button>}
-        {complete && <Button busy={action.busy} disabled={expired} data-testid="batch-submit"
+        {complete && <Button busy={action.busy} disabled={expired || refused} data-testid="batch-submit"
           onClick={() => void action.run(() => submit({ ...shared, validUntilMs: untilMs }))}>Submit</Button>}
       </div>
     </div>
