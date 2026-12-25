@@ -36,7 +36,7 @@ export interface RowView {
 }
 
 const TONES: Record<TxKind, RowTone> = {
-  register: 'accent', transfer: 'accent', 'session-pay': 'cyan', 'session-authorize': 'violet', revoke: 'amber',
+  register: 'accent', transfer: 'accent', batch: 'accent', 'session-pay': 'cyan', 'session-authorize': 'violet', revoke: 'amber',
   withdraw: 'amber', rotate: 'violet', 'claim-deposit': 'lime', 'release-deposit': 'amber', deposit: 'lime',
   payout: 'lime', observation: 'default', governance: 'violet', issuer: 'rose', 'forced-transfer': 'rose', kyc: 'cyan',
   unknown: 'default',
@@ -88,6 +88,17 @@ export function rowView(tx: DecodedTx, vaults: VaultView[], networkId = 0): RowV
       return { ...base, from: account(tx.from), to: account(tx.to), ...view,
         ...(tx.kind === 'session-pay' && tx.grantId ? { extra: `session ${short(tx.grantId, 4)}` } : {}),
         ...(tx.error ? { note: tx.error } : {}) };
+    }
+    case 'batch': {
+      const batch = tx.batch;
+      if (!batch) return { ...base, from: account(tx.from), ...(tx.error ? { note: tx.error } : {}) };
+      const others = batch.payers.length - 1;
+      const oneAsset = batch.legs.every((leg) => leg.asset.policyId === batch.legs[0].asset.policyId
+        && leg.asset.assetName === batch.legs[0].asset.assetName);
+      const vault = vaultByAsset(vaults, batch.legs[0].asset);
+      const total = oneAsset && vault ? money(batch.legs.reduce((sum, leg) => sum + leg.amount, 0n), vault, '') : {};
+      return { ...base, from: account(tx.from), to: { text: `${batch.legs.length} payments` }, ...total,
+        extra: others > 0 ? `with ${others} more payer${others === 1 ? '' : 's'}` : 'all or nothing' };
     }
     case 'session-authorize': {
       const limit = tx.session?.limits[0];
@@ -149,6 +160,8 @@ export function rowView(tx: DecodedTx, vaults: VaultView[], networkId = 0): RowV
       return { ...base, from: { text: `command #${command.sequence}` },
         to: { text: command.command === 'ASSET_STATUS' ? `${vaultText} → ${command.status}`
           : command.command === 'ASSET_CONTROLS_RELAX' ? `${vaultText}: remove ${command.powers?.join(', ')}`
+            : command.command === 'FEATURE_ACTIVATE' ? (command.height === 0n ? `withdraw feature ${command.featureId}`
+              : `feature ${command.featureId} from height ${command.height}`)
             : command.command === 'PAUSE' ? 'pause the domain' : command.command === 'RESUME' ? 'resume the domain'
               : `governance action ${command.code}` } };
     }

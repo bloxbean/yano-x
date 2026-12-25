@@ -163,7 +163,7 @@ export function useDecoded(messages: ChainMessage[]): DecodedTx[] {
 }
 
 const TERMINAL = new Set(['accepted', 'rejected', 'credited', 'uncredited', 'none', 'inconsistent', 'unknown',
-  'replayed']);
+  'replayed', 'skipped']);
 
 /**
  * The outcome of a decoded message: an intent's receipt or a deposit's record, polled while the node's view is
@@ -181,7 +181,7 @@ export function useOutcome(tx: DecodedTx): { outcome?: Outcome; error?: boolean;
     queryFn: () => api!.receipt(tx.intentId!),
     enabled: intent,
     refetchInterval: (query) => intent && query.state.data ? refetch(receiptOutcome(tx.intentId!, tx.height,
-      query.state.data, source)) : false,
+      query.state.data, source, !!tx.batch)) : false,
   });
   const record = useQuery({
     queryKey: ['x-deposit', api?.chainId, tx.vaultId, tx.l1TxId, tx.outputIndex],
@@ -203,7 +203,8 @@ export function useOutcome(tx: DecodedTx): { outcome?: Outcome; error?: boolean;
       issued.data) : undefined, error: issued.isError, raw: issued.data };
   }
   if (intent) {
-    return { outcome: receipt.data ? receiptOutcome(tx.intentId!, tx.height, receipt.data, source) : undefined,
+    return { outcome: receipt.data ? receiptOutcome(tx.intentId!, tx.height, receipt.data, source, !!tx.batch)
+      : undefined,
       error: receipt.isError, raw: receipt.data };
   }
   if (deposit) {

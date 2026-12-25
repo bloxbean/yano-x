@@ -1,15 +1,17 @@
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import clsx from 'clsx';
-import { ArrowDownToLine, ArrowUpFromLine, History, KeyRound, PackageCheck, Send, Undo2, UserPlus, XCircle } from 'lucide-react';
+import { ArrowDownToLine, ArrowUpFromLine, History, KeyRound, Layers, PackageCheck, Send, Undo2, UserPlus, XCircle } from 'lucide-react';
+import { submitBatch } from '../flows';
+import { parseBatchLink } from '../lib/batch';
 import { short } from '../lib/display';
 import { describeCode } from '../lib/errors';
 import { receiptSource } from '../lib/receipts';
 import { intentState, receiptQuery, useForcedTransfers, usePayments, type Activity, type IntentActivity }
   from '../state';
 import { ForcedTransfers } from './Controls';
-import { Badge, Card, EmptyState, LiveDot } from '../ui';
-import { Stepper, type Step } from './common';
+import { Badge, Button, Card, EmptyState, ErrorBox, LiveDot } from '../ui';
+import { Stepper, useAction, type Step } from './common';
 import { ReceiptProof } from './ReceiptProof';
 import { DepositTracker } from './flows/DepositFlow';
 import { RefundHint } from './HeldDeposits';
@@ -17,7 +19,11 @@ import { RefundHint } from './HeldDeposits';
 const ICONS = {
   REGISTER_ACCOUNT: UserPlus, TRANSFER: Send, AUTHORIZE_SESSION: KeyRound, REVOKE_SESSION: XCircle,
   REQUEST_WITHDRAWAL: ArrowUpFromLine, ROTATE_OWNER: KeyRound, CLAIM_DEPOSIT: PackageCheck, RELEASE_DEPOSIT: Undo2,
+  TRANSFER_BATCH: Layers,
 } as const;
+
+/** Several blocks: a batch without a receipt by then was probably skipped. */
+const SUBMIT_AGAIN_AFTER_MS = 15_000;
 
 /** What this tab submitted, newest first, each followed to its receipt or deposit record. */
 export function ActivityFeed() {
@@ -74,7 +80,9 @@ function IntentCard({ item }: { item: IntentActivity }) {
   const final = state.state === 'accepted' || state.state === 'rejected';
   const steps: Step[] = [
     { label: session ? 'Session-signed' : 'Signed', state: 'done' },
-    { label: 'Submitted', state: 'done' },
+    // A batch signed here first waits for its other payers, whose last one submits it (ADR-078 D10).
+    item.batch?.submitted === false && !final ? { label: 'Waiting for the others', state: 'active' }
+      : { label: 'Submitted', state: 'done' },
     { label: state.state === 'rejected' ? 'Rejected' : state.state === 'expired' ? 'Expired' : 'Final',
       state: state.state === 'accepted' ? 'done' : state.state === 'pending' || state.state === 'unavailable'
         ? 'active' : 'failed' },
@@ -82,7 +90,7 @@ function IntentCard({ item }: { item: IntentActivity }) {
   const outcome = state.state === 'accepted' ? 'ACCEPTED' : state.state === 'rejected' ? `REJECTED ${state.reason}`
     : state.state === 'expired' ? 'EXPIRED' : state.state === 'unavailable' ? 'UNAVAILABLE'
       : state.state === 'unknown' ? 'OUTCOME UNAVAILABLE' : 'PENDING';
-  const summary = item.fields.find(([label]) => ['Send', 'Withdraw', 'Limit', 'Revoke grant', 'Owner (payment key)',
+  const summary = item.fields.find(([label]) => ['Send', 'Withdraw', 'Limit', 'You give', 'Revoke grant', 'Owner (payment key)',
     'Owner (stake key)', 'Deposit'].includes(label));
   return (
     <Card className={clsx('rise overflow-hidden', state.state === 'rejected' && 'border-rose/40',
@@ -111,7 +119,12 @@ function IntentCard({ item }: { item: IntentActivity }) {
           <p className="text-xs text-amber" data-testid="outcome-detail">Unavailable: {state.reason
             ?? 'the receipt could not be read.'} Still checking.</p>
         )}
-        {state.state === 'expired' && (
+        {state.state === 'pending' && item.batch?.submitted && <SubmitAgain item={item} link={item.batch.link} />}
+        {state.state === 'expired' && item.batch?.submitted === false && (
+          <p className="text-xs text-rose" data-testid="outcome-detail">Expired with no receipt on this node. Most
+            likely another payer did not sign or submit it in time, so nothing was paid.</p>
+        )}
+        {state.state === 'expired' && item.batch?.submitted !== false && (
           <p className="text-xs text-rose" data-testid="outcome-detail">No receipt is indexed on this node and the
             intent has expired. Most likely it was refused at admission or never sequenced; this node cannot prove
             that it never executed.</p>
@@ -126,5 +139,26 @@ function IntentCard({ item }: { item: IntentActivity }) {
         {final && <ReceiptProof intentId={item.intentId} source={source} view={state.receipt} />}
       </div>
     </Card>
+  );
+}
+
+/**
+ * ADR-078 D6: a block with no room skips a batch without a receipt, and the same signed bytes may be submitted again.
+ * Never a newly signed batch: the skipped one stays valid until its expiry, so both could pay.
+ */
+function SubmitAgain({ item, link }: { item: IntentActivity; link: string }) {
+  const { flow, info, now, toast } = usePayments();
+  const action = useAction();
+  if (now < item.createdAtMs + SUBMIT_AGAIN_AFTER_MS || now >= item.notAfterMs) return null;
+  return (
+    <div className="space-y-2 text-xs text-muted" data-testid="submit-again">
+      <p>No receipt yet. A full block may have skipped the batch. Submitting the same signed batch again is safe: it is
+        decided once.</p>
+      {action.error && <ErrorBox>{action.error}</ErrorBox>}
+      <Button variant="ghost" busy={action.busy} data-testid="submit-again-go" onClick={() => void action.run(async () => {
+        await submitBatch(flow(), parseBatchLink(link, info!.intentDomain));
+        toast({ tone: 'default', title: 'Batch submitted again' });
+      })}>Submit again</Button>
+    </div>
   );
 }

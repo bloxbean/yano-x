@@ -9,6 +9,7 @@
  *   IntentId           blake2b-256("yano-asset-gateway-intent-v1\0" || envelope bytes)
  *   AccountId          blake2b-224("acct\0" || credential kind || key hash)
  *   PaymentsMessageV1  [1, 0, cose_sign1, cose_key] / [1, 1, envelope, signature(64)]
+ *                      / [1, 3, envelope, [+ [0, protected, public_key, signature] / [1, signature]]] (ADR-078)
  */
 import { blake2b } from '@noble/hashes/blake2.js';
 import { concat, encode, type CborValue } from './cbor';
@@ -19,7 +20,9 @@ export const INTENT_TOPIC = 'asset-payments.intents';
 export const ACTIONS = [
   'REGISTER_ACCOUNT', 'AUTHORIZE_SESSION', 'REVOKE_SESSION', 'ROTATE_OWNER', 'TRANSFER', 'REQUEST_WITHDRAWAL',
   // ADR-065 D8, D9: owner-only, on a chain with an open vault.
-  'CLAIM_DEPOSIT', 'RELEASE_DEPOSIT'
+  'CLAIM_DEPOSIT', 'RELEASE_DEPOSIT',
+  // ADR-078: several transfers, all or nothing.
+  'TRANSFER_BATCH'
 ] as const;
 export type Action = (typeof ACTIONS)[number];
 
@@ -67,9 +70,7 @@ function checkDepositRef(envelope: Envelope): void {
 export function encodeEnvelope(envelope: Envelope): Uint8Array {
   checkDepositRef(envelope);
   const { domain } = envelope;
-  const who: CborValue[] = envelope.authorizer.kind === 'SESSION'
-    ? [1, fromHex(envelope.authorizer.grantId, 32)]
-    : [0];
+  const who = authorizerItem(envelope.authorizer);
   return encode([
     INTENT_TAG,
     BigInt(domain.networkMagic),
@@ -134,6 +135,80 @@ export function requestWithdrawalBody(vaultId: string, recipient: Uint8Array, am
 /** {@code [deposit_id]}, PaymentsBodies.DepositRef: the body of CLAIM_DEPOSIT and RELEASE_DEPOSIT (ADR-065). */
 export const depositRefBody = (depositId: string): Uint8Array => encode([fromHex(depositId, 32)]);
 
+// ------------------------------------------------------------------ batches (ADR-078)
+
+export const MAX_BATCH_LEGS = 64;
+export const MAX_BATCH_PAYERS = 16;
+/** The ledger's limit for a batch message; every other payments message is limited to 4,096 bytes. */
+export const MAX_BATCH_MESSAGE_BYTES = 8_192;
+const MAX_U64 = (1n << 64n) - 1n;
+
+export interface BatchPayer {
+  accountId: string;
+  authorizer: Authorizer;
+}
+
+export interface BatchLeg {
+  /** Index into the payers. */
+  payer: number;
+  toAccount: string;
+  asset: AssetRef;
+  amount: bigint;
+}
+
+export interface Batch {
+  payers: BatchPayer[];
+  legs: BatchLeg[];
+}
+
+/** One payer's signature over the envelope bytes; a wallet's carries its COSE protected header, never the payload. */
+export type BatchSignature =
+  | { kind: 'OWNER'; protectedHex: string; publicKeyHex: string; signatureHex: string }
+  | { kind: 'SESSION'; signatureHex: string };
+
+const authorizerItem = (who: Authorizer): CborValue[] =>
+  (who.kind === 'SESSION' ? [1, fromHex(who.grantId, 32)] : [0]);
+
+/** Throws unless the ledger's codec accepts the batch (PaymentsBodies.TransferBatch). */
+export function checkBatch({ payers, legs }: Batch): void {
+  if (legs.length < 2 || legs.length > MAX_BATCH_LEGS) throw new Error(`a batch has 2 to ${MAX_BATCH_LEGS} payments`);
+  if (payers.length < 1 || payers.length > MAX_BATCH_PAYERS) {
+    throw new Error(`a batch has at most ${MAX_BATCH_PAYERS} paying accounts`);
+  }
+  if (new Set(payers.map((payer) => payer.accountId)).size !== payers.length) throw new Error('duplicate payer');
+  let used = 0;
+  for (const leg of legs) {
+    if (leg.payer < 0 || leg.payer > used || leg.payer >= payers.length) {
+      throw new Error('payers are listed in the order the payments first use them');
+    }
+    if (leg.payer === used) used++;
+    if (leg.amount <= 0n || leg.amount > MAX_U64) throw new Error('a payment amount is positive and fits 64 bits');
+  }
+  if (used !== payers.length) throw new Error('every payer pays');
+}
+
+export function batchBody(batch: Batch): Uint8Array {
+  checkBatch(batch);
+  return encode([1, batch.payers.map((payer) => [fromHex(payer.accountId, 28), authorizerItem(payer.authorizer)]),
+    batch.legs.map((leg) => [leg.payer, fromHex(leg.toAccount, 28),
+      [fromHex(leg.asset.policyId), fromHex(leg.asset.assetName)], leg.amount])]);
+}
+
+/** The JSON form the domain API's intents/encode route accepts for the same body. */
+export function batchJson(batch: Batch): Record<string, unknown> {
+  return { payers: batch.payers, legs: batch.legs.map((leg) => ({ ...leg, amount: leg.amount.toString() })) };
+}
+
+export function batchMessage(envelopeBytes: Uint8Array, signatures: BatchSignature[]): Uint8Array {
+  const message = encode([1, 3, envelopeBytes, signatures.map((entry): CborValue[] => (entry.kind === 'OWNER'
+    ? [0, fromHex(entry.protectedHex), fromHex(entry.publicKeyHex, 32), fromHex(entry.signatureHex, 64)]
+    : [1, fromHex(entry.signatureHex, 64)]))]);
+  if (message.length > MAX_BATCH_MESSAGE_BYTES) {
+    throw new Error(`the signed batch is ${message.length} bytes; the ledger takes ${MAX_BATCH_MESSAGE_BYTES}`);
+  }
+  return message;
+}
+
 /** {@code [credential_kind, key_hash]}, WalletAuthorizer.rotationBody. */
 export function rotateOwnerBody(credentialKind: number, keyHash: string): Uint8Array {
   return encode([credentialKind, fromHex(keyHash, 28)]);
@@ -165,6 +240,9 @@ export function bodyFromJson(action: Action, json: Record<string, unknown>): Uin
     case 'RELEASE_DEPOSIT':
       if (Object.keys(json).length !== 1) throw new Error(`the ${action} body is exactly {depositId}`);
       return depositRefBody(text('depositId'));
+    case 'TRANSFER_BATCH':
+      return batchBody({ payers: json.payers as BatchPayer[], legs: (json.legs as (Omit<BatchLeg, 'amount'>
+        & { amount: string })[]).map((leg) => ({ ...leg, amount: BigInt(leg.amount) })) });
   }
 }
 

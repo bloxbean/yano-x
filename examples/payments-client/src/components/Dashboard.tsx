@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import {
-  AlertTriangle, ArrowDownToLine, ArrowUpFromLine, Blocks, CheckCircle2, KeyRound, PenLine, RefreshCw, Send, Store, UserPlus
+  AlertTriangle, ArrowDownToLine, ArrowUpFromLine, Blocks, CheckCircle2, KeyRound, Layers, PenLine, RefreshCw, Send, Store, UserPlus
 } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
@@ -17,6 +17,7 @@ import { Balances } from './Balances';
 import { HeldDeposits, infoPoint } from './HeldDeposits';
 import { useAction } from './common';
 import { OwnerAddress, ownerLabel } from './ids';
+import { BatchFlow } from './flows/BatchFlow';
 import { DepositFlow } from './flows/DepositFlow';
 import { PayRequestFlow } from './flows/PayRequestFlow';
 import { SendFlow } from './flows/SendFlow';
@@ -27,7 +28,7 @@ import { SessionsPanel } from './Sessions';
 import { WithdrawalsPanel } from './Withdrawals';
 import { ExitProofs } from './ExitProofs';
 
-type Sheet = 'deposit' | 'send' | 'withdraw' | 'session' | 'payreq' | null;
+type Sheet = 'deposit' | 'send' | 'batch' | 'withdraw' | 'session' | 'payreq' | null;
 type Tab = 'sessions' | 'withdrawals' | 'ledger';
 
 /** A connected wallet: onboarding until the account is registered, then the account's dashboard. */
@@ -47,11 +48,12 @@ export function Dashboard({ info }: { info: Info }) {
     void queries.invalidateQueries({ queryKey: ['account'] });
   }, [point, queries]);
 
-  // Opened with a payment request link: show it once the account can pay.
+  // Opened with a payment request or batch link: show it once the account can pay.
   useEffect(() => {
     if (payLink && registered && owned) {
-      setLink(takePayLink());
-      setSheet('payreq');
+      const opened = takePayLink();
+      setLink(opened);
+      setSheet(opened?.includes('#/batch?') ? 'batch' : 'payreq');
     }
   }, [payLink, registered, owned, takePayLink]);
 
@@ -96,6 +98,7 @@ export function Dashboard({ info }: { info: Info }) {
       </div>
       {sheet === 'deposit' && <DepositFlow onClose={() => setSheet(null)} />}
       {sheet === 'send' && <SendFlow onClose={() => setSheet(null)} />}
+      {sheet === 'batch' && <BatchFlow initialLink={link} onClose={() => { setSheet(null); setLink(null); }} />}
       {sheet === 'withdraw' && <WithdrawFlow onClose={() => setSheet(null)} />}
       {sheet === 'session' && <SessionFlow onClose={() => setSheet(null)} />}
       {sheet === 'payreq' && <PayRequestFlow initialLink={link} onClose={() => { setSheet(null); setLink(null); }} />}
@@ -120,6 +123,7 @@ function AccountHero({ info, onAction }: { info: Info; onAction: (sheet: Sheet) 
   const actions: { id: Exclude<Sheet, null>; label: string; icon: typeof Send; testId: string; disabled?: boolean }[] = [
     { id: 'deposit', label: 'Deposit', icon: ArrowDownToLine, testId: 'action-deposit' },
     { id: 'send', label: 'Send', icon: Send, testId: 'action-send' },
+    { id: 'batch', label: 'Batch', icon: Layers, testId: 'action-batch' },
     { id: 'session', label: 'Session', icon: KeyRound, testId: 'action-session' },
     { id: 'withdraw', label: 'Withdraw', icon: ArrowUpFromLine, testId: 'action-withdraw' },
     { id: 'payreq', label: 'Pay request', icon: Store, testId: 'action-pay-request' },

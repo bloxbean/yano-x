@@ -533,6 +533,22 @@ check the review and sign. The receipt is `ACCEPTED` once the block is final.
 A **session key** lets the browser pay small amounts within limits you set,
 without a wallet prompt; it can never withdraw.
 
+### Pay several accounts at once, or swap
+
+Choose **Batch** for 2 to 64 payments that are all made, or none is. For a
+payout, every payment is from you: sign once. For a swap, add one payment from
+you and one from the other party, sign, and send them the link. Their client
+shows what they give and get, they sign, and the last signer submits it. A shared
+batch expires after five minutes (sooner on a chain with a short maximum intent
+lifetime). Before that a wallet signature can't be taken back, even by moving
+your funds away.
+
+If one payment is refused, nothing is paid and the receipt names that payment,
+for example `INSUFFICIENT_BALANCE#2`. A block executes at most 5,000 batch
+payments. A batch it has no room for gets no receipt: submit the same signed
+batch again, never a newly signed one. In a composite application the payments
+component does not support batches.
+
 ### Withdraw
 
 <!-- illustration: payments-withdrawal -->

@@ -5,6 +5,7 @@
  */
 import { parseBlock, parseBlockPage, parseMessage, parseTip, type Block, type BlockPage, type ChainMessage,
   type Tip } from './chain';
+import type { BatchSignature } from './intents';
 import type { OutcomeProofView } from './outcomes';
 import { proofPath, type Fact, type NativeProof } from './proof';
 import type { Guidance } from './recovery';
@@ -615,6 +616,11 @@ export class PaymentsApi {
     this.post<{ envelopeHex: string; intentId: string }>('intents/encode', request);
   prepareMessage = (request: Record<string, unknown>) =>
     this.post<{ topic: string; bodyHex: string; intentId: string }>('intents/message', request);
+
+  /** The same route for a batch, which may still miss signatures: no bodyHex until it is complete (ADR-078 D10). */
+  prepareBatch = (request: { envelopeHex: string; signatures: (BatchSignature | null)[] }) =>
+    this.post<{ topic: string; bodyHex?: string; intentId: string; validUntilMs: number }>('intents/message',
+      { kind: 'BATCH', ...request });
 
   /** The host's ordinary SUBMIT route: the ledger's admission authorizes the intent again here. */
   async submit(topic: string, bodyHex: string): Promise<{ messageId: string }> {

@@ -85,7 +85,23 @@ export function txFacts(tx: DecodedTx, info: Pick<Info, 'vaults' | 'intentDomain
   push('Action', tx.action);
   push('Signed by', tx.authorizer && (tx.authorizer === 'SESSION'
     ? <span>session key of grant <Mono className="break-all text-[11px]">{tx.grantId}</Mono></span> : 'the account owner (CIP-30 signData)'));
-  push('Account', tx.from && <AccountLink id={tx.from} networkId={networkId} />);
+  if (tx.batch) {
+    const { payers, legs } = tx.batch;
+    push('Signed by', <span className="space-y-1">{payers.map((payer) => <span key={payer.accountId} className="block">
+      <AccountLink id={payer.accountId} networkId={networkId} />
+      <span className="text-[11px] text-faint">{payer.authorizer.kind === 'SESSION'
+        ? <>session key of grant <Mono className="break-all">{payer.authorizer.grantId}</Mono></>
+        : 'the account owner (CIP-30 signData)'}</span></span>)}</span>);
+    legs.forEach((leg, i) => push(`Payment ${i + 1}`, <span className="block space-y-0.5" data-testid="batch-leg">
+      <b className="font-semibold">{amountText(leg.amount, vaults.find((entry) => entry.asset.policyId === leg.asset.policyId
+        && entry.asset.assetName === leg.asset.assetName), leg.asset.policyId
+        ? `base units of ${leg.asset.policyId}.${leg.asset.assetName}` : 'lovelace')}</b>
+      <span className="block text-[11px] text-faint">from</span>
+      <AccountLink id={payers[leg.payer].accountId} networkId={networkId} />
+      <span className="block text-[11px] text-faint">to</span>
+      <AccountLink id={leg.toAccount} networkId={networkId} /></span>));
+  }
+  push('Account', !tx.batch && tx.from && <AccountLink id={tx.from} networkId={networkId} />);
   const signer = tx.authorizer === 'OWNER' && tx.signerAddress ? signerOwner(tx.signerAddress) : null;
   if (signer) {
     push(`${ownerLabel(signer)}, signer`, <span className="flex flex-col gap-1">
@@ -154,6 +170,8 @@ export function txFacts(tx: DecodedTx, info: Pick<Info, 'vaults' | 'intentDomain
       RESUME: 'resume the payments domain', ACCOUNT_HOLD: 'hold the account for every asset (ADR-066 D6)',
       ACCOUNT_RESUME: 'lift the account hold (ADR-066 D6)',
       ASSET_CONTROLS_RELAX: `remove issuer powers: ${g.powers?.join(', ') || 'none'} (ADR-066 D6)`,
+      FEATURE_ACTIVATE: g.height === 0n ? `withdraw ledger feature ${g.featureId}`
+        : `turn on ledger feature ${g.featureId} at height ${g.height} (ADR-078 D7)`,
       OTHER: `governance action ${g.code}`,
     }[g.command]);
     push('Held account', g.accountId && <AccountLink id={g.accountId} networkId={networkId} />);
@@ -261,7 +279,7 @@ function RecordPanel({ tx, outcome, raw, error }: { tx: DecodedTx; outcome?: Out
   if (verified) {
     rows = [['Outcome', verified.outcome], ['Reason', verified.reason || '—'], ['Action', verified.action],
       ['Account', <AccountLink id={verified.accountId} networkId={networkId} />],
-      ['Amount', `${verified.amount} base units`], ['Executed at height', String(verified.height)]];
+      ...(tx.batch && verified.outcome === 'ACCEPTED' ? [] : [['Amount', `${verified.amount} base units`] as [string, ReactNode]]), ['Executed at height', String(verified.height)]];
   }
   const claims = Array.isArray(receipt?.withdrawals) ? receipt.withdrawals : [];
   return (

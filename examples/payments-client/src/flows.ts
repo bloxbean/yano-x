@@ -12,7 +12,9 @@ import {
 } from './lib/api';
 import { formatUnits, toBaseUnits } from './lib/amounts';
 import { addressToBech32 } from './lib/bech32';
+import { batchLink, encodeBatchEnvelope, isComplete, openBatch, payerIndex, totalsOf, type SharedBatch } from './lib/batch';
 import type { ClientConfig } from './lib/config';
+import { detachSignature } from './lib/cose';
 import { depositDatum, verifyDeposit, type DecodedDeposit } from './lib/deposit';
 import { assetIdText, listingText, short, vaultLabel } from './lib/display';
 import { describeCode } from './lib/errors';
@@ -21,8 +23,9 @@ import type { Guidance } from './lib/recovery';
 import { fromHex, randomBytes, toHex } from './lib/hex';
 import { accountIdBech32, ownerAddress, parseAccountId, parseAddress, parseRecipient, recipientAccountId,
   shortId } from './lib/ids';
-import { bodyFromJson, credentialFromAddress, encodeEnvelope, INTENT_TOPIC, intentId, ownerMessage, PAYMENT_KEY,
-  sessionMessage, type Action, type Authorizer, type Credential, type IntentDomain } from './lib/intents';
+import { batchJson, batchMessage, bodyFromJson, credentialFromAddress, encodeEnvelope, INTENT_TOPIC, intentId, ownerMessage, PAYMENT_KEY,
+  sessionMessage, type Action, type Authorizer, type Batch, type BatchSignature, type Credential, type IntentDomain }
+  from './lib/intents';
 import { proofMismatch, type Fact } from './lib/proof';
 import { checkReceipt, receiptSource, STANDALONE_SOURCE, type ReceiptCheck } from './lib/receipts';
 
@@ -69,6 +72,8 @@ export interface Submitted {
   title: string;
   fields: Field[];
   notAfterMs: number;
+  /** A batch's link with every signature collected so far, and whether it was submitted (ADR-078 D10). */
+  batch?: { link: string; submitted: boolean };
   /** A revoke names its grant, so an accepted receipt can delete the local key. */
   grantId?: string;
   /** A claim or release names its deposit, so the activity can show the refund step (ADR-065 D9). */
@@ -119,8 +124,8 @@ export async function checkedRecipient(ctx: Pick<FlowContext, 'api' | 'info' | '
  * accounts/{id}/kyc. The ledger decides again at block time; a node that does not serve a route (404) leaves that
  * check to the ledger.
  */
-export async function checkControls(ctx: Pick<FlowContext, 'api' | 'account' | 'info'>, vaultId: string,
-                                    toAccount?: string): Promise<void> {
+export async function checkControls(ctx: Pick<FlowContext, 'api' | 'info'> & { account: { accountId: string } },
+                                    vaultId: string, toAccount?: string): Promise<void> {
   const vault = ctx.info.vaults.find((entry) => entry.vaultId === vaultId);
   const optional = async <T extends { accountId: string }>(read: () => Promise<T>, accountId: string) => {
     try {
@@ -171,11 +176,18 @@ export function actionTitle(action: Action): string {
   return {
     REGISTER_ACCOUNT: 'Register account', TRANSFER: 'Send', AUTHORIZE_SESSION: 'Authorize session',
     REVOKE_SESSION: 'Revoke session', REQUEST_WITHDRAWAL: 'Withdraw to L1', ROTATE_OWNER: 'Rotate owner',
-    CLAIM_DEPOSIT: 'Claim held deposit', RELEASE_DEPOSIT: 'Release held deposit'
+    CLAIM_DEPOSIT: 'Claim held deposit', RELEASE_DEPOSIT: 'Release held deposit', TRANSFER_BATCH: 'Batch payment'
   }[action] ?? action;
 }
 
 // ------------------------------------------------------------------ the intent pipeline
+
+/** An intent signed by one party is submitted at once: five minutes, less on a chain with a short maximum. */
+const intentTtlMs = (info: Info): number => Math.max(30_000, Math.min(300_000, info.maxIntentTtlMs - 60_000));
+
+/** The ledger's ingress topic as the node names it: the standalone intent topic, or a composite component's own. */
+const ingressTopic = (topic: unknown): string =>
+  (typeof topic === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(topic) ? topic : INTENT_TOPIC);
 
 /**
  * Encodes the intent locally, cross-checks the bytes with the node's encoder, gets the user's approval, signs, has
@@ -186,7 +198,7 @@ export async function runIntent(ctx: FlowContext, action: Action, bodyJson: Reco
   const { api, info, wallet, account } = ctx;
   if (!ownsAccount(ctx.view, ctx.credential)) throw new Error('this wallet does not own the account');
   const body = bodyFromJson(action, bodyJson);
-  const notAfterMs = Date.now() + Math.max(30_000, Math.min(300_000, info.maxIntentTtlMs - 60_000));
+  const notAfterMs = Date.now() + intentTtlMs(info);
   const nonce = toHex(randomBytes(16));
   const authorizer: Authorizer = session ? { kind: 'SESSION', grantId: session.grantId } : { kind: 'OWNER' };
   const envelope = encodeEnvelope({ domain: info.intentDomain, action, accountId: account.accountId, authorizer,
@@ -214,10 +226,7 @@ export async function runIntent(ctx: FlowContext, action: Action, bodyJson: Reco
   if (prepared.bodyHex !== toHex(wrapped) || prepared.intentId !== id) {
     throw new Error('the prepared message differs from the signed intent; refusing to submit');
   }
-  // The node names the ledger's ingress topic: the standalone intent topic, or a composite component's own ingress.
-  const topic = typeof prepared.topic === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(prepared.topic)
-    ? prepared.topic : INTENT_TOPIC;
-  await api.submit(topic, prepared.bodyHex);
+  await api.submit(ingressTopic(prepared.topic), prepared.bodyHex);
   return { intentId: id, action, title: actionTitle(action), fields, notAfterMs };
 }
 
@@ -268,6 +277,8 @@ export interface SessionInput {
   total: string;
   minutes: string;
   recipient: string;
+  /** ADR-078 D2: the key may also sign batches, including swaps, within the same limits. */
+  batches?: boolean;
 }
 
 export interface Authorized extends Submitted {
@@ -290,8 +301,9 @@ export async function authorizeSession(ctx: FlowContext, input: SessionInput): P
   const key = await generateSessionKey();
   const notAfterMs = Date.now() + Math.round(minutes * 60_000);
   const submitted = await runIntent(ctx, 'AUTHORIZE_SESSION', { sessionKey: toHex(key.publicKey),
-    actions: ['TRANSFER'], limits: [{ vaultId: vault.vaultId, perPayment: per.toString(), cumulative: total.toString() }],
-    recipients, notAfterMs }, [['Session key', toHex(key.publicKey)], ['May do', 'TRANSFER only (never withdraw)'],
+    actions: input.batches ? ['TRANSFER', 'TRANSFER_BATCH'] : ['TRANSFER'], limits: [{ vaultId: vault.vaultId, perPayment: per.toString(), cumulative: total.toString() }],
+    recipients, notAfterMs }, [['Session key', toHex(key.publicKey)], ['May do', input.batches
+    ? 'TRANSFER and TRANSFER_BATCH, including swaps (never withdraw)' : 'TRANSFER only (never withdraw)'],
     ['Limit', `${formatUnits(per, vault.decimals)} per payment, ${formatUnits(total, vault.decimals)} in total `
       + vaultLabel(vault)], ['Limit (base units)', `${per} per payment, ${total} in total`],
     ['Vault id', vault.vaultId], ['Asset id', assetIdText(vault)],
@@ -322,6 +334,190 @@ export async function sessionPay(ctx: FlowContext, session: StoredSession, vault
 
 export async function revokeSession(ctx: FlowContext, grantId: string): Promise<Submitted> {
   return { ...await runIntent(ctx, 'REVOKE_SESSION', { grantId }, [['Revoke grant', grantId]]), grantId };
+}
+
+// ------------------------------------------------------------------ batches (ADR-078)
+
+/** One payment of a new batch as typed; an empty account is the user's own. */
+export interface BatchLegInput {
+  from: string;
+  to: string;
+  vaultId: string;
+  amount: string;
+}
+
+/** At most this many recipient or controls checks at a time, so a 64-payment batch does not flood the node. */
+const CHECKS_AT_ONCE = 8;
+
+async function inChunks<T, R>(items: T[], run: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += CHECKS_AT_ONCE) {
+    results.push(...await Promise.all(items.slice(i, i + CHECKS_AT_ONCE).map(run)));
+  }
+  return results;
+}
+
+function vaultOfAsset(info: Info, asset: AssetRef): VaultView {
+  const vault = info.vaults.find((entry) => entry.asset.policyId === asset.policyId
+    && entry.asset.assetName === asset.assetName);
+  if (!vault) throw new Error(`this ledger does not list the asset ${asset.policyId}.${asset.assetName}`);
+  return vault;
+}
+
+/**
+ * Refuses a batch the ledger would refuse now for an asset's status, an unregistered account or an asset control
+ * (each payment as a transfer, ADR-078 D3). One refused payment stops the whole batch and uses it up.
+ */
+async function checkBatchLegs(ctx: Pick<FlowContext, 'api' | 'info'>, batch: Batch): Promise<void> {
+  const accounts = [...new Set([...batch.payers.map((payer) => payer.accountId),
+    ...batch.legs.map((leg) => leg.toAccount)])];
+  await inChunks(accounts, async (accountId) => {
+    if (!(await ctx.api.account(accountId)).registered) {
+      throw new Error(`the account ${accountIdBech32(accountId, networkOf(ctx.info))} is not registered on this ledger`);
+    }
+  });
+  const checks = new Map<string, () => Promise<void>>();
+  for (const leg of batch.legs) {
+    const vault = vaultOfAsset(ctx.info, leg.asset);
+    const from = batch.payers[leg.payer].accountId;
+    if (from === leg.toAccount) throw new Error('a payment goes to another account than its payer');
+    refuseStatus(vault, 'transfer');
+    checks.set(`${from}/${leg.toAccount}/${vault.vaultId}`, () =>
+      checkControls({ api: ctx.api, info: ctx.info, account: { accountId: from } }, vault.vaultId, leg.toAccount));
+  }
+  await inChunks([...checks.values()], (check) => check());
+}
+
+/** A batch's review rows, all read from the bytes to be signed: every payment, then the account's own totals. */
+export function batchFields(info: Info, shared: SharedBatch, accountId: string): Field[] {
+  const networkId = networkOf(info);
+  const { batch } = shared;
+  const name = (id: string) => (id === accountId ? 'you' : accountIdBech32(id, networkId));
+  const money = (asset: AssetRef, amount: bigint) => {
+    const vault = vaultOfAsset(info, asset);
+    return `${formatUnits(amount, vault.decimals)} ${vaultLabel(vault)}`;
+  };
+  const totals = totalsOf(batch, accountId);
+  const sum = (side: 'gives' | 'gets') => totals.filter((total) => total[side] > 0n)
+    .map((total) => money(total.asset, total[side])).join(', ') || 'nothing';
+  return [['You give', sum('gives')], ['You get', sum('gets')],
+    ...batch.legs.map((leg, i): Field => [`Payment ${i + 1}`, `${money(leg.asset, leg.amount)} from `
+      + `${name(batch.payers[leg.payer].accountId)} to ${name(leg.toAccount)} (${leg.amount} base units of `
+      + `${assetIdText(vaultOfAsset(info, leg.asset))})`]),
+    ['All or nothing', `every payment is made, or none; ${batch.payers.length} account${batch.payers.length === 1
+      ? ' signs' : 's sign'}`],
+    ...(batch.payers.length > 1 ? [['After you sign', 'the others can submit it at any time until it expires; moving '
+      + 'your funds away does not cancel it'] as Field] : [])];
+}
+
+/** How long a batch may wait for its other payers: five minutes, or half the chain's maximum when that is shorter. */
+export const sharedTtlMs = (info: Info): number => Math.min(300_000, Math.floor(info.maxIntentTtlMs / 2));
+
+/**
+ * Builds a batch from typed payments. The user's own account pays with {@code session} when one is given; every other
+ * payer signs with its wallet. Nothing is signed yet.
+ */
+export async function buildBatch(ctx: FlowContext, inputs: BatchLegInput[], session?: StoredSession): Promise<SharedBatch> {
+  const { info, account, api } = ctx;
+  const own = account.accountId;
+  const typed = [...new Set(inputs.flatMap((input) => [input.from.trim(), input.to.trim()]))];
+  const resolved = new Map((await inChunks(typed, async (text): Promise<[string, string]> => {
+    if (!text) return [text, own];
+    const to = await resolveRecipient(api, parseRecipient(text, networkOf(info)));
+    const problem = recipientProblem(to);
+    if (problem) throw new Error(`${text}: ${problem}`);
+    return [text, to.accountId];
+  })));
+  const batch: Batch = { payers: [], legs: [] };
+  inputs.forEach((input, i) => {
+    const vault = vaultById(info, input.vaultId);
+    const from = resolved.get(input.from.trim())!;
+    let payer = payerIndex(batch, from);
+    if (payer < 0) {
+      payer = batch.payers.push({ accountId: from, authorizer: session && from === own
+        ? { kind: 'SESSION', grantId: session.grantId } : { kind: 'OWNER' } }) - 1;
+    }
+    const amount = toBaseUnits(input.amount, vault.decimals);
+    if (amount <= 0n) throw new Error(`payment ${i + 1}: the amount must be more than zero`);
+    batch.legs.push({ payer, toAccount: resolved.get(input.to.trim())!, amount,
+      asset: { policyId: vault.asset.policyId, assetName: vault.asset.assetName } });
+  });
+  const ttl = batch.payers.length > 1 ? sharedTtlMs(info) : intentTtlMs(info);
+  const envelope = encodeBatchEnvelope(info.intentDomain, batch, toHex(randomBytes(16)), Date.now() + ttl);
+  return openBatch(envelope, batch.payers.map(() => null), info.intentDomain);
+}
+
+export interface BatchCheck {
+  /** The earliest of the batch's expiry and the expiries of the sessions that signed it. */
+  validUntilMs: number;
+  topic: string;
+  bodyHex?: string;
+}
+
+/** The node's check of the signatures collected so far, each as the ledger will judge it. */
+export async function checkBatchSignatures(ctx: Pick<FlowContext, 'api'>, shared: SharedBatch): Promise<BatchCheck> {
+  const prepared = await ctx.api.prepareBatch({ envelopeHex: shared.envelopeHex, signatures: shared.signatures });
+  if (prepared.intentId !== shared.intentId) throw new Error('the node checked another batch');
+  return { validUntilMs: Math.min(shared.notAfterMs, prepared.validUntilMs),
+    topic: ingressTopic(prepared.topic), bodyHex: prepared.bodyHex };
+}
+
+/**
+ * Signs a batch for the user's account: the payments are checked and reviewed as decoded from the envelope bytes, and
+ * the node's encoder must give the same bytes. Returns the batch with the added signature; nothing is submitted.
+ */
+export async function signBatch(ctx: FlowContext, shared: SharedBatch, session?: StoredSession): Promise<SharedBatch> {
+  const { info, api, account, wallet } = ctx;
+  if (!ownsAccount(ctx.view, ctx.credential)) throw new Error('this wallet does not own the account');
+  const index = payerIndex(shared.batch, account.accountId);
+  if (index < 0) throw new Error('your account pays nothing in this batch, so it does not sign');
+  if (shared.signatures[index]) throw new Error('your account has signed this batch already');
+  if (Date.now() >= shared.notAfterMs) throw new Error('this batch has expired; ask for a new one');
+  if (shared.notAfterMs > Date.now() + info.maxIntentTtlMs) throw new Error('this batch\'s expiry is too far ahead for this ledger');
+  const envelope = fromHex(shared.envelopeHex);
+  // The payments as the bytes say them, whatever the caller holds.
+  const read = openBatch(envelope, shared.signatures, info.intentDomain);
+  await checkBatchLegs(ctx, read.batch);
+  const remote = await api.encodeIntent({ action: 'TRANSFER_BATCH', nonce: read.nonce, notAfterMs: read.notAfterMs,
+    body: batchJson(read.batch) });
+  if (remote.envelopeHex !== read.envelopeHex || remote.intentId !== read.intentId) {
+    throw new Error('the node encodes this batch differently from this client; refusing to sign');
+  }
+  const who = read.batch.payers[index].authorizer;
+  let signature: BatchSignature;
+  if (who.kind === 'SESSION') {
+    if (session?.grantId !== who.grantId) throw new Error('this browser does not hold the session key this batch names');
+    signature = { kind: 'SESSION', signatureHex: toHex(await signWithSession(session.privateKey, envelope)) };
+  } else {
+    await ctx.review({ kind: 'intent', title: actionTitle('TRANSFER_BATCH'), bytesHex: read.envelopeHex,
+      fields: intentReviewFields(batchFields(info, read, account.accountId), account.accountId, info.intentDomain,
+        read.notAfterMs, read.intentId) });
+    const signed = await signEnvelope(wallet, envelope);
+    signature = detachSignature(fromHex(signed.signature), fromHex(signed.key));
+  }
+  const next = { ...read, signatures: read.signatures.map((entry, i) => (i === index ? signature : entry)) };
+  await checkBatchSignatures(ctx, next);
+  return next;
+}
+
+/** The activity entry of a batch this tab signed or submitted. */
+export function trackedBatch(ctx: Pick<FlowContext, 'info' | 'account'>, shared: SharedBatch, submitted: boolean): Submitted {
+  return { intentId: shared.intentId, action: 'TRANSFER_BATCH', title: actionTitle('TRANSFER_BATCH'),
+    fields: batchFields(ctx.info, shared, ctx.account.accountId), notAfterMs: shared.notAfterMs,
+    batch: { link: batchLink(window.location.href, shared), submitted } };
+}
+
+/**
+ * Submits a completely signed batch. Anyone may, and the same bytes may be submitted again until the expiry when a
+ * block had no room (ADR-078 D6): the batch is decided once, so a repeat never pays twice.
+ */
+export async function submitBatch(ctx: Pick<FlowContext, 'api' | 'info' | 'account'>, shared: SharedBatch): Promise<Submitted> {
+  if (!isComplete(shared)) throw new Error('some payers have not signed yet');
+  const prepared = await checkBatchSignatures(ctx, shared);
+  const body = toHex(batchMessage(fromHex(shared.envelopeHex), shared.signatures as BatchSignature[]));
+  if (prepared.bodyHex !== body) throw new Error('the prepared message differs from the signed batch; refusing to submit');
+  await ctx.api.submit(prepared.topic, body);
+  return trackedBatch(ctx, shared, true);
 }
 
 export interface WithdrawInput {
