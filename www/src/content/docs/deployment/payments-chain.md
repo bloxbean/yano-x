@@ -3,6 +3,9 @@ title: "Run a payments chain"
 description: "A live payments chain whose members agree, a deployed gateway that every member checked on L1, and a user's deposit, transfer and paid withdrawal."
 editUrl: "https://github.com/bloxbean/yano-x/edit/main/docs/appchain/deployment/payments-chain.md"
 ---
+New to payments chains? [Get started](/payments/) sets up the
+same chain in one sitting. This page explains every step, for operators.
+
 - **Goal:** set up an `asset-payments` app ledger and its Cardano gateway with
   other operators, check that every member agrees, and take a user through
   register, deposit, pay and withdraw.
@@ -106,7 +109,7 @@ with `--gateway <chain>.<field>=<value>`:
 | `continuation-floor` | 2000000 | The lovelace each vault keeps as its floor |
 
 The chain's other settings, such as `data-availability.mode` (see
-[state publication](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/STATE_PUBLICATION.md)) and node-local tuning, are given
+[state publication](/payments/state-publication/)) and node-local tuning, are given
 with `--setting`, as on any chain.
 
 One of them is fixed at genesis and worth a thought now: how many blocks' notice
@@ -232,7 +235,7 @@ and places it:
 | Node-local | `block.min-interval-ms`, `block.proposer-max-messages`, `state.mpf-node-cache.max-bytes` | Each node's starting value, in `config/node.yaml` |
 | Whole node | `execution.parallel.*` | Refused: each operator sets it in `config/local.yaml` |
 | Connector or secret | `effects.executors.*`, any key or seed | Refused: an operator's own, in `config/local.yaml` or the environment |
-| Unknown | a typo, or a removed setting | Refused: no node would read it. `seal` suggests the nearest setting when one is close |
+| Unknown | a typo, or a removed setting | Refused: no node would read it. `seal` suggests the nearest setting when one is close. Under `machines.asset-payments.` it checks values but not names, so read those again |
 
 A refusal names the chain and the setting. Fix the draft and seal again; the
 operators' cards stay valid.
@@ -608,7 +611,7 @@ The [exit app](https://github.com/bloxbean/yano-x/blob/main/examples/exit-app/RE
 builds these transactions from L1 and from proofs: proofs the payments client
 saved in the browser (on by default), proofs served by any node that still
 runs, or, in the `published` mode, proofs rebuilt from the
-[published state](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/STATE_PUBLICATION.md). It holds no key; the user's wallet
+[published state](/payments/state-publication/). It holds no key; the user's wallet
 signs. Its builder starts with the manifest file from step 14. Its `--l1` is
 an L1 indexer with the full transaction history, here DevKit's Yaci Store; a
 node's `/api/v1/` is not enough, because it does not show the inputs of the
@@ -657,4 +660,4 @@ a refusal.
 **Next:** the [payments gateway runbook](/deployment/payments-gateway-runbook/) for
 preview, preprod and mainnet, [sizing and performance](/deployment/sizing/), the
 [production guide](/deployment/production/), and
-[asset controls](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/ASSET_CONTROLS.md) for issuer-controlled tokens.
+[asset controls](/payments/asset-controls/) for issuer-controlled tokens.

@@ -11,6 +11,7 @@ machine, then set it up for real with the other operators.
 | See Yano X working | [Local showcase](/start-here/quickstart/) | Three nodes, useful data, proofs, and a console |
 | Rehearse a shared application | [`./yano.sh appchain try`](/deployment/configure/#1-practise-on-one-machine) | Every real setup step, on one machine, with three simulated operators |
 | Run an application with other operators | [Set up an application](/deployment/configure/) | Each operator runs their own node; everyone checks they have the same chain |
+| Try a payments ledger on one machine | [Get started with a payments chain](/payments/) | Three members, a Cardano gateway, and a customer who deposits, pays, swaps and withdraws |
 | Run a payments ledger with other operators | [Run a payments chain](/deployment/payments-chain/) | An `asset-payments` chain set up with the same ceremony, where its settings go, and what users do with it |
 | Run a payments gateway on preview, preprod or mainnet | [Payments gateway runbook](/deployment/payments-gateway-runbook/) | The pre-flight, budget, a preprod rehearsal, recovery, membership changes, user exits, monitoring and the mainnet gates |
 | Add or remove a member, or add another application | [Grow and change it](/deployment/add-chain/) | One command per operator, without resetting anything |

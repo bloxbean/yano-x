@@ -1,5 +1,8 @@
 # Run a payments chain
 
+New to payments chains? [Get started](../PAYMENTS_GETTING_STARTED.md) sets up the
+same chain in one sitting. This page explains every step, for operators.
+
 - **Goal:** set up an `asset-payments` app ledger and its Cardano gateway with
   other operators, check that every member agrees, and take a user through
   register, deposit, pay and withdraw.
@@ -229,7 +232,7 @@ and places it:
 | Node-local | `block.min-interval-ms`, `block.proposer-max-messages`, `state.mpf-node-cache.max-bytes` | Each node's starting value, in `config/node.yaml` |
 | Whole node | `execution.parallel.*` | Refused: each operator sets it in `config/local.yaml` |
 | Connector or secret | `effects.executors.*`, any key or seed | Refused: an operator's own, in `config/local.yaml` or the environment |
-| Unknown | a typo, or a removed setting | Refused: no node would read it. `seal` suggests the nearest setting when one is close |
+| Unknown | a typo, or a removed setting | Refused: no node would read it. `seal` suggests the nearest setting when one is close. Under `machines.asset-payments.` it checks values but not names, so read those again |
 
 A refusal names the chain and the setting. Fix the draft and seal again; the
 operators' cards stay valid.

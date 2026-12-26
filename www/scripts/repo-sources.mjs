@@ -184,6 +184,10 @@ export const loadArtifactInventory = () => readJson('config/artifacts-v1.json');
  * mapping has exactly one definition.
  */
 export const IMPORTED_DOCS = {
+  'docs/appchain/PAYMENTS_GETTING_STARTED.md': '/payments/',
+  'docs/appchain/ASSET_CONTROLS.md': '/payments/asset-controls/',
+  'docs/appchain/STATE_PUBLICATION.md': '/payments/state-publication/',
+  'docs/appchain/ANCHOR_LEADER_HANDOVER.md': '/payments/anchor-leader-handover/',
   'docs/appchain/TOPIC_POLICIES.md': '/concepts/topic-policies/',
   'docs/appchain/TOPICS_GETTING_STARTED.md': '/recipes/topics-getting-started/',
   'docs/appchain/TOPIC_SESSION_KEYS.md': '/recipes/topic-session-keys/',
