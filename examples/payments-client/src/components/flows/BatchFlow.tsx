@@ -242,7 +242,9 @@ function SharedView({ shared, onChange, onClose }: {
         <Badge tone={expired ? 'rose' : 'default'} data-testid="batch-time-left"><Clock size={12} />{' '}
           {expired ? 'expired' : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')} left`}</Badge>
       </div>
-      {check.isError && <ErrorBox data-testid="batch-check">{errorMessage(check.error)}</ErrorBox>}
+      {check.isError && <ErrorBox data-testid="batch-check">{errorMessage(check.error)}{' '}
+        <button type="button" className="font-semibold underline" onClick={() => void check.refetch()}>Check again</button>
+      </ErrorBox>}
       {!complete && index >= 0 && !toSign && !expired && (
         <div className="space-y-2 rounded-xl border border-accent/25 bg-mint/15 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">

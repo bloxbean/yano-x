@@ -28,7 +28,7 @@ to any Cardano address.
 | **Members** | The nodes that run the ledger. A threshold of them signs every block |
 | **Vault** | A Cardano script that holds the customers' deposits, one per asset |
 | **Gateway** | The vaults and the other scripts and transactions that connect the ledger to Cardano |
-| **Anchor** | The ledger's state root, recorded on Cardano. A withdrawal is paid once its block is anchored; without the operators, customers prove their claims against it |
+| **Anchor** | The ledger's state root, recorded on Cardano. A withdrawal can be paid only after its block is anchored; without the operators, customers prove their claims against it |
 | **Account** | A customer's balance on the ledger, owned by the key in their own Cardano wallet |
 | **Intent** | What a customer signs: register, pay, withdraw. The ledger answers with a **receipt** |
 
@@ -40,9 +40,11 @@ different: the issuer may freeze or move it, and the app labels it; see
 [asset controls](ASSET_CONTROLS.md).
 
 If the operators stop, customers take their funds out on Cardano with a proof.
-The proof comes from a copy the app saved in their browser, from a member that
-still runs, or, on a chain that [publishes its state](STATE_PUBLICATION.md), from
-public stores. The default chain does not publish; see
+The proof must match the last root on Cardano. It comes from a member that still
+runs, from public stores if the chain [publishes its state](STATE_PUBLICATION.md),
+or from the copy the app saves in the browser after each anchor while it is open.
+The default chain does not publish: if every member is gone and the customer's
+copy is older than the last root, that customer cannot exit. See
 [exit without the operators](deployment/payments-chain.md#exit-without-the-operators).
 
 ## 1. Create the chain
