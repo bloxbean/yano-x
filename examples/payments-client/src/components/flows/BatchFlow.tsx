@@ -191,7 +191,6 @@ function SharedView({ shared, onChange, onClose }: {
     queryFn: () => checkBatchSignatures({ api: api! }, shared),
     enabled: !!api,
     retry: false,
-    refetchInterval: (query) => (query.state.error ? 5_000 : false), // e.g. a session the node does not know yet
   });
   const fields = useMemo((): { rows?: [string, string][]; error?: string } => {
     try {

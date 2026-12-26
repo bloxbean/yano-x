@@ -565,7 +565,7 @@ A session key can sign your payments of a batch when you allowed batches while
 creating it; each payment counts toward the session's limits.
 
 An application of your own uses the same two routes of a member's node as the
-client, below `api/v1/plugins/org.yanoproject.x.asset-payments/chains/{chainId}/`:
+client, below `api/v1/plugins/org.yanoproject.x.asset-payments/chains/{chainId}/payments/`:
 `intents/encode` with the action `TRANSFER_BATCH` gives the bytes that every
 payer signs, and `intents/message` with the kind `BATCH` checks the signatures
 collected so far and, once all are there, returns the message to submit.
@@ -652,7 +652,7 @@ a refusal.
 | `config/local.yaml changes sealed consensus settings: …` from `start` | Your local file sets a sealed setting. Remove it. |
 | Members show different heights or roots | Compare `status` on every member. A member with different plugins or settings cannot agree; install the sealed release and `join` again. |
 | A deposit stays uncredited | The L1 block is not stable yet, the account was not registered, or the deposit did not pay a configured vault with the exact datum. The deposit's record (`vaults/{vaultId}/deposits/{txId}/{index}`) says which. |
-| A batch gets no receipt | A full block had no room for it. Until it expires, submit the same signed batch again (**Submit again** in the client). A newly signed one could pay twice. |
+| A batch gets no receipt | It is still waiting, this node does not show it yet, or a full block had no room for it. Until it expires, submit the same signed batch again (**Submit again** in the client). A newly signed one could pay twice. |
 | A batch is refused with a code such as `INSUFFICIENT_BALANCE#2` | Payment 2 was refused, so none was made. Correct it and sign a new batch. |
 | A withdrawal stays `RESERVED` | Its reserving block is not anchored yet, or the owner (carol) is stopped. After the exit delay it can be paid by proof. |
 | A deposit stays `CREDITED`, or a withdrawal `SETTLING`, just after a restart | The owner waits out what it submitted before the restart (section 12): at most one validity window, or 12 minutes if its record in `data/` was lost. Wait. |

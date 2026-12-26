@@ -31,14 +31,21 @@ to any Cardano address.
 | **Members** | The nodes that run the ledger. A threshold of them signs every block |
 | **Vault** | A Cardano script that holds the customers' deposits, one per asset |
 | **Gateway** | The vaults and the other scripts and transactions that connect the ledger to Cardano |
-| **Anchor** | The ledger's state root, recorded on Cardano. Withdrawals are proved against it |
+| **Anchor** | The ledger's state root, recorded on Cardano. A withdrawal is paid once its block is anchored; without the operators, customers prove their claims against it |
 | **Account** | A customer's balance on the ledger, owned by the key in their own Cardano wallet |
 | **Intent** | What a customer signs: register, pay, withdraw. The ledger answers with a **receipt** |
 
-Every payment needs the customer's own signature, and every member checks it, so
-no single operator can spend a customer's balance. A dishonest threshold of
-members could, so the members should be independent of each other. If the
-operators stop, customers take their funds out on Cardano with a proof; see
+An ordinary payment needs the customer's own signature, or that of a session key
+they authorized, and every member checks it. So no single operator can spend a
+customer's balance. A dishonest threshold of members could, so the members should
+be independent of each other. A token whose issuer has declared powers over it is
+different: the issuer may freeze or move it, and the app labels it; see
+[asset controls](/payments/asset-controls/).
+
+If the operators stop, customers take their funds out on Cardano with a proof.
+The proof comes from a copy the app saved in their browser, from a member that
+still runs, or, on a chain that [publishes its state](/payments/state-publication/), from
+public stores. The default chain does not publish; see
 [exit without the operators](/deployment/payments-chain/#exit-without-the-operators).
 
 ## 1. Create the chain
@@ -56,8 +63,9 @@ directory of the extracted distribution:
 ```
 
 This writes `paydemo.draft.yaml`: one chain named `pay`, two of three signatures
-per block, and one vault for ADA. The `anchor.*` settings record every block on
-Cardano, so that a withdrawal takes minutes; the defaults suit a public network.
+per block, and one vault for ADA. The `anchor.*` settings ask for an anchor on
+Cardano after each new block, so that a withdrawal takes minutes; the defaults suit a public network. One anchor
+can cover several blocks.
 
 Each operator makes a key and a public member card:
 
@@ -86,11 +94,14 @@ scripts unique. Then the draft is sealed:
 
 ## 2. Start the members
 
-Each operator joins with the sealed file and starts their node:
+Each operator joins with the sealed file and starts their node. Replace the
+fingerprint with the one `seal` printed after `chain fingerprint`:
 
 ```bash
+FINGERPRINT=33a8-3f75-2745-4841-2181-b363-b2f0-91cd
 for op in alice bob carol; do
-  ./yano.sh appchain join paydemo.chain --node-dir yano-node-$op --yes
+  ./yano.sh appchain join paydemo.chain --expect-fingerprint $FINGERPRINT \
+    --node-dir yano-node-$op --yes
 done
 export JAVA_OPTS=-Xmx2g
 for op in alice bob carol; do
@@ -98,8 +109,8 @@ for op in alice bob carol; do
 done
 ```
 
-Operators on separate machines compare the fingerprint on a call first and pass
-it as `--expect-fingerprint`.
+`join` refuses a file with another fingerprint. Operators on separate machines
+compare it on a call first.
 
 > **✓ You should see** `✓ Node alice is up at http://127.0.0.1:7660`, and the same
 > for bob on 7661 and carol on 7662.
@@ -155,8 +166,15 @@ PAYMENTS_NODE_URL=http://127.0.0.1:7660 npm run dev
 ```
 
 Open `http://localhost:5174/?devkit=http://localhost:10000/wallet-sdk.js` and
-connect **Yaci DevKit**, a browser wallet with funded test accounts. Any CIP-30
-wallet on the chain's network works too.
+connect **Yaci DevKit**, a browser wallet with funded test accounts. Another
+CIP-30 wallet works if it is on the chain's network and supports `signData`; the
+app says so when it does not.
+
+You need someone to pay, so make that customer first: connect, choose
+**Register** and note the account id. Then select another account at
+`http://localhost:10000/wallet`, reload the app, connect and register again: this
+is you. DevKit's wallet signs with the account selected there, so select the right
+one again before you act as the other customer.
 
 Before the wallet signs anything, the app shows what it means in plain words.
 
@@ -167,9 +185,6 @@ Before the wallet signs anything, the app shows what it means in plain words.
 | **Send** 5 ADA | You pay another registered account, by its account id or its Cardano address. The receipt reads `ACCEPTED` |
 | **Withdraw** 10 ADA | The ledger reserves the amount, carol's node pays it on Cardano, and the claim reads `PAID` |
 
-To have someone to pay, make a second customer: select another account in
-DevKit's wallet, open the app in a private window, connect and register.
-
 ### Pay several accounts at once
 
 Choose **Batch** and add 2 to 64 payments. All of them are made, or none. When
@@ -179,8 +194,9 @@ they are all yours, you sign once: a payroll or a refund run is one signature.
 
 In **Batch**, add one payment from you to the other person, and one from them to
 you, for example ADA against a token. Sign and send them the link. They see what
-they give and what they get, sign, and the swap is done. Neither side can end up
-having paid without being paid. Swapping two assets needs a chain with two
+they give and what they get, sign, and their app submits it. Wait for the receipt:
+the swap is done when it reads `ACCEPTED`. Until then nobody has paid, and neither
+side can end up having paid without being paid. Swapping two assets needs a chain with two
 vaults; see [choose your own settings](#6-choose-your-own-settings).
 
 A batch waits at most five minutes for its signatures. If the app offers
@@ -212,7 +228,7 @@ for port in 7660 7661 7662; do
 done
 ```
 
-Every customer action takes the same four steps:
+Everything a customer signs for the ledger takes the same four steps:
 
 1. `POST $PAY/intents/encode` with the action, for example `TRANSFER`, returns the
    exact bytes to sign.
@@ -221,12 +237,19 @@ Every customer action takes the same four steps:
 4. `POST /api/v1/app-chain/chains/pay/messages` submits it.
    `GET $PAY/receipts/{intentId}` then returns the outcome, with a proof.
 
-A `202` from step 4 means only that the node took the message. Wait for the
-receipt before you treat a payment as made.
+A `202` from step 4 means only that the node took the message. A payment is made
+when its receipt is `ACCEPTED`; `REJECTED` means that nothing was paid. The proof
+in the receipt is only as good as the root it leads to: a node's own root, if you
+trust that node, or a root anchored on Cardano that covers the payment.
+
+A deposit is a Cardano transaction instead: `POST $PAY/deposits/build` returns it
+unsigned, the wallet signs it with `signTx` and submits it, and
+`GET $PAY/vaults/{vaultId}/deposits/{txId}/{index}` shows when it is credited.
 
 The [client's README](https://github.com/bloxbean/yano-x/blob/main/examples/payments-client/README.md#payments-domain-api)
 lists every route. An application must also make the checks that the client makes
-before it asks for a signature; they are listed there too.
+before it asks for a signature: see
+[how an action is signed](https://github.com/bloxbean/yano-x/blob/main/examples/payments-client/README.md#how-an-action-is-signed).
 
 ## 6. Choose your own settings
 
@@ -241,12 +264,13 @@ These are part of the chain's identity. Choose them before `seal`, with
 | Whether the state is published for exits without any node | `--setting pay.machines.asset-payments.data-availability.mode=…` | see [state publication](/payments/state-publication/) |
 | Notice before a new ledger rule | `--setting pay.machines.asset-payments.feature-governance.min-activation-lag=…` | 20 blocks |
 
-`seal` checks each choice, and refuses a value that is out of range. It does not
-recognise a misspelled name under `machines.asset-payments.`, so check the
-sealed file for the names you meant.
+`seal` refuses unknown names and most wrong values, but not a misspelled name
+under `machines.asset-payments.`. Read the settings in the sealed file before
+anyone joins.
 
-A node's own tuning, such as memory, cache and threads, is not part of the chain:
-each operator sets it in `config/local.yaml` and may change it at any time. See
+A node's own tuning is not part of the chain. Each operator sets the cache and the
+threads in `config/local.yaml`, and the memory with `JAVA_OPTS`; a change takes
+effect when the node starts again. See
 [sizing and performance](/deployment/sizing/).
 
 ## Stop, restart or remove it
@@ -256,8 +280,8 @@ for op in alice bob carol; do ./yano.sh appchain stop --node-dir yano-node-$op; 
 ```
 
 `stop` keeps all data, and `start` continues where the chain stopped. To remove
-this trial, stop the nodes and delete the three `yano-node-…` directories and the
-`paydemo.*` files. The directories hold the operators' keys, so never do that on a
+this trial, stop the nodes and delete the three `yano-node-…` directories, the
+`paydemo.*` files and the three `.member` cards. The directories hold the operators' keys, so never do that on a
 chain that holds funds.
 
 ## If something does not work
