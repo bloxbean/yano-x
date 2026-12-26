@@ -407,10 +407,10 @@ The demo anchors to a devnet the cluster runs itself. In production, anchoring i
   cannot change later. In `published`, each co-signing member names at least one store run independently of the
   members, such as an auditor's or a regulator's, with `independent=true`; on a mainnet domain the node will not start
   without one, and a local `file` store never counts. Disclosed state (balances by account, claims, deposits) is
-  public in that mode. See [state publication](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/STATE_PUBLICATION.md#production-checklist).
+  public in that mode. See [state publication](/payments/state-publication/#production-checklist).
 - **The anchor leader** of a payments ledger is custody-relevant for liveness: if no anchor advance or heartbeat
   lands for `forced.heartbeat-timeout-ms`, anyone can end the domain through exit mode. Prepare a standby member and
-  follow the [leader handover runbook](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/ANCHOR_LEADER_HANDOVER.md).
+  follow the [leader handover runbook](/payments/anchor-leader-handover/).
 
 ## 8. Before you go live
 

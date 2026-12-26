@@ -296,6 +296,7 @@ final class LegacyAssetPaymentsStateMachine implements AppStateMachine {
                 case PaymentsMessageV1.Session session -> IntentEnvelopeV1.decode(session.envelope());
                 case PaymentsMessageV1.Rotation rotation -> IntentEnvelopeV1.decode(
                         CoseSign1Verifier.verify(rotation.currentSign1(), rotation.currentKey()).payload());
+                case PaymentsMessageV1.Batch ignored -> throw new IllegalArgumentException("predates ADR-078");
             };
             if (!envelope.domain().equals(settings.intentDomain())) return AdmissionResult.reject("WRONG_DOMAIN");
             if (!supported(envelope.action())) {
@@ -1238,6 +1239,7 @@ final class LegacyAssetPaymentsStateMachine implements AppStateMachine {
                     auth.authorizeSession(session.envelope(), session.signature(), grants, time);
             case PaymentsMessageV1.Rotation rotation -> auth.authorizeRotation(rotation.currentSign1(),
                     rotation.currentKey(), rotation.newSign1(), rotation.newKey(), owners, time);
+            case PaymentsMessageV1.Batch ignored -> throw new WalletAuthException("predates ADR-078");
         };
         if (!supported(authorized.envelope().action())) {
             throw new WalletAuthException("action is not supported by this ledger");

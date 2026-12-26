@@ -201,6 +201,7 @@ class AssetPaymentsOutcomeParityTest {
             case PaymentsMessageV1.Session session -> session.envelope();
             case PaymentsMessageV1.Rotation rotation ->
                     org.yanoproject.x.walletauth.CoseSign1Verifier.unverifiedPayload(rotation.currentSign1());
+            case PaymentsMessageV1.Batch batch -> batch.envelope();
         };
         return org.yanoproject.x.assets.contracts.GatewayIds.intentId(envelope);
     }

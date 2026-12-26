@@ -6,7 +6,10 @@ import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.walletauth.BatchPayer;
+import org.yanoproject.x.walletauth.BatchSignature;
 import org.yanoproject.x.walletauth.CardanoCredential;
+import org.yanoproject.x.walletauth.CoseSign1Verifier;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.SessionGrantV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
@@ -16,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * The JSON form of an intent, for clients that do not carry their own CBOR encoder (#109 §3.1: sign exact bytes,
@@ -29,6 +33,9 @@ import java.util.Locale;
  *
  * REGISTER_ACCOUNT    {}
  * TRANSFER            {"asset": {"policyId": hex, "assetName": hex}, "toAccount": hex28, "amount": "n"}
+ * TRANSFER_BATCH      {"payers": [{"accountId": hex28, "authorizer": {...}}], "legs": [{"payer": index into payers,
+ *                      "asset", "toAccount", "amount"}]}   (ADR-078; the envelope names the first payer, so the
+ *                      top-level accountId and authorizer are left out)
  * AUTHORIZE_SESSION   {"sessionKey": hex32, "actions": ["TRANSFER"], "limits": [{"vaultId", "perPayment",
  *                      "cumulative"}], "recipients": [hex28] ([] allows any), "notAfterMs": n}
  * REVOKE_SESSION      {"grantId": hex32}
@@ -52,38 +59,95 @@ final class PaymentsIntentJson {
 
     static IntentEnvelopeV1 envelope(JsonNode json, IntentEnvelopeV1.Domain domain) {
         String action = text(json, "action");
+        if (AssetPaymentsContract.TRANSFER_BATCH.equals(action)) return batch(json, domain);
         if (!AssetPaymentsContract.ACTIONS.contains(action)
                 && !AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action)) {
             throw new IllegalArgumentException("action is not one of " + AssetPaymentsContract.ACTIONS + " or "
                     + AssetPaymentsContract.OPEN_VAULT_ACTIONS);
         }
-        JsonNode who = json.path("authorizer");
-        IntentEnvelopeV1.Authorizer authorizer = switch (who.path("kind").asText("OWNER")) {
-            case "OWNER" -> new IntentEnvelopeV1.Owner();
-            case "SESSION" -> new IntentEnvelopeV1.Session(Hash32.of(hex(who, "grantId", 32)));
-            default -> throw new IllegalArgumentException("authorizer.kind is OWNER or SESSION");
-        };
+        IntentEnvelopeV1.Authorizer authorizer = authorizer(json.path("authorizer"));
         // ADR-065 D8, D9: CLAIM_DEPOSIT and RELEASE_DEPOSIT are the owner's alone; the ledger rejects a session's.
         if (AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action)
                 && !(authorizer instanceof IntentEnvelopeV1.Owner)) {
             throw new IllegalArgumentException(action + " is signed by the account's owner, never by a session");
         }
-        long notAfter = json.path("notAfterMs").asLong(-1);
-        if (!json.path("notAfterMs").canConvertToLong() || notAfter < 0) {
+        return new IntentEnvelopeV1(domain, action, hex(json, "accountId", 28), authorizer, hex(json, "nonce", 16),
+                notAfter(json), body(action, json.path("body"), domain.addressNetworkId()));
+    }
+
+    private static long notAfter(JsonNode json) {
+        JsonNode notAfter = json.path("notAfterMs");
+        if (!notAfter.isIntegralNumber() || !notAfter.canConvertToLong() || notAfter.asLong() < 0) {
             throw new IllegalArgumentException("notAfterMs must be a non-negative integer");
         }
-        return new IntentEnvelopeV1(domain, action, hex(json, "accountId", 28), authorizer, hex(json, "nonce", 16),
-                notAfter, body(action, json.path("body"), domain.addressNetworkId()));
+        return notAfter.asLong();
+    }
+
+    private static IntentEnvelopeV1.Authorizer authorizer(JsonNode who) {
+        return switch (who.path("kind").asText("OWNER")) {
+            case "OWNER" -> new IntentEnvelopeV1.Owner();
+            case "SESSION" -> new IntentEnvelopeV1.Session(Hash32.of(hex(who, "grantId", 32)));
+            default -> throw new IllegalArgumentException("authorizer.kind is OWNER or SESSION");
+        };
+    }
+
+    private static IntentEnvelopeV1 batch(JsonNode json, IntentEnvelopeV1.Domain domain) {
+        if (json.has("accountId") || json.has("authorizer")) {
+            throw new IllegalArgumentException("a TRANSFER_BATCH names its payers in the body only");
+        }
+        JsonNode body = json.path("body");
+        List<BatchPayer> payers = new ArrayList<>();
+        for (JsonNode payer : array(body, "payers")) {
+            payers.add(new BatchPayer(hex(payer, "accountId", 28), authorizer(payer.path("authorizer"))));
+        }
+        List<PaymentsBodies.TransferBatch.Leg> legs = new ArrayList<>();
+        for (JsonNode leg : array(body, "legs")) {
+            JsonNode payer = leg.path("payer");
+            if (!payer.isInt()) throw new IllegalArgumentException("a leg's payer is an index into payers");
+            legs.add(new PaymentsBodies.TransferBatch.Leg(payer.asInt(), transfer(leg)));
+        }
+        byte[] encoded = new PaymentsBodies.TransferBatch(payers, legs).encode();
+        return new IntentEnvelopeV1(domain, AssetPaymentsContract.TRANSFER_BATCH, payers.getFirst().accountId(),
+                payers.getFirst().authorizer(), hex(json, "nonce", 16), notAfter(json), encoded);
+    }
+
+    private static PaymentsBodies.Transfer transfer(JsonNode body) {
+        JsonNode asset = body.path("asset");
+        BigInteger amount = amount(body, "amount");
+        if (amount.signum() == 0 || amount.bitLength() > 64) {
+            throw new IllegalArgumentException("amount must be from 1 to 2^64 - 1");
+        }
+        return new PaymentsBodies.Transfer(AssetId.of(hex(asset, "policyId", UP_TO_32),
+                hex(asset, "assetName", UP_TO_32)), hex(body, "toAccount", 28), amount);
+    }
+
+    /** One payer's entry of a batch; a CIP-30 result must be over {@code envelope} and is kept without it. */
+    static BatchSignature batchSignature(JsonNode entry, byte[] envelope) {
+        return switch (text(entry, "kind")) {
+            case "OWNER" -> entry.has("coseSign1Hex")
+                    ? CoseSign1Verifier.detach(hex(entry, "coseSign1Hex", ANY), hex(entry, "coseKeyHex", ANY), envelope)
+                    : new BatchSignature.Owner(hex(entry, "protectedHex", ANY), hex(entry, "publicKeyHex", 32),
+                    hex(entry, "signatureHex", 64));
+            case "SESSION" -> new BatchSignature.Session(hex(entry, "signatureHex", 64));
+            default -> throw new IllegalArgumentException("a batch signature's kind is OWNER or SESSION");
+        };
+    }
+
+    static Map<String, Object> batchSignatureView(BatchSignature signature) {
+        return switch (signature) {
+            case BatchSignature.Owner owner -> Map.of("kind", "OWNER",
+                    "protectedHex", HEX.formatHex(owner.protectedHeader()),
+                    "publicKeyHex", HEX.formatHex(owner.publicKey()),
+                    "signatureHex", HEX.formatHex(owner.signature()));
+            case BatchSignature.Session session -> Map.of("kind", "SESSION",
+                    "signatureHex", HEX.formatHex(session.signature()));
+        };
     }
 
     static byte[] body(String action, JsonNode body, int networkId) {
         return switch (action) {
             case WalletAuthorizer.REGISTER_ACCOUNT -> PaymentsBodies.REGISTER_ACCOUNT.clone();
-            case AssetPaymentsContract.TRANSFER -> {
-                JsonNode asset = body.path("asset");
-                yield new PaymentsBodies.Transfer(AssetId.of(hex(asset, "policyId", UP_TO_32), hex(asset, "assetName", UP_TO_32)),
-                        hex(body, "toAccount", 28), amount(body, "amount")).encode();
-            }
+            case AssetPaymentsContract.TRANSFER -> transfer(body).encode();
             case WalletAuthorizer.AUTHORIZE_SESSION -> {
                 // Each list must be a JSON array: a scalar or null must never read as an empty list, because an
                 // empty recipient list means "any recipient". Unrestricted is an explicit [].

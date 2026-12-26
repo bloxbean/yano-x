@@ -78,7 +78,8 @@ JetBrains Mono), cards, badges and header.
 | Activity | Every action this tab submitted, followed to its receipt (`ACCEPTED`, `REJECTED <reason>` with a readable explanation, or `EXPIRED`) or deposit record, with a **Verify receipt** button. |
 | Deposit | Asset and amount, then the review decoded from the transaction, `signTx`, and a status that follows the deposit to `CREDITED` (or **HELD** for a held deposit). The asset list has the registry's dedicated vaults and lanes, each with its policy id and, for a lane, its listing source, and then **Other tokens in your wallet**: any token the wallet holds that the registry does not list. Choosing one, or a lane that is not creditable yet, shows the held warning before anything is built. |
 | Send | Recipient (account id, bech32 or hex, or a Cardano address), resolved to its account with its registration before the review; asset and amount; then the review with the address and the account in both forms. |
-| Session | Limits and expiry, one wallet prompt. The session card shows used and remaining limits, pays without a prompt, and has **Revoke**. |
+| Batch | Several payments that all happen, or none does: a payout from one account, or a swap that each payer signs in turn (see [Batch payments](#batch-payments)). |
+| Session | Limits and expiry, one wallet prompt, and whether the key may also sign batches. The session card shows used and remaining limits, pays without a prompt, and has **Revoke**. |
 | Withdraw | Amount (or everything available), the min-ADA credit a token payout carries, destination address and the `RESERVED` -> `SETTLING` -> `PAID` tracker, with the L1 payout tx link. A token withdrawal below the chain's `minQueuedVaultLovelace` is refused before signing (see below). |
 | Pay request | Paste a payment request link (or its QR payload) to preview and pay it, or make a link for your own account. |
 | Review sheet | The last step before every wallet prompt (see below). |
@@ -92,7 +93,7 @@ JetBrains Mono), cards, badges and header.
 | ![Deposit review, decoded from the transaction](docs/screenshots/06-review-deposit.png) | ![Deposit credited](docs/screenshots/07-deposit-credited.png) |
 | ![Send to an address, resolved to its account](docs/screenshots/08-send-by-address.png) | ![Transfer review with the address and the account](docs/screenshots/08-review-transfer.png) |
 | ![Authorize a session](docs/screenshots/09-session-authorize.png) | ![Withdraw](docs/screenshots/12-withdraw.png) |
-| ![Pay request](docs/screenshots/13-pay-request.png) | |
+| ![Pay request](docs/screenshots/13-pay-request.png) | ![A swap opened by the other party](docs/screenshots/batch-open.png) |
 
 ![Phone width](docs/screenshots/14-phone.png)
 
@@ -116,6 +117,34 @@ The memo is the requester's own text: it appears as "unverified" and isn't
 signed. Opening the client with such a link opens the pay sheet once the
 account is registered.
 
+### Batch payments
+
+**Batch** makes 2 to 64 payments from up to 16 accounts as one intent
+([ADR-078](../../adr/078-atomic-batch-payments.md)): every payment is made, or none.
+
+- **Payout.** Leave **From** empty in every row. You sign once and the batch is
+  submitted at once. A session key can sign it too, when you allowed that as you
+  authorized the session.
+- **Swap.** One row pays from you to the other party, another from the other
+  party to you. You sign first and send them the link or file. They open it, see
+  what they give and get, sign, and the last signer submits.
+
+```
+<client>#/batch?v=1&d=<base64url of the envelope and the signatures so far>
+```
+
+The link holds no text of its own: each party's client decodes the payments from
+the exact bytes it signs, and refuses a link for another chain. A shared batch
+is valid for five minutes, or half the chain's `max-intent-ttl-ms` when that is
+shorter. A wallet signature can't be taken back before then, even by moving the
+funds away, so sign a replacement only after the expiry.
+
+The receipt of a refused batch names the payment that stopped it, for example
+`UNKNOWN_RECIPIENT#7`, and that batch is used up. A batch that a full block had
+no room for has no receipt; the activity then offers **Submit again**, which
+sends the same signed bytes. The explorer shows a batch as one transaction with
+its payments, in the history of every account it names.
+
 ## Explorer
 
 The **Explorer** tab (`#/explorer`, next to **Wallet** in the header) is a block
@@ -129,7 +158,7 @@ without connecting a wallet.
 | Transaction (`#/explorer/tx/{messageId}`) | Every decoded field (intent id, the account and, for an owner signature, its signing key as an owner address, recipient, amount in display and base units, asset id, vault, L1 address, session terms, nonce, expiry, intent domain), the message's position, topic and sender, the raw body and signed envelope (collapsible), and the receipt or deposit record with **Verify** and any withdrawal claim with its L1 payout link. |
 | Account (`#/explorer/account/{acct…}`) | The bech32 account id with its hex, registration, the owner as an L1 address, balances with **Verify proof**, the account's transactions, and its withdrawals. |
 
-Each transaction row shows its kind (Register, Transfer, Session authorize,
+Each transaction row shows its kind (Register, Transfer, Batch payment, Session authorize,
 Session pay, Revoke session, Withdraw, Rotate owner, Deposit (L1), Payout (L1),
 L1 observation, Governance), from and to, the amount in display units, the block
 height and index, the age, the outcome (Accepted, Rejected with its code and a
@@ -392,7 +421,8 @@ A session payment skips steps 3 and 4: the browser's session key signs, with no
 review and no wallet prompt, and the grant's limits bound it.
 
 Session keys are WebCrypto Ed25519 keys with a non-extractable private key. They
-are kept in this browser profile's IndexedDB. A grant allows only `TRANSFER`,
+are kept in this browser profile's IndexedDB. A grant allows only `TRANSFER`
+(and `TRANSFER_BATCH`, if you tick it when you authorize the session),
 within its per-payment and total limits, until its expiry (at most 24 hours in
 this client) or until the owner revokes it. A session can never withdraw. The
 client deletes a local key once its grant has expired, was rejected or revoked,
@@ -440,7 +470,7 @@ pinned to the committed height the answer was read at.
 | `GET vaults/{vaultId}/deposits/{txId}/{index}` | Deposit record: `CREDITED`, `UNCREDITED` with a reason, and so on. Under a lane id or the `OpenVaultId` also `scope`, `claim`, `release` and, for a released record, `refund` |
 | `POST deposits/build` | Unsigned deposit transaction CBOR built from the wallet's `getUtxos()`, for a `vaultId` or any `asset`, with `outcome` (`CREDITED` or `HELD`); a deposit the ledger would never credit is refused (`NEVER_CREDITED`) |
 | `POST intents/encode` | Canonical envelope bytes and intent id for a JSON-described intent |
-| `POST intents/message` | `PaymentsMessageV1` body for a `signData` result or a session signature, after an advisory authorization pre-check |
+| `POST intents/message` | `PaymentsMessageV1` body for a `signData` result, a session signature or a batch's signatures, after an advisory authorization pre-check. For a batch some signatures may still be `null`; the answer then has no `bodyHex` |
 | `GET vaults/{vaultId}/controls` | ADR-066: a controlled asset's declared and current controls: powers, the admin's and each role's M-of-N key hashes, trust labels, the issuer pause, with proofs |
 | `GET accounts/{accountId}/controls` | ADR-066: the members' hold (every asset) and, per controlled asset, `frozen`, `issuerPaused`, `canSend`, `canReceive`, with proofs |
 | `GET forced-transfers?account=&before=&limit=` | ADR-066 D5: forced-transfer records, newest first, each with its proof |
@@ -666,6 +696,11 @@ asserted by `IssuerVectorsTest`, shared with the issuer console). The same file
 carries the domain API's real answers for an issuer-paused, KYC-gated asset,
 which the pre-check and KYC tests run against.
 
+For batches (ADR-078): the bytes, the detached signature and the message against
+the Java vectors, the link between payers, the totals, and the explorer. `npm run
+test:e2e:mocked` adds a swap between two browsers whose wallets sign with real
+keys, against a mocked node that verifies every signature.
+
 ## End-to-end test
 
 `e2e/payments.spec.ts` drives the client with the DevKit wallet. It covers
@@ -706,6 +741,11 @@ refresh only the explorer screenshots:
 PAYMENTS_NODE_URL=http://localhost:7480 npx playwright test e2e/explorer.spec.ts
 PAYMENTS_NODE_URL=http://localhost:7480 npm run screenshots -- -g explorer
 ```
+
+`e2e/batch-live.spec.ts` drives batch payments between two browsers whose
+injected wallets hold test keys: a swap, a payout signed by a session key, one
+with a refused payment, and one that expires. It needs two registered, funded
+accounts; its header lists the settings.
 
 ### Asset controls, against a mocked node
 

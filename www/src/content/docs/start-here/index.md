@@ -54,6 +54,7 @@ Most tutorials state their time at the top.
 | Connect existing machines using YAML | [Declarative bindings: beginner to advanced](/bindings/) |
 | Combine existing rules or add custom Java logic | [Plugin framework](/plugins/) |
 | Deliver webhooks or other external actions | [Effects](/concepts/effects/) |
+| Run a payments ledger with deposits from Cardano | [Get started with a payments chain](/payments/) |
 | Plan a multi-node deployment | [Deployment guide](/deployment/) |
 | Look up an API, artifact, or setting | [Reference shelf](/reference/shelf/) |
 | Give a coding agent project context | [AI starter pack](/ai/starter-pack/) |

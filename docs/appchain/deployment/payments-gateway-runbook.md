@@ -374,6 +374,33 @@ preprod copy of the application), and rely on it only after that.
 | Move the settlement owner | stop the current owner's node; wait until anything it submitted has landed or expired on L1: the old owner's `data/settlement-pending-ttl.pay.*` file holds the last slot of its latest submission's validity window, so wait until the L1 tip slot is past it (elapsed time alone is not the check); when that file cannot be read, wait 12 minutes instead. Make sure the new owner's node shows `up to date`; then, on the new owner, `gateway role owner paydemo --chain pay`, fund the fee wallet, restart. Exactly one member may run as owner: `status` reports `… all run as the gateway's owner; exactly one may` otherwise. This release has no command that takes the owner role back from a node: move it when the old owner leaves for good, and ask the maintainers before moving it between two members that both stay |
 | Add a relayer | `gateway role relayer paydemo --chain pay` on that member, fund, restart |
 
+### Turn on a new ledger rule
+
+A later release may bring a payments rule that changes how blocks execute. Such
+a rule has a feature id and stays off until the members approve a height for it
+(ADR-078 D7). This release knows no such feature yet; the switch ships first, so
+that every node already understands it.
+
+1. **Upgrade every node** to the build that knows the feature. Check each one:
+   `GET chains/{chain_id}/payments-governance` lists the feature under
+   `features.known`.
+2. **Approve a height.** A threshold of members submits the same command,
+   the CBOR array `[1, sequence, [10, feature_id, height]]`, to
+   `payments-governance/commands`. `sequence` is the one that
+   `payments-governance` shows, and all members use the same. The height must
+   be at least `feature-governance.min-activation-lag` blocks (default 20, a
+   setting fixed at genesis) above the block that decides it.
+3. **Check** `features.recorded` on every member before the height: each must show
+   `known: true`. To wait longer, approve a later height; to cancel, approve
+   height 0. Both work until the block before the height.
+
+From the height on, every node uses the new rule. A node whose build does not
+know it stops executing blocks and logs the feature and the height, so it cannot
+diverge; install the new build and restart it, and it catches up. If too few
+members upgraded, finality waits until a threshold has. The route refuses an
+approval for a feature its own node does not know (`UNKNOWN_FEATURE`), unless you
+add `accept-unknown-feature=true`.
+
 ## 8. Users: deposits, exits and the forced inbox
 
 **What operators publish.** Once every member shows `gateway: ready` with one

@@ -208,7 +208,7 @@ test.describe.serial('asset-payments reference client on a DevKit devnet', () =>
     await expect(firstBalance(page).getByTestId('proof-verdict')).toContainText('verified at height');
     // A receipt is an outcome record whose proof the browser checks (ADR-059 D14).
     await latest(page).getByTestId('receipt-verify').click();
-    await expect(latest(page).getByTestId('receipt-verdict')).toContainText('Verified in this browser');
+    await expect(latest(page).getByTestId('receipt-verdict')).toContainText('Proof valid in this browser');
   });
 
   test('a wallet without signData is refused with a clear message', async ({ page }) => {

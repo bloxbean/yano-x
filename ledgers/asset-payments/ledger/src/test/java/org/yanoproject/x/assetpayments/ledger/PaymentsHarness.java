@@ -372,7 +372,7 @@ final class PaymentsHarness {
      * turns it off), every block runs on it too, from the same pre-state, and must produce the same state, effects,
      * failure, admission answers and diagnostics as the machine under test.
      */
-    final AppStateMachine reference;
+    private AppStateMachine reference;
     private final TreeMap<String, byte[]> referenceState = new TreeMap<>();
     private final List<Map.Entry<EffectId, EffectIntent>> referenceEmitted = new ArrayList<>();
     private final AppEffectEmitter referenceEffects;
@@ -395,6 +395,12 @@ final class PaymentsHarness {
             target.onEffectResult(view, result, state, emitter);
             target.apply(view, state, emitter);
         }));
+    }
+
+    /** For blocks with what the frozen reference predates (ADR-078): they run on the machine alone. */
+    PaymentsHarness withoutReference() {
+        reference = null;
+        return this;
     }
 
     private interface Step {
@@ -570,6 +576,8 @@ final class PaymentsHarness {
 
     /** The timestamp of the latest block applied, which a committed query reads as its block time. */
     long lastTimestamp;
+    /** The body of the last message sent, as the chain carries it. */
+    byte[] lastBody;
     /** A query context that cannot give the committed block's time (H3), as a host without it would. */
     boolean blockTimeUnavailable;
 
@@ -619,22 +627,33 @@ final class PaymentsHarness {
         List<AppMessage> appMessages = new ArrayList<>();
         for (Message message : messages) {
             long sequence = ++senderSeq;
+            byte[] body = protectedTopic != null && AssetPaymentsContract.INTENT_TOPIC.equals(message.topic())
+                    ? protectedTopic.frame(message.body(), timestamp) : message.body();
+            lastBody = body;
             appMessages.add(AppMessage.builder()
                     .messageId(AppMessage.computeMessageId(CHAIN, message.topic(), message.sender(), sequence,
-                            4_000_000_000L, message.body()))
+                            4_000_000_000L, body))
                     .chainId(CHAIN).topic(message.topic()).sender(message.sender()).senderSeq(sequence)
-                    .expiresAt(4_000_000_000L).body(message.body())
+                    .expiresAt(4_000_000_000L).body(body)
                     .authScheme(AuthScheme.ED25519.getValue()).authProof(new byte[64]).build());
         }
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, height, prevHash, 0, new byte[0], timestamp,
                 AppBlockCodec.messagesRoot(appMessages), new byte[32], appMessages, sender, FinalityCert.empty());
         prevHash = AppBlockCodec.blockHash(block);
-        AppBlockExecutionContext outcomes = withOutcomes(AppBlockExecutionContext.fromValidatedBlock(block));
+        AppBlockExecutionContext outcomes = withOutcomes(viewed(block));
         AppBlockExecutionContext context = prefetch == null ? outcomes : outcomes.withPrefetch(prefetch);
-        run(context, appMessages, (target, writer, emitter) -> {
+        run(context, protectedTopic == null ? appMessages : context.messages(), (target, writer, emitter) -> {
             executing(target, context, writer, (view, state) -> target.apply(view, state, emitter));
             if (componentMode && target == machine) decideIntents(target, context, writer, emitter, componentId);
         });
+    }
+
+    /** When set, the intent topic is a protected topic, and the machine gets the payload views the runtime makes. */
+    ProtectedTopic protectedTopic;
+
+    private AppBlockExecutionContext viewed(AppBlock block) {
+        AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block);
+        return protectedTopic == null ? context : context.withPayloadViews(protectedTopic.views(block));
     }
 
     /**
@@ -680,8 +699,7 @@ final class PaymentsHarness {
         var executor = executorNode.executor(candidate, machine.parallelExecution(), executorPool,
                 executorThreads);
         OutcomeBuffer attempt = new OutcomeBuffer(context.block().height());
-        AppBlockExecutionContext view = AppBlockExecutionContext.fromValidatedBlock(context.block())
-                .withOutcomes(attempt, machine.id());
+        AppBlockExecutionContext view = viewed(context.block()).withOutcomes(attempt, machine.id());
         if (context.prefetchAvailable()) view = view.withPrefetch(prefetch);
         body.run(view.withParallelExecutor(executor), candidate);
         if (executor.aborted()) {

@@ -2,6 +2,7 @@ package org.yanoproject.x.assetpayments.contracts;
 
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.framework.api.appchain.replay.ReplayWindow;
+import org.yanoproject.x.walletauth.WalletAuthorizer;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
@@ -38,6 +39,8 @@ import java.util.Set;
  * ap/gov-seq                     [next]              governance commands decided so far (PaymentsGovernanceV1)
  * ap/gov-proposals               [* Proposal]        open governance proposals, at most one per proposing member
  * ap/gov-history/&lt;u64 be&gt;       DecisionV1          one write-once record per decided governance command
+ * ap/features                    [* [id, height]]    ADR-078 D7: the features members recorded, by ascending id; absent
+ *                                                    while there are none
  * ap/wind-down/&lt;VaultId&gt;         [height, block_ms]  when the vault last entered WIND_DOWN; present only while
  *                                                    it is in WIND_DOWN (RETIRED waits out the window from here)
  * ap/exit-mode                   ExitModeV1          ADR-065 D16: the finalized asset-exit-mode-v1 freeze; written
@@ -98,6 +101,8 @@ public final class AssetPaymentsContract {
     public static final String INTENT_TOPIC = "asset-payments.intents";
 
     public static final String TRANSFER = "TRANSFER";
+    /** ADR-078: transfers between several accounts, all or none; only a standalone ledger executes it (D9). */
+    public static final String TRANSFER_BATCH = WalletAuthorizer.TRANSFER_BATCH;
     /** Owner only (D14): checks feasibility, reserves and writes the claim (D7). */
     public static final String REQUEST_WITHDRAWAL = "REQUEST_WITHDRAWAL";
     /** ADR-065 D8: owner only; credits a held open-vault deposit once its lane is creditable. */
@@ -109,8 +114,10 @@ public final class AssetPaymentsContract {
     /** The user actions this ledger executes; governed commands ride {@link PaymentsGovernanceV1#TOPIC} instead. */
     public static final Set<String> ACTIONS = Set.of("REGISTER_ACCOUNT", "AUTHORIZE_SESSION",
             "REVOKE_SESSION", "ROTATE_OWNER", TRANSFER, REQUEST_WITHDRAWAL);
-    /** The only action a session grant may carry: a session never withdraws (I11). */
-    public static final Set<String> SESSION_ACTIONS = Set.of(TRANSFER);
+    /** The only actions a session grant may carry: a session never withdraws (I11). */
+    public static final Set<String> SESSION_ACTIONS = Set.of(TRANSFER, TRANSFER_BATCH);
+    /** ADR-078 D6: the most batch legs a block executes; a batch past it is skipped and stays usable. */
+    public static final int MAX_BATCH_LEGS_PER_BLOCK = 5_000;
 
     public static final int MAX_VAULTS = org.yanoproject.x.assets.contracts.ShardBootstrapObservationV1
             .MAX_DEDICATED_VAULTS;
@@ -261,6 +268,11 @@ public final class AssetPaymentsContract {
 
     public static byte[] governanceHistoryKey(long sequence) {
         return concat(PREFIX, ascii("gov-history/"), u64(sequence));
+    }
+
+    /** ADR-078 D7: the recorded features ({@link PaymentsGovernanceV1#encodeFeatures}). */
+    public static byte[] featuresKey() {
+        return concat(PREFIX, ascii("features"));
     }
 
     /** When the vault entered {@code WIND_DOWN}: the deciding block's height and timestamp (D14 retirement). */

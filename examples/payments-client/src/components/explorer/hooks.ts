@@ -163,7 +163,7 @@ export function useDecoded(messages: ChainMessage[]): DecodedTx[] {
 }
 
 const TERMINAL = new Set(['accepted', 'rejected', 'credited', 'uncredited', 'none', 'inconsistent', 'unknown',
-  'replayed']);
+  'replayed', 'skipped']);
 
 /**
  * The outcome of a decoded message: an intent's receipt or a deposit's record, polled while the node's view is
@@ -180,8 +180,13 @@ export function useOutcome(tx: DecodedTx): { outcome?: Outcome; error?: boolean;
     queryKey: ['receipt', api?.chainId, tx.intentId],
     queryFn: () => api!.receipt(tx.intentId!),
     enabled: intent,
-    refetchInterval: (query) => intent && query.state.data ? refetch(receiptOutcome(tx.intentId!, tx.height,
-      query.state.data, source)) : false,
+    refetchInterval: (query) => {
+      if (!intent || !query.state.data) return false;
+      // A batch that a full block skipped may still be submitted again, until its expiry (ADR-078 D6).
+      const { found, used } = query.state.data;
+      if (tx.batch && !found && !used && Date.now() < Number(tx.notAfterMs ?? 0n)) return 5_000;
+      return refetch(receiptOutcome(tx.intentId!, tx.height, query.state.data, source, !!tx.batch));
+    },
   });
   const record = useQuery({
     queryKey: ['x-deposit', api?.chainId, tx.vaultId, tx.l1TxId, tx.outputIndex],
@@ -203,7 +208,8 @@ export function useOutcome(tx: DecodedTx): { outcome?: Outcome; error?: boolean;
       issued.data) : undefined, error: issued.isError, raw: issued.data };
   }
   if (intent) {
-    return { outcome: receipt.data ? receiptOutcome(tx.intentId!, tx.height, receipt.data, source) : undefined,
+    return { outcome: receipt.data ? receiptOutcome(tx.intentId!, tx.height, receipt.data, source, !!tx.batch)
+      : undefined,
       error: receipt.isError, raw: receipt.data };
   }
   if (deposit) {

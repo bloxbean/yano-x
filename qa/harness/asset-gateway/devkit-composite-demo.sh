@@ -38,7 +38,7 @@ DEVKIT_PORT=${DEVKIT_PORT:-3001}
 DEVKIT_ADMIN=${DEVKIT_ADMIN:-http://localhost:10000}
 DEVKIT_STORE=${DEVKIT_STORE:-http://localhost:8080/api/v1}
 GW=${GW:-$RUN/tool/gw}
-CHAIN_GENESIS=${CHAIN_GENESIS:-0a04d7419f326ef4da40938bfe817404f4525fbbdd2611c01f78e99b5e4182a8}
+CHAIN_GENESIS=${CHAIN_GENESIS:-b43f13fcaa64d8c1b8e5f8b88507a1053c9d67e10754666bca1d1f2e6bda5393}
 export SLOT_MS=1000 ANCHOR_VALIDITY_SLOTS=120 ANCHOR_EVERY=${ANCHOR_EVERY:-1} ANCHOR_MAX_MIN=${ANCHOR_MAX_MIN:-2}
 BUNDLE=org.yanoproject.x.asset-payments
 
@@ -116,17 +116,6 @@ urls() {
   echo "payments API http://localhost:$HTTP_A/api/v1/plugins/$BUNDLE/chains/$CHAIN/payments/info"
   echo "payments client: cd examples/payments-client && PAYMENTS_NODE_URL=http://localhost:$HTTP_A PAYMENTS_CLIENT_PORT=5197 \\"
   echo "                   npm run dev -- --strictPort"
-}
-
-compile_composite() { # the composite document, compiled by the distribution's CLI against its own plugin bundles
-  gw composite-doc "$RUN/composite.yaml" "$RUN/composite-context.json" || return 1
-  (cd "$DIST" && ./yano.sh appchain bindings compile "$RUN/composite.yaml" --plugins-directory "$DIST/plugins" \
-    --context "$RUN/composite-context.json") > "$GW_DIR/composite.ir.tmp" 2> "$RUN/composite-compile.log" \
-    || { cat "$RUN/composite-compile.log" >&2; return 1; }
-  grep -Eo '^[0-9a-f]{64,}$' "$GW_DIR/composite.ir.tmp" | tail -1 > "$GW_DIR/composite.ir"
-  rm -f "$GW_DIR/composite.ir.tmp"
-  [ -s "$GW_DIR/composite.ir" ] || { echo "the compiler printed no IR (see $RUN/composite-compile.log)" >&2; return 1; }
-  log "compiled the composite: $(wc -c < "$GW_DIR/composite.ir") hex characters of binding IR"
 }
 
 phase0() {

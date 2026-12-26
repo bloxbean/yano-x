@@ -206,6 +206,21 @@ class AssetPaymentsCompositeDomainApiTest {
                 .isEqualTo(HEX.formatHex(new PaymentsMessageV1.Owner(cose[0], cose[1]).encode()));
     }
 
+    /** ADR-078 D9: a payments component takes no batch, so its routes prepare none. */
+    @Test
+    void aBatchIsNotPreparedForAComponent() throws Exception {
+        AssetPaymentsDomainApi api = api(profile(INGRESS));
+        assertThat(call(api, AssetPaymentsDomainApi.INFO, DomainHttpMethod.GET, "info", Map.of(), null, 200)
+                .path("actions").toString()).doesNotContain(AssetPaymentsContract.TRANSFER_BATCH);
+        for (Map.Entry<String, Map<String, Object>> request : Map.<String, Map<String, Object>>of(
+                "intents/encode", Map.of("action", AssetPaymentsContract.TRANSFER_BATCH),
+                "intents/message", Map.of("kind", "BATCH")).entrySet()) {
+            call(api, request.getKey().endsWith("encode") ? AssetPaymentsDomainApi.INTENT_ENCODE
+                    : AssetPaymentsDomainApi.INTENT_MESSAGE, DomainHttpMethod.POST, request.getKey(), Map.of(),
+                    request.getValue(), 422);
+        }
+    }
+
     /** A chain with two payments components has no single ledger to answer for. */
     @Test
     void aChainWithoutExactlyOnePaymentsComponentIsNotAPaymentsChain() throws Exception {
@@ -245,6 +260,8 @@ class AssetPaymentsCompositeDomainApiTest {
                             payload = profile(INGRESS);
                         } else if (path.equals("components/payments/" + PaymentsGovernanceV1.STATUS_QUERY)) {
                             payload = ledger.query(PaymentsGovernanceV1.STATUS_QUERY, params);
+                        } else if (path.equals("components/payments/" + LedgerFeatures.QUERY)) {
+                            payload = ledger.query(LedgerFeatures.QUERY, params);
                         } else {
                             throw new AppQueryException(AppQueryException.Code.UNSUPPORTED, "unsupported");
                         }
@@ -256,7 +273,9 @@ class AssetPaymentsCompositeDomainApiTest {
                 Map.of(), new byte[0]));
         assertThat(response.status()).isEqualTo(200);
         assertThat(json.readTree(response.body()).path("sequence").asLong()).isZero();
-        assertThat(paths).contains("components/payments/" + PaymentsGovernanceV1.STATUS_QUERY);
+        assertThat(json.readTree(response.body()).path("features").path("minActivationLag").asLong()).isEqualTo(20);
+        assertThat(paths).contains("components/payments/" + PaymentsGovernanceV1.STATUS_QUERY,
+                "components/payments/" + LedgerFeatures.QUERY);
     }
 
     // ------------------------------------------------------------------ helpers

@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import {
-  ArrowDownToLine, ArrowRight, ArrowUpFromLine, BadgeCheck, Banknote, CircleHelp, ExternalLink, Eye, Gavel, KeyRound, Landmark,
+  ArrowDownToLine, ArrowRight, ArrowUpFromLine, BadgeCheck, Banknote, CircleHelp, ExternalLink, Eye, Gavel, KeyRound, Landmark, Layers,
   ShieldAlert,
   PackageCheck, RefreshCw, Send, Undo2, UserPlus, XCircle, Zap, type LucideIcon
 } from 'lucide-react';
@@ -17,7 +17,7 @@ import { ReceiptProof } from '../ReceiptProof';
 import { useOutcome } from './hooks';
 
 export const KIND_ICONS: Record<TxKind, LucideIcon> = {
-  register: UserPlus, transfer: Send, 'session-pay': Zap, 'session-authorize': KeyRound, revoke: XCircle,
+  register: UserPlus, transfer: Send, batch: Layers, 'session-pay': Zap, 'session-authorize': KeyRound, revoke: XCircle,
   withdraw: ArrowUpFromLine, rotate: RefreshCw, 'claim-deposit': PackageCheck, 'release-deposit': Undo2,
   deposit: ArrowDownToLine, payout: Banknote, observation: Eye,
   governance: Landmark, issuer: ShieldAlert, 'forced-transfer': Gavel, kyc: BadgeCheck, unknown: CircleHelp,
@@ -46,10 +46,10 @@ export function OutcomeBadge({ tx, outcome, error }: { tx: DecodedTx; outcome?: 
   const label = tx.issuer && (outcome.state === 'accepted' || outcome.state === 'rejected')
     ? (outcome.state === 'accepted' ? 'Command applied' : 'Command refused') : {
     accepted: 'Accepted', rejected: 'Rejected', credited: 'Credited', uncredited: 'Uncredited', none: 'No receipt',
-    pending: 'Pending', inconsistent: 'Inconsistent', unknown: 'Outcome unavailable', replayed: 'Replay',
+    pending: 'Pending', inconsistent: 'Inconsistent', unknown: 'Outcome unavailable', replayed: 'Replay', skipped: 'Not executed',
   }[outcome.state];
   const tone = ({ accepted: 'accent', credited: 'lime', rejected: 'rose', inconsistent: 'rose', uncredited: 'amber',
-    none: 'default', pending: 'default', unknown: 'amber', replayed: 'default' } as const)[outcome.state];
+    none: 'default', pending: 'default', unknown: 'amber', replayed: 'default', skipped: 'default' } as const)[outcome.state];
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-1">
       <Badge tone={tone} title={outcome.text} data-testid="outcome">
