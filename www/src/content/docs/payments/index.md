@@ -11,7 +11,8 @@ editUrl: "https://github.com/bloxbean/yano-x/edit/main/docs/appchain/PAYMENTS_GE
   of free memory. For the wallet app you also need a source checkout of the same
   release, Node 22 and npm.
 - **Time:** about 30 minutes with a new DevKit devnet. The nodes first read
-  DevKit's whole history, so one that has run for days or weeks takes longer.
+  DevKit's whole history; 600,000 blocks, about a week of one-second blocks, took
+  about 15 minutes.
 - **Outcome:** a live payments chain with its Cardano gateway, and one customer's
   money that went from Cardano to the ledger and back.
 
@@ -120,8 +121,9 @@ done
 > `✓ Deployed; wrote the deploy record ./paydemo.pay.gateway.json`, and for each
 > member `✓ Every vault is ready on this node's ledger`.
 
-If `anchor` runs out of time while the nodes still read DevKit's history, run it
-again. While it waits, it pays nothing.
+While the nodes still read DevKit's history, `anchor` waits, and gives up after
+about 10 minutes with a message that ends in `submits nothing`. Run it again until
+it succeeds: it has paid nothing yet.
 
 Two members take on a job: carol pays withdrawals, and bob pays the ones that
 customers may claim by proof. The nodes read their roles when they start:
@@ -199,7 +201,7 @@ key:
 
 ```bash
 PAY=http://127.0.0.1:7660/api/v1/plugins/org.yanoproject.x.asset-payments/chains/pay/payments
-curl -fsS $PAY/info | jq '{chainId, domainStatus, ready: .gateway.ready, vaults: [.vaults[] | {ticker, vaultId, status}]}'
+curl -fsS $PAY/info | jq '{chainId, status: .domainStatus.status, ready: .gateway.ready, vaults: [.vaults[] | {ticker, vaultId, status}]}'
 ```
 
 Every member must report the same height and state root:
