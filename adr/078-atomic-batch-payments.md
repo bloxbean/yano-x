@@ -1,6 +1,6 @@
 # ADR-078 — Atomic batch payments and ledger feature activation
 
-- **Status:** Proposed (r10, 2026-12-26; r4 and r5 record the maintainer's answers to Q1–Q4).
+- **Status:** Accepted (2026-12-26, r11, by the maintainer). r4 and r5 record the maintainer's answers to Q1–Q4.
 - **Builds on:** ADR-059 (D13 authorization, D14 ledger and receipts), ADR-066 (D4–D6 controls, D8 composite
   component), ADR-067 (parallel execution), ADR-071 (D6 replay window), ADR app-layer/010.1 (height-gated changes).
 - **Amends:** ADR-059's non-goal "swaps, issuance or lending". Settling a swap that the parties already agreed becomes
@@ -479,3 +479,4 @@ M1–M3 ship in one release: neither the batch, the leg budget nor the switch ca
   about unchecked signatures is about executing a block, not about admission.
 - **r10** (2026-12-26, responds to the implementation reviews of 8800a7697; no rule changes): §5 leaves a lowered message
   limit to the host's check at submission; T4 names the positions tested, since every leg runs the same code.
+- **r11** (2026-12-26): accepted by the maintainer, with M1–M5 implemented; no other change.
