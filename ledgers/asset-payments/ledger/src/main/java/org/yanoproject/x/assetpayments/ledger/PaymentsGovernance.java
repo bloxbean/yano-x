@@ -79,6 +79,10 @@ import java.util.function.Function;
  * clearing {@code PAUSE} ends an issuer pause. Members never set the admin, a role, the KYC policy or a power. The
  * decision's {@code from} and {@code to} are 0 / 1 (not held / held) for a hold and the power bits for a relax.
  *
+ * <p><b>Features</b> (ADR-078 D7). {@code FEATURE_ACTIVATE} records the height from which a later ledger rule applies,
+ * postpones it, or withdraws it before that height. Whether this build knows the feature never matters here, so every
+ * build writes the same state; {@link LedgerFeatures} stops a build that would need an unknown one.
+ *
  * <p><b>Replay safety.</b> A command names the number of governance commands decided so far; deciding one, applied
  * or refused, advances that number, writes its {@link DecisionV1} history record and voids every open proposal.
  * Every input that does not count (malformed, from a non-member, stale, a repeated approval) changes nothing but the
@@ -224,7 +228,43 @@ final class PaymentsGovernance {
                     block);
             case PaymentsGovernanceV1.AssetControlsRelax relax -> relax(state, sequence, bytes, relax, approvers,
                     block);
+            case PaymentsGovernanceV1.FeatureActivate feature -> feature(state, sequence, bytes, feature, approvers,
+                    block);
         };
+    }
+
+    /** ADR-078 D7 {@code FEATURE_ACTIVATE}: the first condition that fails, in this order, is the refusal. */
+    private DecisionV1 feature(AssetAccounts.Store state, long sequence, byte[] bytes,
+                               PaymentsGovernanceV1.FeatureActivate change, List<byte[]> approvers, AppBlock block) {
+        long lag = settings.orElseThrow().minActivationLag();
+        List<PaymentsGovernanceV1.Feature> recorded = new ArrayList<>(LedgerFeatures.recorded(state));
+        Optional<PaymentsGovernanceV1.Feature> current = recorded.stream()
+                .filter(feature -> feature.id() == change.featureId()).findFirst();
+        String refusal = null;
+        if (current.isPresent() && current.get().height() <= block.height()) {
+            refusal = "ALREADY_ACTIVE";
+        } else if (change.height() == 0 && current.isEmpty()) {
+            refusal = "NOT_PENDING";
+        } else if (change.height() != 0 && current.isPresent() && change.height() <= current.get().height()) {
+            refusal = "NOT_LATER";
+        } else if (change.height() != 0 && current.isEmpty() && change.height() - lag < block.height()) {
+            refusal = "TOO_SOON";
+        } else if (current.isEmpty() && recorded.size() >= PaymentsGovernanceV1.MAX_FEATURES) {
+            refusal = "TOO_MANY_FEATURES";
+        }
+        if (refusal != null) return refused(sequence, bytes, block, approvers, Optional.empty(), 0, refusal);
+        current.ifPresent(recorded::remove);
+        if (change.height() != 0) {
+            recorded.add(new PaymentsGovernanceV1.Feature(change.featureId(), change.height()));
+            recorded.sort(java.util.Comparator.comparingLong(PaymentsGovernanceV1.Feature::id));
+        }
+        if (recorded.isEmpty()) {
+            state.delete(AssetPaymentsContract.featuresKey());
+        } else {
+            state.put(AssetPaymentsContract.featuresKey(), PaymentsGovernanceV1.encodeFeatures(recorded));
+        }
+        return new DecisionV1(sequence, bytes, block.height(), block.timestamp(), approvers, Optional.empty(), 0, 0,
+                PaymentsGovernanceV1.Outcome.APPLIED, "");
     }
 
     /** ADR-066 D6 {@code ACCOUNT_HOLD}: only on a chain whose escape hatch is configured (D1). */

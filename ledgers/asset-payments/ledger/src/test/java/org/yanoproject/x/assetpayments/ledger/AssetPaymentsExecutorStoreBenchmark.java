@@ -27,7 +27,8 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
  */
 public final class AssetPaymentsExecutorStoreBenchmark {
     /** Inside {@code max-intent-ttl-ms} (600 s) of the conformance blocks' times (1.7e12 + height x 1,000). */
-    private static final long NOT_AFTER = 1_700_000_000_000L + 100_000;
+    static final long FUNDED = 1_000_000_000L;
+    static final long NOT_AFTER = 1_700_000_000_000L + 100_000;
     /** A recipient's and the merchant's USDM leaves: a pass fails unless both received their payments. */
     private static final byte[][] PROBES = new byte[2][];
     private static final java.lang.management.ThreadMXBean CALLER =
@@ -58,9 +59,9 @@ public final class AssetPaymentsExecutorStoreBenchmark {
             List<List<StateMachineConformance.CorpusMessage>> setup = script.subList(0, 2);
             for (int repetition = 0; repetition < repetitions + 1; repetition++) {
                 // The setup blocks alone, both runs mode off: subtracted, so only the payment blocks remain.
-                double[] base = pass(setup, messages, threads, ParallelExecutionMode.OFF);
-                double[] offOff = pass(script, messages, threads, ParallelExecutionMode.OFF);
-                double[] offOn = pass(script, messages, threads, ParallelExecutionMode.ON);
+                double[] base = pass(setup, threads, ParallelExecutionMode.OFF);
+                double[] offOff = pass(script, threads, ParallelExecutionMode.OFF);
+                double[] offOn = pass(script, threads, ParallelExecutionMode.ON);
                 if (repetition > 0) { // the first is a warm-up
                     off.add(offOff[0] / 2 - base[0] / 2);
                     on.add(offOn[0] - offOff[0] / 2 - base[0] / 2);
@@ -91,11 +92,11 @@ public final class AssetPaymentsExecutorStoreBenchmark {
             registrations.add(message(wallet, WalletAuthorizer.REGISTER_ACCOUNT, PaymentsBodies.REGISTER_ACCOUNT,
                     ++nonce[0]));
         }
-        script.add(registrations);
+        script.add(OpenVaultFixture.ready(settings(), registrations)); // deposits credit only on a ready chain
         script.add(List.of(new AssetPaymentsStateMachineTest().l1(wallets.stream()
                         .map(wallet -> AssetPaymentsStateMachineTest.output(USDM_ADDRESS, wallet,
                                 AssetPaymentsStateMachineTest.lovelace(1_500_000),
-                                AssetPaymentsStateMachineTest.token(USDM, 1_000_000_000L)))
+                                AssetPaymentsStateMachineTest.token(USDM, FUNDED)))
                         .toArray(com.bloxbean.cardano.yaci.core.model.TransactionOutput[]::new)))
                 .stream().map(deposit -> new StateMachineConformance.CorpusMessage(deposit.topic(), deposit.body()))
                 .toList());
@@ -112,17 +113,16 @@ public final class AssetPaymentsExecutorStoreBenchmark {
         return script;
     }
 
-    private static StateMachineConformance.CorpusMessage message(TestWallet wallet, String action, byte[] body,
-                                                                 int nonce) {
+    static StateMachineConformance.CorpusMessage message(TestWallet wallet, String action, byte[] body, int nonce) {
         IntentEnvelopeV1 envelope = PaymentsHarness.envelope(wallet.accountId(), action, new IntentEnvelopeV1.Owner(),
                 nonce, NOT_AFTER, body);
         return new StateMachineConformance.CorpusMessage(AssetPaymentsContract.INTENT_TOPIC,
                 PaymentsHarness.owner(wallet, envelope).encode());
     }
 
-    /** One two-run pass (mode off, then {@code mode}): wall and calling-thread cpu, in ms. */
-    private static double[] pass(List<List<StateMachineConformance.CorpusMessage>> script, int messages, int threads,
-                               ParallelExecutionMode mode) {
+    /** One two-run pass (mode off, then {@code mode}): wall and calling-thread cpu in ms, and what a recipient has. */
+    static double[] pass(List<List<StateMachineConformance.CorpusMessage>> script, int threads,
+                         ParallelExecutionMode mode) {
         int largest = script.stream().mapToInt(List::size).max().orElse(1);
         long started = System.nanoTime();
         long cpu = CALLER.getCurrentThreadCpuTime();
@@ -147,7 +147,8 @@ public final class AssetPaymentsExecutorStoreBenchmark {
         long callerCpu = CALLER.getCurrentThreadCpuTime() - cpu;
         if (!result.deterministic()) throw new IllegalStateException(result.describeDivergence());
         requirePaid(result, script.size());
-        return new double[] {elapsed / 1e6, callerCpu / 1e6};
+        String recipient = result.outcomesPerRun().getLast().get((long) script.size()).stateValues().get("recipient");
+        return new double[] {elapsed / 1e6, callerCpu / 1e6, amount(recipient)};
     }
 
     /** The harness settings, with the node cache bound of {@code -Dpayments.bench.node-cache-bytes} when given. */
@@ -170,17 +171,21 @@ public final class AssetPaymentsExecutorStoreBenchmark {
         }
     }
 
-    /** Above the 1,000,000,000 USDM each account was funded with. */
+    /** Above what each account was funded with. */
     private static boolean paid(String leaf) {
-        return !"<absent>".equals(leaf) && org.yanoproject.x.assets.contracts.ExitLeafV1.decode(
-                java.util.HexFormat.of().parseHex(leaf)).amount().compareTo(BigInteger.valueOf(1_000_000_000L)) > 0;
+        return amount(leaf) > FUNDED;
+    }
+
+    private static long amount(String leaf) {
+        return "<absent>".equals(leaf) ? 0 : org.yanoproject.x.assets.contracts.ExitLeafV1.decode(
+                java.util.HexFormat.of().parseHex(leaf)).amount().longValueExact();
     }
 
     private static String samples(List<Double> values, double scale) {
         return values.stream().map(value -> String.format("%.1f", value * scale)).toList().toString();
     }
 
-    private static double median(List<Double> values) {
+    static double median(List<Double> values) {
         List<Double> sorted = values.stream().sorted().toList();
         return sorted.get(sorted.size() / 2);
     }

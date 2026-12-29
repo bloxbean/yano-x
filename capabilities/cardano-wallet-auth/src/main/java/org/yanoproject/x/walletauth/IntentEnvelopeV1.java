@@ -27,6 +27,8 @@ public record IntentEnvelopeV1(Domain domain, String action, byte[] accountId, A
     public static final int ACCOUNT_ID_BYTES = 28;
     public static final int NONCE_BYTES = 16;
     public static final int MAX_BODY_BYTES = 4_096;
+    /** ADR-078 D2: the body bound of {@link WalletAuthorizer#TRANSFER_BATCH}, the only action with a larger one. */
+    public static final int MAX_BATCH_BODY_BYTES = 8_192;
     private static final int MAX_TEXT_BYTES = 64;
 
     /** The deployment an intent is bound to. Address network id and magic are checked separately. */
@@ -44,7 +46,27 @@ public record IntentEnvelopeV1(Domain domain, String action, byte[] accountId, A
     }
 
     /** Who signed: the account owner through CIP-8, or a session key under a registered grant. */
-    public sealed interface Authorizer permits Owner, Session { }
+    public sealed interface Authorizer permits Owner, Session {
+        /** {@code [0]} for the owner, {@code [1, grant_id]} for a session. */
+        default Array item() {
+            Array who = new Array();
+            if (this instanceof Session session) {
+                who.add(AssetCbor.uint(1));
+                who.add(AssetCbor.bstr(session.grantId().bytes()));
+            } else {
+                who.add(AssetCbor.uint(0));
+            }
+            return who;
+        }
+
+        static Authorizer of(DataItem item) {
+            List<DataItem> who = AssetCbor.array(item, 1, 2).getDataItems();
+            long kind = AssetCbor.uintLong(who.get(0));
+            if (kind == 0 && who.size() == 1) return new Owner();
+            if (kind == 1 && who.size() == 2) return new Session(Hash32.of(AssetCbor.bytes(who.get(1), 32, 32)));
+            throw new WalletAuthException("unknown authorizer");
+        }
+    }
 
     public record Owner() implements Authorizer { }
 
@@ -65,8 +87,9 @@ public record IntentEnvelopeV1(Domain domain, String action, byte[] accountId, A
             throw new IllegalArgumentException("nonce must be 16 bytes");
         }
         if (notAfterMs < 0) throw new IllegalArgumentException("notAfter must be non-negative");
-        if (body == null || body.length == 0 || body.length > MAX_BODY_BYTES) {
-            throw new IllegalArgumentException("body must be 1-4096 bytes");
+        int maxBody = WalletAuthorizer.TRANSFER_BATCH.equals(action) ? MAX_BATCH_BODY_BYTES : MAX_BODY_BYTES;
+        if (body == null || body.length == 0 || body.length > maxBody) {
+            throw new IllegalArgumentException("body must be 1-" + maxBody + " bytes");
         }
         // The action body is itself canonical: one array in the strict contract subset (D13 §3).
         AssetCbor.decodeArray(body);
@@ -85,14 +108,7 @@ public record IntentEnvelopeV1(Domain domain, String action, byte[] accountId, A
         array.add(new UnicodeString(domain.applicationId()));
         array.add(new UnicodeString(action));
         array.add(AssetCbor.bstr(accountId));
-        Array who = new Array();
-        if (authorizer instanceof Session session) {
-            who.add(AssetCbor.uint(1));
-            who.add(AssetCbor.bstr(session.grantId().bytes()));
-        } else {
-            who.add(AssetCbor.uint(0));
-        }
-        array.add(who);
+        array.add(authorizer.item());
         array.add(AssetCbor.bstr(nonce));
         array.add(AssetCbor.uint(notAfterMs));
         array.add(AssetCbor.bstr(body));
@@ -114,23 +130,14 @@ public record IntentEnvelopeV1(Domain domain, String action, byte[] accountId, A
                     AssetCbor.text(items.get(3), MAX_TEXT_BYTES),
                     Hash32.of(AssetCbor.bytes(items.get(4), 32, 32)),
                     AssetCbor.text(items.get(5), MAX_TEXT_BYTES));
-            Array who = AssetCbor.array(items.get(8), 1, 2);
-            long kind = AssetCbor.uintLong(who.getDataItems().get(0));
-            Authorizer authorizer;
-            if (kind == 0 && who.getDataItems().size() == 1) {
-                authorizer = new Owner();
-            } else if (kind == 1 && who.getDataItems().size() == 2) {
-                authorizer = new Session(Hash32.of(AssetCbor.bytes(who.getDataItems().get(1), 32, 32)));
-            } else {
-                throw new WalletAuthException("unknown authorizer");
-            }
+            Authorizer authorizer = Authorizer.of(items.get(8));
             return new IntentEnvelopeV1(domain,
                     AssetCbor.text(items.get(6), MAX_TEXT_BYTES),
                     AssetCbor.bytes(items.get(7), ACCOUNT_ID_BYTES, ACCOUNT_ID_BYTES),
                     authorizer,
                     AssetCbor.bytes(items.get(9), NONCE_BYTES, NONCE_BYTES),
                     AssetCbor.uintLong(items.get(10)),
-                    AssetCbor.bytes(items.get(11), 0, MAX_BODY_BYTES));
+                    AssetCbor.bytes(items.get(11), 0, MAX_BATCH_BODY_BYTES));
         } catch (IllegalArgumentException invalid) {
             throw new WalletAuthException("invalid intent envelope: " + invalid.getMessage());
         }

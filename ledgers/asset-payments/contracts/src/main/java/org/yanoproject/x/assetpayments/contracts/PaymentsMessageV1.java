@@ -3,7 +3,9 @@ package org.yanoproject.x.assetpayments.contracts;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
+import org.yanoproject.x.walletauth.BatchSignature;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -17,6 +19,9 @@ import java.util.List;
  * payments_message_v1 = [1, 0, cose_sign1: bytes, cose_key: bytes]            ; owner, CIP-30 signData
  *                     / [1, 1, envelope: bytes, signature: bytes .size 64]    ; session key, Ed25519
  *                     / [1, 2, current_sign1, current_key, new_sign1, new_key] ; ROTATE_OWNER (D14a)
+ *                     / [1, 3, envelope: bytes, [1*16 batch_signature]]        ; TRANSFER_BATCH (ADR-078 D2)
+ * batch_signature = [0, protected: bytes .size (1..256), public_key: bytes .size 32, signature: bytes .size 64]
+ *                 / [1, signature: bytes .size 64]                             ; owner / session key, in payer order
  * </pre>
  * Strict contract CBOR subset; each COSE part is at most 16 KiB (D13 §1).
  */
@@ -96,6 +101,48 @@ public sealed interface PaymentsMessageV1 {
         }
     }
 
+    /** A batch: the envelope once, and one signature per payer, in payer order. */
+    record Batch(byte[] envelope, List<BatchSignature> signatures) implements PaymentsMessageV1 {
+        public Batch {
+            envelope = part(envelope);
+            signatures = List.copyOf(signatures);
+            if (signatures.isEmpty() || signatures.size() > PaymentsBodies.TransferBatch.MAX_PAYERS) {
+                throw new IllegalArgumentException("a batch has one signature per payer, at most "
+                        + PaymentsBodies.TransferBatch.MAX_PAYERS);
+            }
+        }
+
+        @Override public byte[] envelope() { return envelope.clone(); }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Batch that && Arrays.equals(envelope, that.envelope)
+                    && signatures.equals(that.signatures);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Arrays.hashCode(envelope) + signatures.hashCode();
+        }
+    }
+
+    /** Whether canonical bytes are of kind 3, read from their first three bytes: {@code [1, 3, _, _]}. */
+    static boolean isBatch(byte[] body) {
+        return body.length > 3 && body[0] == (byte) 0x84 && body[1] == VERSION && body[2] == 3;
+    }
+
+    /**
+     * The envelope of a kind-3 message whose array is canonical, whatever its signatures hold; throws
+     * {@link IllegalArgumentException} otherwise.
+     */
+    static byte[] batchEnvelope(byte[] body) {
+        List<DataItem> items = AssetCbor.decodeArray(body, 4, 4).getDataItems();
+        if (AssetCbor.uintLong(items.get(0)) != VERSION || AssetCbor.uintLong(items.get(1)) != 3) {
+            throw AssetCbor.malformed("not a batch message");
+        }
+        return bytes(items.get(2));
+    }
+
     default byte[] encode() {
         Array array = new Array();
         array.add(AssetCbor.uint(VERSION));
@@ -117,6 +164,13 @@ public sealed interface PaymentsMessageV1 {
                 array.add(AssetCbor.bstr(rotation.newSign1()));
                 array.add(AssetCbor.bstr(rotation.newKey()));
             }
+            case Batch batch -> {
+                array.add(AssetCbor.uint(3));
+                array.add(AssetCbor.bstr(batch.envelope()));
+                Array signatures = new Array();
+                batch.signatures().forEach(signature -> signatures.add(signatureItem(signature)));
+                array.add(signatures);
+            }
         }
         return AssetCbor.encode(array);
     }
@@ -135,7 +189,43 @@ public sealed interface PaymentsMessageV1 {
         if (kind == 2 && items.size() == 6) {
             return new Rotation(bytes(items.get(2)), bytes(items.get(3)), bytes(items.get(4)), bytes(items.get(5)));
         }
+        if (kind == 3 && items.size() == 4) {
+            List<BatchSignature> signatures = new ArrayList<>();
+            for (DataItem entry : AssetCbor.array(items.get(3), 1, PaymentsBodies.TransferBatch.MAX_PAYERS)
+                    .getDataItems()) {
+                signatures.add(signature(entry));
+            }
+            return new Batch(bytes(items.get(2)), signatures);
+        }
         throw AssetCbor.malformed("unknown payments message kind");
+    }
+
+    private static Array signatureItem(BatchSignature signature) {
+        Array item = new Array();
+        switch (signature) {
+            case BatchSignature.Owner owner -> {
+                item.add(AssetCbor.uint(0));
+                item.add(AssetCbor.bstr(owner.protectedHeader()));
+                item.add(AssetCbor.bstr(owner.publicKey()));
+            }
+            case BatchSignature.Session session -> item.add(AssetCbor.uint(1));
+        }
+        item.add(AssetCbor.bstr(signature.signature()));
+        return item;
+    }
+
+    private static BatchSignature signature(DataItem entry) {
+        List<DataItem> items = AssetCbor.array(entry, 2, 4).getDataItems();
+        long kind = AssetCbor.uintLong(items.get(0));
+        if (kind == 0 && items.size() == 4) {
+            return new BatchSignature.Owner(
+                    AssetCbor.bytes(items.get(1), 1, BatchSignature.Owner.MAX_PROTECTED_BYTES),
+                    AssetCbor.bytes(items.get(2), 32, 32), AssetCbor.bytes(items.get(3), 64, 64));
+        }
+        if (kind == 1 && items.size() == 2) {
+            return new BatchSignature.Session(AssetCbor.bytes(items.get(1), 64, 64));
+        }
+        throw AssetCbor.malformed("unknown batch signature");
     }
 
     private static byte[] bytes(DataItem item) {

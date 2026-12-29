@@ -11,7 +11,10 @@ import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.walletauth.BatchPayer;
+import org.yanoproject.x.walletauth.BatchSignature;
 import org.yanoproject.x.walletauth.CardanoCredential;
+import org.yanoproject.x.walletauth.CoseSign1Verifier;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.SessionGrantV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
@@ -24,6 +27,7 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -169,7 +173,58 @@ class PaymentsIntentVectorsTest {
                 "a deposit id is 32 bytes");
         invalid(invalid, "release-deposit-empty-body", AssetPaymentsContract.RELEASE_DEPOSIT, Optional.empty(),
                 json.createObjectNode(), new byte[] {(byte) 0x80}, "the body is exactly [deposit_id]");
+        batch(root.putObject("batch"), grant);
         return root;
+    }
+
+    /** ADR-078: a swap between a wallet (alice) and a session key (bob), with a payment to carol. */
+    void batch(ObjectNode out, Hash32 grant) {
+        PaymentsBodies.TransferBatch body = new PaymentsBodies.TransferBatch(
+                List.of(new BatchPayer(alice.accountId(), owner()),
+                        new BatchPayer(bob.accountId(), new IntentEnvelopeV1.Session(grant))),
+                List.of(leg(0, USDM, bob, "5000000"), leg(1, AssetId.ADA, alice, "18446744073709551615"),
+                        leg(0, AssetId.ADA, carol, "1")));
+        ObjectNode request = json.createObjectNode();
+        request.put("action", AssetPaymentsContract.TRANSFER_BATCH);
+        request.put("nonce", HEX.formatHex(nonce(0x0b)));
+        request.put("notAfterMs", NOT_AFTER);
+        ObjectNode bodyJson = request.putObject("body");
+        ArrayNode payers = bodyJson.putArray("payers");
+        for (BatchPayer payer : body.payers()) {
+            ObjectNode entry = payers.addObject();
+            entry.put("accountId", HEX.formatHex(payer.accountId()));
+            ObjectNode authorizer = entry.putObject("authorizer");
+            boolean session = payer.authorizer() instanceof IntentEnvelopeV1.Session;
+            authorizer.put("kind", session ? "SESSION" : "OWNER");
+            if (session) authorizer.put("grantId", grant.hex());
+        }
+        ArrayNode legs = bodyJson.putArray("legs");
+        for (PaymentsBodies.TransferBatch.Leg leg : body.legs()) {
+            ObjectNode entry = legs.addObject();
+            entry.put("payer", leg.payer());
+            entry.set("asset", asset(leg.transfer().asset()));
+            entry.put("toAccount", HEX.formatHex(leg.transfer().toAccount()));
+            entry.put("amount", leg.transfer().amount().toString());
+        }
+        byte[] bytes = PaymentsIntentJson.envelope(request, DOMAIN).encode();
+        assertThat(IntentEnvelopeV1.decode(bytes).body()).isEqualTo(body.encode());
+        byte[][] cose = alice.signData(bytes);
+        List<BatchSignature> signatures = List.of(CoseSign1Verifier.detach(cose[0], cose[1], bytes),
+                new BatchSignature.Session(WalletEd25519.sign(bytes, SESSION_SEED)));
+        out.set("request", request);
+        out.put("bodyHex", HEX.formatHex(body.encode()));
+        out.put("envelopeHex", HEX.formatHex(bytes));
+        out.put("intentId", GatewayIds.intentId(bytes).hex());
+        out.put("coseSign1Hex", HEX.formatHex(cose[0]));
+        out.put("coseKeyHex", HEX.formatHex(cose[1]));
+        out.set("signatures", json.valueToTree(signatures.stream().map(PaymentsIntentJson::batchSignatureView)
+                .map(TreeMap::new).toList()));
+        out.put("messageBodyHex", HEX.formatHex(new PaymentsMessageV1.Batch(bytes, signatures).encode()));
+    }
+
+    static PaymentsBodies.TransferBatch.Leg leg(int payer, AssetId asset, TestWallet to, String amount) {
+        return new PaymentsBodies.TransferBatch.Leg(payer,
+                new PaymentsBodies.Transfer(asset, to.accountId(), new BigInteger(amount)));
     }
 
     ObjectNode body(String depositId, String extra) {

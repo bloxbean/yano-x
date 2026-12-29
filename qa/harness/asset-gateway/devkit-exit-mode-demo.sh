@@ -49,7 +49,7 @@ export GW_KEYSET=${GW_KEYSET:-$KEYSET} GW_USERS=${GW_USERS:-$USERS}
 # The shortest timeouts the scripts accept (ADR-059 D8g §8), recorded by derive.
 export GW_HEARTBEAT_MS=86400000 GW_FORCED_DEADLINE_MS=86400000 GW_MAX_PAUSE_MS=259200000
 GW=${GW:-$RUN/tool/gw}
-CHAIN_GENESIS=${CHAIN_GENESIS:-0a04d7419f326ef4da40938bfe817404f4525fbbdd2611c01f78e99b5e4182a8}
+CHAIN_GENESIS=${CHAIN_GENESIS:-b43f13fcaa64d8c1b8e5f8b88507a1053c9d67e10754666bca1d1f2e6bda5393}
 # One-second L1 slots and one-hour epochs; anchors every app block, validity windows of 2 minutes.
 export SLOT_MS=1000 ANCHOR_VALIDITY_SLOTS=120 ANCHOR_EVERY=1 ANCHOR_MAX_MIN=2 EPOCH_LENGTH=3600
 BUNDLE=org.yanoproject.x.asset-payments

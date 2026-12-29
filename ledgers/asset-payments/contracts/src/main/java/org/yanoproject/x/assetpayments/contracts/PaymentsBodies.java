@@ -7,7 +7,10 @@ import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.Quantities;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
+import org.yanoproject.x.walletauth.BatchPayer;
+import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.SessionGrantV1;
+import org.yanoproject.x.walletauth.WalletAuthException;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -24,6 +27,8 @@ import java.util.Set;
  * <pre>
  * register_account_body  = []
  * transfer_body          = [asset: [policy_id, asset_name], to_account: bytes .size 28, amount: positive_u64]
+ * transfer_batch_body    = [1, [1*16 [account: bytes .size 28, authorizer]],                       ; ADR-078 D1
+ *                              [2*64 [payer: uint, to_account: bytes .size 28, [policy_id, asset_name], amount]]]
  * authorize_session_body = [session_key: bytes .size 32, [+ action: tstr], [* [vault_id, per_payment, cumulative]],
  *                           [* recipient_account: bytes .size 28], not_after_ms: uint]
  * revoke_session_body    = [grant_id: hash32]
@@ -86,6 +91,97 @@ public final class PaymentsBodies {
                 return new Transfer(PaymentsBodies.asset(items.get(0)), AssetCbor.bytes(items.get(1), 28, 28),
                         AssetCbor.uint(items.get(2), Quantities.MAX_U64));
             } catch (ArithmeticException invalid) {
+                throw AssetCbor.malformed(invalid.getMessage());
+            }
+        }
+    }
+
+    /**
+     * ADR-078 D1: transfers that all happen or none, in order. A leg names its payer by position in {@code payers}.
+     * The payers are distinct and listed in the order in which the legs first use them, each used at least once, so
+     * one set of legs has one encoding.
+     */
+    public record TransferBatch(List<BatchPayer> payers, List<Leg> legs) {
+        public static final int VERSION = 1;
+        public static final int MAX_PAYERS = 16;
+        public static final int MIN_LEGS = 2;
+        public static final int MAX_LEGS = 64;
+
+        /** One transfer of the batch, paid by the account at {@code payer}. */
+        public record Leg(int payer, Transfer transfer) {
+            public Leg {
+                Objects.requireNonNull(transfer, "transfer");
+            }
+        }
+
+        public TransferBatch {
+            payers = List.copyOf(payers);
+            legs = List.copyOf(legs);
+            if (payers.isEmpty() || payers.size() > MAX_PAYERS) {
+                throw new IllegalArgumentException("a batch has 1-" + MAX_PAYERS + " payers");
+            }
+            if (legs.size() < MIN_LEGS || legs.size() > MAX_LEGS) {
+                throw new IllegalArgumentException("a batch has " + MIN_LEGS + "-" + MAX_LEGS + " legs");
+            }
+            for (int i = 0; i < payers.size(); i++) {
+                byte[] accountId = payers.get(i).accountId();
+                if (payers.subList(0, i).stream().anyMatch(earlier -> Arrays.equals(earlier.accountId(), accountId))) {
+                    throw new IllegalArgumentException("duplicate payer");
+                }
+            }
+            int used = 0;
+            for (Leg leg : legs) {
+                if (leg.payer() < 0 || leg.payer() > used || leg.payer() >= payers.size()) {
+                    throw new IllegalArgumentException("payers are listed in the order the legs first use them");
+                }
+                if (leg.payer() == used) used++;
+            }
+            if (used != payers.size()) throw new IllegalArgumentException("every payer pays a leg");
+        }
+
+        public byte[] encode() {
+            Array payerItems = new Array();
+            for (BatchPayer payer : payers) {
+                Array item = new Array();
+                item.add(AssetCbor.bstr(payer.accountId()));
+                item.add(payer.authorizer().item());
+                payerItems.add(item);
+            }
+            Array legItems = new Array();
+            for (Leg leg : legs) {
+                Array item = new Array();
+                item.add(AssetCbor.uint(leg.payer()));
+                item.add(AssetCbor.bstr(leg.transfer().toAccount()));
+                item.add(assetItem(leg.transfer().asset()));
+                item.add(AssetCbor.uint(leg.transfer().amount()));
+                legItems.add(item);
+            }
+            Array array = new Array();
+            array.add(AssetCbor.uint(VERSION));
+            array.add(payerItems);
+            array.add(legItems);
+            return AssetCbor.encode(array);
+        }
+
+        public static TransferBatch decode(byte[] body) {
+            List<DataItem> items = AssetCbor.decodeArray(body, 3).getDataItems();
+            if (AssetCbor.uintLong(items.get(0)) != VERSION) throw AssetCbor.malformed("batch body version");
+            try {
+                List<BatchPayer> payers = new ArrayList<>();
+                for (DataItem entry : AssetCbor.array(items.get(1), 1, MAX_PAYERS).getDataItems()) {
+                    List<DataItem> payer = AssetCbor.array(entry, 2, 2).getDataItems();
+                    payers.add(new BatchPayer(AssetCbor.bytes(payer.get(0), 28, 28),
+                            IntentEnvelopeV1.Authorizer.of(payer.get(1))));
+                }
+                List<Leg> legs = new ArrayList<>();
+                for (DataItem entry : AssetCbor.array(items.get(2), MIN_LEGS, MAX_LEGS).getDataItems()) {
+                    List<DataItem> leg = AssetCbor.array(entry, 4, 4).getDataItems();
+                    int payer = AssetCbor.uint(leg.get(0), BigInteger.valueOf(MAX_PAYERS - 1L)).intValueExact();
+                    legs.add(new Leg(payer, new Transfer(asset(leg.get(2)), AssetCbor.bytes(leg.get(1), 28, 28),
+                            AssetCbor.uint(leg.get(3), Quantities.MAX_U64))));
+                }
+                return new TransferBatch(payers, legs);
+            } catch (ArithmeticException | WalletAuthException invalid) {
                 throw AssetCbor.malformed(invalid.getMessage());
             }
         }

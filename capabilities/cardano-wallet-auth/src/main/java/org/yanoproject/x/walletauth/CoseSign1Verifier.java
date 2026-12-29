@@ -74,9 +74,56 @@ public final class CoseSign1Verifier {
         return new Verified(parsed.credential(), parsed.address(), parsed.publicKey(), parsed.payload());
     }
 
+    /**
+     * The same profile for a signature whose payload travels apart (ADR-078 D2): {@code protectedHeader} exactly as
+     * signed, and the raw Ed25519 public key. The unprotected header does not travel: it is not signed, and a wallet
+     * that hashed the payload signed other bytes, so its signature does not verify.
+     */
+    public static Verified verifyDetached(byte[] protectedHeader, byte[] publicKey, byte[] signature, byte[] payload) {
+        Parsed parsed = parseDetached(protectedHeader, publicKey, signature, payload);
+        if (!WalletEd25519.verify(parsed.signature(), parsed.toVerify(), parsed.publicKey())) {
+            throw new WalletAuthException("signature does not verify");
+        }
+        return new Verified(parsed.credential(), parsed.address(), parsed.publicKey(), parsed.payload());
+    }
+
+    /**
+     * A CIP-30 {@code signData} result over {@code payload}, without the payload: one owner's entry of a batch intent
+     * (ADR-078 D2). It passed every check of the profile but the signature's, which the entry's use verifies.
+     */
+    public static BatchSignature.Owner detach(byte[] coseSign1, byte[] coseKey, byte[] payload) {
+        Parsed parsed = parse(coseSign1, coseKey);
+        if (!Arrays.equals(parsed.payload(), payload)) {
+            throw new WalletAuthException("the signature is over other bytes");
+        }
+        return new BatchSignature.Owner(parsed.protectedHeader(), parsed.publicKey(), parsed.signature());
+    }
+
+    /** Every check of {@link #verifyDetached} except the Ed25519 signature itself. */
+    static Parsed parseDetached(byte[] protectedHeader, byte[] publicKey, byte[] signature, byte[] payload) {
+        try {
+            return parsed(protectedHeader, publicKey, signature, payload);
+        } catch (StrictCbor.Malformed malformed) {
+            throw new WalletAuthException("malformed COSE: " + malformed.getMessage());
+        } catch (IllegalArgumentException invalid) {
+            throw new WalletAuthException(invalid.getMessage());
+        }
+    }
+
+    private static Parsed parsed(byte[] protectedBytes, byte[] publicKey, byte[] signature, byte[] payload)
+            throws StrictCbor.Malformed {
+        byte[] address = checkProtected(protectedBytes);
+        CardanoCredential credential = CardanoCredential.fromAddress(address);
+        if (!Arrays.equals(Blake2bUtil.blake2bHash224(publicKey), credential.keyHash())) {
+            throw new WalletAuthException("key does not match the address credential");
+        }
+        return new Parsed(credential, address, publicKey, payload, signature, sigStructure(protectedBytes, payload),
+                protectedBytes);
+    }
+
     /** A {@code signData} result that passed every check of the profile but the signature's. */
     record Parsed(CardanoCredential credential, byte[] address, byte[] publicKey, byte[] payload, byte[] signature,
-                  byte[] toVerify) {
+                  byte[] toVerify, byte[] protectedHeader) {
     }
 
     /**
@@ -108,17 +155,8 @@ public final class CoseSign1Verifier {
             byte[] signature = bytes(array.items().get(3), "signature");
             if (signature.length != 64) throw new WalletAuthException("signature must be 64 bytes");
 
-            byte[] address = checkProtected(protectedBytes);
             checkUnprotected(unprotected);
-
-            CardanoCredential credential = CardanoCredential.fromAddress(address);
-            byte[] keyHash = Blake2bUtil.blake2bHash224(publicKey);
-            if (!Arrays.equals(keyHash, credential.keyHash())) {
-                throw new WalletAuthException("key does not match the address credential");
-            }
-            byte[] payload = payloadItem.value();
-            return new Parsed(credential, address, publicKey, payload, signature,
-                    sigStructure(protectedBytes, payload));
+            return parsed(protectedBytes, publicKey, signature, payloadItem.value());
         } catch (StrictCbor.Malformed malformed) {
             throw new WalletAuthException("malformed COSE: " + malformed.getMessage());
         } catch (IllegalArgumentException invalid) {

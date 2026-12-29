@@ -125,6 +125,18 @@ export default defineConfig({
           ],
         },
         {
+          label: 'Payments ledger',
+          collapsed: true,
+          items: [
+            { label: 'Get started', slug: 'payments' },
+            { label: 'Run it with other operators', slug: 'deployment/payments-chain' },
+            { label: 'Gateway runbook', slug: 'deployment/payments-gateway-runbook' },
+            { label: 'Asset controls', slug: 'payments/asset-controls' },
+            { label: 'State publication', slug: 'payments/state-publication' },
+            { label: 'Anchor leader handover', slug: 'payments/anchor-leader-handover' },
+          ],
+        },
+        {
           label: 'Deployment',
           collapsed: true,
           autogenerate: { directory: 'deployment' },

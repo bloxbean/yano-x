@@ -8,7 +8,7 @@ export default defineConfig({
   testDir: 'e2e/mocked',
   timeout: 60_000,
   expect: { timeout: 10_000 },
-  workers: 1,
+  workers: 2,
   reporter: [['list']],
   use: { baseURL: `http://localhost:${port}`, trace: 'retain-on-failure', ...devices['Desktop Chrome'],
     viewport: { width: 1280, height: 860 } },

@@ -6,7 +6,9 @@ import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.walletauth.internal.WalletEd25519;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -20,6 +22,8 @@ public final class WalletAuthorizer {
     public static final String ROTATE_OWNER = "ROTATE_OWNER";
     public static final String AUTHORIZE_SESSION = "AUTHORIZE_SESSION";
     public static final String REVOKE_SESSION = "REVOKE_SESSION";
+    /** ADR-078: several transfers, signed by every payer; authorized only by {@link #authorizeBatch}. */
+    public static final String TRANSFER_BATCH = "TRANSFER_BATCH";
     /** Actions a session key can never perform, whatever its grant lists (D13 §4, D14). */
     public static final java.util.Set<String> OWNER_ONLY =
             java.util.Set.of(REGISTER_ACCOUNT, ROTATE_OWNER, AUTHORIZE_SESSION, REVOKE_SESSION);
@@ -37,9 +41,22 @@ public final class WalletAuthorizer {
         Optional<SessionGrantV1> grant(Hash32 grantId);
     }
 
-    /** An authorized intent: its id, its decoded envelope and the credential or grant behind it. */
+    /**
+     * An authorized intent: its id, its decoded envelope and the credential or grant behind it. A batch (ADR-078) has
+     * neither: {@code payerGrants} holds, for each payer in order, the grant behind its session signature, or empty
+     * for an owner's. It is empty for every other intent.
+     */
     public record Authorized(Hash32 intentId, IntentEnvelopeV1 envelope, Optional<CardanoCredential> owner,
-                             Optional<SessionGrantV1> grant) { }
+                             Optional<SessionGrantV1> grant, List<Optional<SessionGrantV1>> payerGrants) {
+        public Authorized {
+            payerGrants = List.copyOf(payerGrants);
+        }
+
+        Authorized(Hash32 intentId, IntentEnvelopeV1 envelope, Optional<CardanoCredential> owner,
+                   Optional<SessionGrantV1> grant) {
+            this(intentId, envelope, owner, grant, List.of());
+        }
+    }
 
     private final IntentEnvelopeV1.Domain domain;
     private final long maxIntentTtlMs;
@@ -77,6 +94,7 @@ public final class WalletAuthorizer {
     private Authorized authorizeOwnerVerified(CoseSign1Verifier.Verified verified, IntentEnvelopeV1 envelope,
                                               OwnerLookup owners, long blockTimeMs) {
         checkEnvelope(envelope, blockTimeMs);
+        refuseBatch(envelope);
         if (!(envelope.authorizer() instanceof IntentEnvelopeV1.Owner)) {
             throw new WalletAuthException("a wallet signature must name the owner as authorizer");
         }
@@ -111,23 +129,111 @@ public final class WalletAuthorizer {
     public Authorized authorizeSession(byte[] envelopeBytes, byte[] signature, GrantLookup grants, long blockTimeMs) {
         IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(envelopeBytes);
         checkEnvelope(envelope, blockTimeMs);
+        refuseBatch(envelope);
         if (!(envelope.authorizer() instanceof IntentEnvelopeV1.Session session)) {
             throw new WalletAuthException("a session signature must name its grant");
         }
-        SessionGrantV1 grant = grants.grant(session.grantId())
+        SessionGrantV1 grant = sessionGrant(session.grantId(), envelope.accountId(), envelope.action(), envelopeBytes,
+                signature, grants, blockTimeMs);
+        return new Authorized(GatewayIds.intentId(envelopeBytes), envelope, Optional.empty(), Optional.of(grant));
+    }
+
+    /** The registered, live grant of {@code accountId} for {@code action} whose key signed the envelope bytes. */
+    private static SessionGrantV1 sessionGrant(Hash32 grantId, byte[] accountId, String action, byte[] envelopeBytes,
+                                               byte[] signature, GrantLookup grants, long blockTimeMs) {
+        SessionGrantV1 grant = grants.grant(grantId)
                 .orElseThrow(() -> new WalletAuthException("unknown or revoked grant"));
-        if (!Arrays.equals(grant.accountId(), envelope.accountId())) {
+        if (!Arrays.equals(grant.accountId(), accountId)) {
             throw new WalletAuthException("grant belongs to another account");
         }
         if (blockTimeMs > grant.notAfterMs()) throw new WalletAuthException("session expired");
-        if (OWNER_ONLY.contains(envelope.action())) {
-            throw new WalletAuthException(envelope.action() + " needs the owner's signature");
-        }
-        if (!grant.allows(envelope.action())) throw new WalletAuthException("action not granted to the session");
+        if (OWNER_ONLY.contains(action)) throw new WalletAuthException(action + " needs the owner's signature");
+        if (!grant.allows(action)) throw new WalletAuthException("action not granted to the session");
         if (!WalletEd25519.verify(signature, envelopeBytes, grant.sessionKey())) {
             throw new WalletAuthException("session signature does not verify");
         }
-        return new Authorized(GatewayIds.intentId(envelopeBytes), envelope, Optional.empty(), Optional.of(grant));
+        return grant;
+    }
+
+    /**
+     * Authorizes a {@code TRANSFER_BATCH} (ADR-078 D2). {@code payers} are those of the envelope's body, which the
+     * caller decoded. The envelope names the first payer and its authorizer; there is one entry per payer, in order;
+     * and entry <i>i</i> must verify for payer <i>i</i>: an owner's entry by the account's registered owner, a
+     * session's by the key of the grant the payer names, which must be registered for that account, live and grant the
+     * action. Each entry's type is checked before any signature. Amount limits are checked by the caller with
+     * {@link SessionGrantV1#checkPayment}.
+     */
+    public Authorized authorizeBatch(byte[] envelopeBytes, List<BatchPayer> payers, List<BatchSignature> signatures,
+                                     OwnerLookup owners, GrantLookup grants, long blockTimeMs) {
+        IntentEnvelopeV1 envelope = checkBatch(envelopeBytes, payers, blockTimeMs);
+        if (!entriesMatch(payers, signatures)) {
+            throw new WalletAuthException("the signatures do not match the payers");
+        }
+        List<Optional<SessionGrantV1>> used = new ArrayList<>(payers.size());
+        for (int i = 0; i < payers.size(); i++) {
+            used.add(authorizePayer(envelopeBytes, payers.get(i), signatures.get(i), owners, grants, blockTimeMs));
+        }
+        return new Authorized(GatewayIds.intentId(envelopeBytes), envelope, Optional.empty(), Optional.empty(), used);
+    }
+
+    /** Every check of a batch that needs no signature: its envelope, and that it names the first payer. */
+    public IntentEnvelopeV1 checkBatch(byte[] envelopeBytes, List<BatchPayer> payers, long blockTimeMs) {
+        IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(envelopeBytes);
+        if (!TRANSFER_BATCH.equals(envelope.action())) throw new WalletAuthException("not a TRANSFER_BATCH intent");
+        checkEnvelope(envelope, blockTimeMs);
+        if (payers.isEmpty() || !Arrays.equals(payers.getFirst().accountId(), envelope.accountId())
+                || !payers.getFirst().authorizer().equals(envelope.authorizer())) {
+            throw new WalletAuthException("the envelope must name the first payer and its authorizer");
+        }
+        return envelope;
+    }
+
+    /**
+     * One payer's entry over the envelope bytes; returns the grant behind a session's, or empty for an owner's. Also
+     * how a partly signed batch is checked before it is complete; only {@link #authorizeBatch} authorizes one.
+     */
+    public Optional<SessionGrantV1> authorizePayer(byte[] envelopeBytes, BatchPayer payer, BatchSignature signature,
+                                                   OwnerLookup owners, GrantLookup grants, long blockTimeMs) {
+        if (!entriesMatch(List.of(payer), List.of(signature))) {
+            throw new WalletAuthException("the signature is not of the payer's authorizer");
+        }
+        return switch (signature) {
+            case BatchSignature.Owner signed -> {
+                CardanoCredential owner = owners.owner(payer.accountId())
+                        .orElseThrow(() -> new WalletAuthException("unknown account"));
+                CardanoCredential signer = CoseSign1Verifier.verifyDetached(signed.protectedHeader(),
+                        signed.publicKey(), signed.signature(), envelopeBytes).credential();
+                if (signer.addressNetworkId() != domain.addressNetworkId()) {
+                    throw new WalletAuthException("address network id does not match the domain");
+                }
+                if (!owner.sameAs(signer)) {
+                    throw new WalletAuthException("signer is not the account's registered owner");
+                }
+                yield Optional.empty();
+            }
+            case BatchSignature.Session signed -> Optional.of(sessionGrant(
+                    ((IntentEnvelopeV1.Session) payer.authorizer()).grantId(), payer.accountId(), TRANSFER_BATCH,
+                    envelopeBytes, signed.signature(), grants, blockTimeMs));
+        };
+    }
+
+    /** Whether there is one entry per payer, each of the type the payer's authorizer names (ADR-078 D2, D6). */
+    public static boolean entriesMatch(List<BatchPayer> payers, List<BatchSignature> signatures) {
+        if (payers.size() != signatures.size()) return false;
+        for (int i = 0; i < payers.size(); i++) {
+            if (payers.get(i).authorizer() instanceof IntentEnvelopeV1.Owner
+                    != signatures.get(i) instanceof BatchSignature.Owner) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** ADR-078 D2: one signature can never authorize a batch, so a lone copy cannot use up its id. */
+    private static void refuseBatch(IntentEnvelopeV1 envelope) {
+        if (TRANSFER_BATCH.equals(envelope.action())) {
+            throw new WalletAuthException("TRANSFER_BATCH needs every payer's signature; use authorizeBatch");
+        }
     }
 
     /**

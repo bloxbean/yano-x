@@ -59,6 +59,17 @@ public final class WalletSignatureBatch {
         checks.add(new Check(signature, envelope, sessionKey));
     }
 
+    /** Queues an owner's entry of a batch intent; one that fails any other check is left out. */
+    public void addDetached(BatchSignature.Owner owner, byte[] envelope) {
+        try {
+            CoseSign1Verifier.Parsed parsed = CoseSign1Verifier.parseDetached(owner.protectedHeader(),
+                    owner.publicKey(), owner.signature(), envelope);
+            checks.add(new Check(parsed.signature(), parsed.toVerify(), parsed.publicKey()));
+        } catch (RuntimeException malformed) {
+            // The ordered rules refuse it the same way.
+        }
+    }
+
     public int size() {
         return checks.size();
     }

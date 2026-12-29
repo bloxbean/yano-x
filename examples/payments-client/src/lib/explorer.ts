@@ -3,11 +3,13 @@
  * forms, and the checks that bind a receipt or deposit record to the message it is shown with.
  *
  *   asset-payments.intents        PaymentsMessageV1 [1, 0, cose_sign1, cose_key] / [1, 1, envelope, signature]
- *                                 / [1, 2, current_sign1, current_key, new_sign1, new_key], over IntentEnvelopeV1
+ *                                 / [1, 2, current_sign1, current_key, new_sign1, new_key]
+ *                                 / [1, 3, envelope, [+ signature]] (ADR-078), over IntentEnvelopeV1
  *   ~l1/<observer>                L1Observation [1, observer_id, [0, tx_id] / [1, epoch], ordinal, slot, block_hash,
  *                                 claim], the claim an AssetDepositClaimV1 or a PayoutObservationV1
  *   ~governance/asset-payments    PaymentsGovernanceV1 [1, sequence, [0, vault_id, status] / [1] / [2]
- *                                 / [7, account_id, reason_hash] / [8, account_id] / [9, vault_id, powers]]
+ *                                 / [7, account_id, reason_hash] / [8, account_id] / [9, vault_id, powers]
+ *                                 / [10, feature_id, height]]
  *   asset-payments.kyc            KycAttestationV1 [domain_id, account, verifier, seq, issued_at_ms, expires_at_ms,
  *                                 claims_hash, cose_sign1, cose_key] (ADR-066 D6a)
  *   asset-payments.issuer         IssuerCommandV1 [[domain_id, vault_id, action, command_id, not_after_ms],
@@ -23,7 +25,8 @@ import { MAX_BODY_BYTES, type ChainMessage } from './chain';
 import { parseCoseSign1 } from './cose';
 import { describeCode } from './errors';
 import { fromHex, toHex } from './hex';
-import { ACTIONS, INTENT_TAG, INTENT_TOPIC, intentId as computeIntentId, type IntentDomain } from './intents';
+import { ACTIONS, checkBatch, INTENT_TAG, INTENT_TOPIC, intentId as computeIntentId, MAX_BATCH_LEGS, MAX_BATCH_PAYERS,
+  type Authorizer, type Batch, type BatchSignature, type IntentDomain } from './intents';
 import type { ReceiptView } from './api';
 import type { Fact } from './proof';
 import { checkReceipt, notIndexedText, type VerifiedCheck } from './receipts';
@@ -42,7 +45,7 @@ export const DEPOSIT_REASONS = ['NONE', 'NOT_A_DEPOSIT', 'FLOOR_TOP_UP', 'DATUM_
   // ADR-065 D7, D9 (codes 16-19).
   'PENDING_LISTING', 'RELEASED', 'NOT_A_TOKEN', 'DEDICATED_ASSET'] as const;
 
-export type TxKind = 'register' | 'transfer' | 'session-pay' | 'session-authorize' | 'revoke' | 'withdraw' | 'rotate'
+export type TxKind = 'register' | 'transfer' | 'batch' | 'session-pay' | 'session-authorize' | 'revoke' | 'withdraw' | 'rotate'
   | 'claim-deposit' | 'release-deposit' | 'deposit' | 'payout' | 'observation' | 'governance' | 'issuer'
   | 'forced-transfer' | 'kyc' | 'unknown';
 
@@ -101,7 +104,7 @@ export interface IssuerCommand {
 }
 
 export const KIND_LABELS: Record<TxKind, string> = {
-  register: 'Register', transfer: 'Transfer', 'session-pay': 'Session pay', 'session-authorize': 'Session authorize',
+  register: 'Register', transfer: 'Transfer', batch: 'Batch payment', 'session-pay': 'Session pay', 'session-authorize': 'Session authorize',
   revoke: 'Revoke session', withdraw: 'Withdraw', rotate: 'Rotate owner', 'claim-deposit': 'Claim deposit',
   'release-deposit': 'Release deposit', deposit: 'Deposit (L1)',
   payout: 'Payout (L1)', observation: 'L1 observation', governance: 'Governance', issuer: 'Issuer command',
@@ -152,6 +155,8 @@ export interface DecodedTx {
   notAfterMs?: bigint;
   domain?: IntentDomain;
   envelopeHex?: string;
+  /** A batch's payers and payments, decoded from its envelope (ADR-078). */
+  batch?: Batch;
   session?: SessionTerms;
   newOwner?: { credentialKind: number; keyHash: string };
   /** The raw address (hex) in an owner signature's COSE protected header: the key that signed, as reported. */
@@ -168,8 +173,8 @@ export interface DecodedTx {
   epoch?: bigint;
   // Governance
   governance?: { sequence: bigint; command: 'ASSET_STATUS' | 'PAUSE' | 'RESUME' | 'ACCOUNT_HOLD' | 'ACCOUNT_RESUME'
-    | 'ASSET_CONTROLS_RELAX' | 'OTHER'; vaultId?: string; status?: string; accountId?: string; reasonHash?: string;
-    powers?: string[]; code?: number };
+    | 'ASSET_CONTROLS_RELAX' | 'FEATURE_ACTIVATE' | 'OTHER'; vaultId?: string; status?: string; accountId?: string; reasonHash?: string;
+    powers?: string[]; code?: number; featureId?: bigint; height?: bigint };
   // Issuer commands (ADR-066 D3)
   issuer?: IssuerCommand;
   // KYC attestations (ADR-066 D6a)
@@ -266,14 +271,53 @@ interface Envelope {
   body: Uint8Array;
 }
 
+function authorizerOf(item: Item | undefined): Authorizer {
+  const who = array(item, 1, 2, 'intent authorizer');
+  const kind = small(who[0], 'intent authorizer');
+  if (kind === 0 && who.length === 1) return { kind: 'OWNER' };
+  if (kind === 1 && who.length === 2) return { kind: 'SESSION', grantId: toHex(bytes(who[1], 'grant id', 32)) };
+  fail('intent authorizer');
+}
+
+/** PaymentsBodies.TransferBatch: [1, [+ [account, authorizer]], [+ [payer, to, asset, amount]]], in its bounds. */
+export function decodeBatchBody(body: Uint8Array): Batch {
+  const [version, payers, legs] = array(readBounded(body), 3, 3, 'the TRANSFER_BATCH body is malformed');
+  if (uint(version, 'batch version') !== 1n) fail('unknown batch version');
+  const batch: Batch = {
+    payers: array(payers, 1, MAX_BATCH_PAYERS, 'batch payers').map((entry) => {
+      const [account, who] = array(entry, 2, 2, 'batch payer');
+      return { accountId: toHex(bytes(account, 'payer account', 28)), authorizer: authorizerOf(who) };
+    }),
+    legs: array(legs, 2, MAX_BATCH_LEGS, 'batch payments').map((entry) => {
+      const [payer, to, asset, amount] = array(entry, 4, 4, 'batch payment');
+      return { payer: small(payer, 'payer index'), toAccount: toHex(bytes(to, 'recipient account', 28)),
+        asset: assetOf(asset), amount: uint(amount, 'amount') };
+    }),
+  };
+  checkBatch(batch);
+  return batch;
+}
+
+/** One batch signature entry: [0, protected(1..256), public_key(32), signature(64)] / [1, signature(64)]. */
+export function decodeBatchSignature(item: Item): BatchSignature {
+  const entry = array(item, 2, 4, 'batch signature');
+  const kind = small(entry[0], 'batch signature');
+  if (kind === 1 && entry.length === 2) {
+    return { kind: 'SESSION', signatureHex: toHex(bytes(entry[1], 'session signature', 64)) };
+  }
+  if (kind !== 0 || entry.length !== 4) fail('batch signature');
+  const header = bytes(entry[1], 'protected header');
+  if (header.length < 1 || header.length > 256) fail('protected header');
+  return { kind: 'OWNER', protectedHex: toHex(header), publicKeyHex: toHex(bytes(entry[2], 'public key', 32)),
+    signatureHex: toHex(bytes(entry[3], 'signature', 64)) };
+}
+
 export function decodeEnvelope(envelope: Uint8Array): Envelope {
   const items = array(readBounded(envelope), 12, 12, 'the intent envelope is not a 12-element array');
   if (text(items[0], 'intent tag') !== INTENT_TAG) fail('not a yano-intent-v1 envelope');
   const action = text(items[6], 'intent action');
   if (!(ACTIONS as readonly string[]).includes(action)) fail(`unknown action ${action}`);
-  const who = array(items[8], 1, 2, 'intent authorizer');
-  const kind = small(who[0], 'intent authorizer');
-  if (!((kind === 0 && who.length === 1) || (kind === 1 && who.length === 2))) fail('intent authorizer');
+  const who = authorizerOf(items[8]);
   return {
     domain: {
       networkMagic: small(items[1], 'network magic'),
@@ -284,8 +328,8 @@ export function decodeEnvelope(envelope: Uint8Array): Envelope {
     },
     action,
     accountId: toHex(bytes(items[7], 'account id', 28)),
-    authorizer: kind === 1 ? 'SESSION' : 'OWNER',
-    ...(kind === 1 ? { grantId: toHex(bytes(who[1], 'grant id', 32)) } : {}),
+    authorizer: who.kind,
+    ...(who.kind === 'SESSION' ? { grantId: who.grantId } : {}),
     nonce: toHex(bytes(items[9], 'nonce', 16)),
     notAfterMs: uint(items[10], 'expiry'),
     body: bytes(items[11], 'intent body'),
@@ -320,6 +364,8 @@ function bodyFields(action: string, body: Uint8Array): Partial<DecodedTx> {
       const [asset, to, amount] = items(3, 3);
       return { asset: assetOf(asset), to: toHex(bytes(to, 'recipient account', 28)), amount: uint(amount, 'amount') };
     }
+    case 'TRANSFER_BATCH':
+      return { batch: decodeBatchBody(body) };
     case 'AUTHORIZE_SESSION': {
       const [key, actions, limits, recipients, notAfter] = items(5, 5);
       return {
@@ -362,6 +408,7 @@ function intentKind(action: string, authorizer: 'OWNER' | 'SESSION'): TxKind {
   switch (action) {
     case 'REGISTER_ACCOUNT': return 'register';
     case 'TRANSFER': return authorizer === 'SESSION' ? 'session-pay' : 'transfer';
+    case 'TRANSFER_BATCH': return 'batch';
     case 'AUTHORIZE_SESSION': return 'session-authorize';
     case 'REVOKE_SESSION': return 'revoke';
     case 'REQUEST_WITHDRAWAL': return 'withdraw';
@@ -387,10 +434,13 @@ function decodeIntent(body: Uint8Array): Partial<DecodedTx> {
   } else if (form === 2n && items.length === 6) {
     ({ payload: envelopeBytes, address: signer } = signedParts(bytes(items[2], 'current owner COSE_Sign1')));
     for (const i of [3, 4, 5]) bytes(items[i], 'rotation part');
+  } else if (form === 3n && items.length === 4) {
+    return decodeBatchMessage(items);
   } else {
     fail('unknown payments message kind');
   }
   const envelope = decodeEnvelope(envelopeBytes);
+  if (envelope.action === 'TRANSFER_BATCH') fail('a batch is signed only in message kind 3');
   if ((form === 1n) !== (envelope.authorizer === 'SESSION')) fail('the signature form does not match the authorizer');
   const fields: Partial<DecodedTx> = {
     kind: intentKind(envelope.action, envelope.authorizer),
@@ -411,6 +461,22 @@ function decodeIntent(body: Uint8Array): Partial<DecodedTx> {
     // The ledger rejects such an intent (BAD_BODY); the envelope is still worth showing.
     return { ...fields, error: error instanceof Error ? error.message : 'the action body is malformed' };
   }
+}
+
+/** Kind 3: the envelope once, and one signature per payer, each of the form the payer's authorizer names. */
+function decodeBatchMessage(items: Item[]): Partial<DecodedTx> {
+  const envelopeBytes = bytes(items[2], 'envelope');
+  const envelope = decodeEnvelope(envelopeBytes);
+  if (envelope.action !== 'TRANSFER_BATCH') fail('message kind 3 carries only a batch');
+  const batch = decodeBatchBody(envelope.body);
+  const signatures = array(items[3], 1, MAX_BATCH_PAYERS, 'batch signatures').map(decodeBatchSignature);
+  if (signatures.length !== batch.payers.length
+    || signatures.some((entry, i) => entry.kind !== batch.payers[i].authorizer.kind)) {
+    fail('the signatures do not match the payers');
+  }
+  return { kind: 'batch', intentId: computeIntentId(envelopeBytes), envelopeHex: toHex(envelopeBytes),
+    action: envelope.action, from: envelope.accountId, nonce: envelope.nonce, notAfterMs: envelope.notAfterMs,
+    domain: envelope.domain, batch };
 }
 
 // ------------------------------------------------------------------ L1 observations
@@ -518,6 +584,11 @@ function decodeGovernance(body: Uint8Array): Partial<DecodedTx> {
     if (powers > 15) fail('powers');
     return { kind: 'governance', vaultId: toHex(bytes(action[1], 'vault id', 32)), governance: { sequence,
       command: 'ASSET_CONTROLS_RELAX', vaultId: toHex(bytes(action[1], 'vault id', 32)), powers: powerNames(powers) } };
+  }
+  // ADR-078 D7: a later ledger rule's height; 0 withdraws it.
+  if (code === 10 && action.length === 3) {
+    return { kind: 'governance', governance: { sequence, command: 'FEATURE_ACTIVATE',
+      featureId: uint(action[1], 'feature id'), height: uint(action[2], 'height') } };
   }
   // ASSET_HOLD, ASSET_RESUME, ASSET_REWIRE and ASSET_REGISTER (codes 3-6): shown by code only.
   if (code >= 3 && code <= 6) return { kind: 'governance', governance: { sequence, command: 'OTHER', code } };
@@ -646,8 +717,12 @@ export function decodeMessage(message: ChainMessage, ctx: DecodeContext): Decode
   }
 }
 
-/** Whether a decoded message names an account: as signer, recipient, beneficiary or session recipient. */
+/** Whether a decoded message names an account: as signer, payer, recipient, beneficiary or session recipient. */
 export function involves(tx: DecodedTx, accountId: string): boolean {
+  if (tx.batch) {
+    return tx.batch.payers.some((payer) => payer.accountId === accountId)
+      || tx.batch.legs.some((leg) => leg.toAccount === accountId);
+  }
   return tx.from === accountId || tx.to === accountId || !!tx.session?.recipients.includes(accountId)
     || tx.issuer?.account === accountId || tx.governance?.accountId === accountId;
 }
@@ -757,7 +832,9 @@ export type OutcomeState = 'accepted' | 'rejected' | 'credited' | 'uncredited' |
   /** ADR-059 D14: the historical outcome is not indexed on this node (never "not executed"). */
   | 'unknown'
   /** ADR-059 D14: this message repeats an intent decided in an earlier block; it changed nothing. */
-  | 'replayed';
+  | 'replayed'
+  /** ADR-078 D6: this copy of a batch was not executed; a later copy of the same batch was decided. */
+  | 'skipped';
 
 export interface Outcome {
   state: OutcomeState;
@@ -798,7 +875,8 @@ function wellFormed(view: unknown): view is RecordView {
  * intent id must be this one. A JSON outcome that disagrees with the verified body is reported as inconsistent.
  * NOT_INDEXED is not an authenticated absence, and says so.
  */
-export function receiptOutcome(intentId: string, txHeight: number, raw: unknown, source: string): Outcome {
+export function receiptOutcome(intentId: string, txHeight: number, raw: unknown, source: string,
+                               batch = false): Outcome {
   const view = raw as ReceiptView | undefined;
   if (!view || typeof view !== 'object' || typeof view.found !== 'boolean' || !view.committed
     || !Number.isSafeInteger(view.committed.height)) {
@@ -824,12 +902,17 @@ export function receiptOutcome(intentId: string, txHeight: number, raw: unknown,
       + ` (${check.receipt.outcome === 'ACCEPTED' ? 'accepted' : `rejected, ${check.receipt.reason}`}); this copy`
       + ' changed nothing.', receipt };
   }
+  if (decided > BigInt(txHeight) && batch) {
+    return { state: 'skipped', text: `Not executed; decided at height ${decided}. This block had no room for the batch `
+      + 'or its signatures were not valid yet, and the same signed batch was submitted again.', receipt };
+  }
   if (decided > BigInt(txHeight)) {
     return { state: 'inconsistent', text: `The receipt was decided at height ${decided}, after this message's block`
       + ` ${txHeight}.` };
   }
   if (check.receipt.outcome === 'ACCEPTED') {
-    return { state: 'accepted', text: `Accepted at height ${check.receipt.height}.`, receipt };
+    return { state: 'accepted', text: batch ? `This batch was accepted at height ${decided}, once: any other copy of it in `
+      + 'the block changed nothing.' : `Accepted at height ${decided}.`, receipt };
   }
   return { state: 'rejected', code: check.receipt.reason, text: describeCode(check.receipt.reason)
     ?? 'The ledger rejected it.', receipt };

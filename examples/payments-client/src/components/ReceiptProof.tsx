@@ -102,8 +102,8 @@ export function ReceiptProof({ intentId, source, view, compact }: { intentId: st
               target="_blank" rel="noreferrer" data-testid="receipt-anchor-link">Open the anchor transaction</a>
             : <span>Anchor transaction <span className="font-mono">{anchorTx}</span> (set explorerTxUrl to link it).</span>)}
           <p data-testid="receipt-body">Verified record: {verified.receipt.action}, {verified.receipt.outcome}
-            {verified.receipt.reason ? ` (${verified.receipt.reason})` : ''}, amount {verified.receipt.amount.toString()}
-            , decided at height {verified.receipt.height.toString()}; record {verified.position.height.toString()}/
+            {verified.receipt.reason ? ` (${verified.receipt.reason})` : ''}{verified.receipt.action === 'TRANSFER_BATCH' && verified.receipt.outcome === 'ACCEPTED'
+              ? ', every payment of the batch' : `, amount ${verified.receipt.amount}`}, decided at height {verified.receipt.height.toString()}; record {verified.position.height.toString()}/
             {verified.position.ordinal}.
           </p>
         </div>

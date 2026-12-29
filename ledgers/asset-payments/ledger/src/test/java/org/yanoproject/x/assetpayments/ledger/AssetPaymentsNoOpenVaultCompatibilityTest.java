@@ -34,8 +34,9 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
  * commits {@code max-ttl-seconds} in the consensus profile at genesis; the roots at ADR-071 M5, where intents are
  * recorded in the replay window ({@code ap/rw/intents/}) instead of {@code ap/used/} and its queue (the settings
  * digest is unchanged); at the gateway readiness gates, which every chain configures: the readiness observers join
- * the digest and the first block carries the readiness facts; and the roots at ADR-073 D9, which commits the sequencer
- * mode and the fixed proposer in the consensus profile marker. They are the settings
+ * the digest and the first block carries the readiness facts; the roots at ADR-073 D9, which commits the sequencer
+ * mode and the fixed proposer in the consensus profile marker; and at ADR-078 D7, whose
+ * {@code feature-governance.min-activation-lag} joins the digest (nothing else moved). They are the settings
  * digest of the shared test genesis, and the authenticated state root (FxKernel, MPF) after every height of a scenario
  * of deposits, junk outputs, transfers, an owner rotation and a rescan. Any new key, record or digest field written
  * by a chain without an open vault changes one of them.
@@ -44,16 +45,16 @@ class AssetPaymentsNoOpenVaultCompatibilityTest {
     static final long HARNESS_T0 = 1_700_000_000_000L;
     static final long NOT_AFTER = HARNESS_T0 + 100_000;
 
-    /** {@code AssetPaymentsSettings.digest()} of {@link PaymentsHarness#settings()} (the readiness gates on ADR-071 M5). */
-    static final String DIGEST = "ffdc1fd261b071256bd8c3b500994daeb98284d273e19d8b4711f6c3bd48f564";
-    /** The state root after heights 1-6 of {@link #scenario} (the readiness gates on ADR-071 M5, ADR-073 D9). */
+    /** {@code AssetPaymentsSettings.digest()} of {@link PaymentsHarness#settings()} (ADR-078 D7). */
+    static final String DIGEST = "5b4fdd13d3d8824132f9e9f16a47c9571c9d68e2f1c55e72bf6548a73da14ec2";
+    /** The state root after heights 1-6 of {@link #scenario} (ADR-078 D7). */
     static final List<String> ROOTS = List.of(
-            "074af58edc223ad3a4c256b08f82e346727704505f631519914d89971d4f7b5b",
-            "2d8f602114142b5a7c244aa676605f0d62634be984f3f1857cdf29eef82bdcb0",
-            "a2275780d9a14fde78b3b2a6e657d54daf71bef8114899de015562de52d65768",
-            "3c41ea837a349b503f6ce28172724656913fdac7fa2a7bcd7781f84b80e60cf1",
-            "49d6f0a04488eabebab9fd47ca74c919d654aeb0f6d9b9a776ca4cbb7e819f1d",
-            "52131752b47254cc29d7e80bbb59fd636318ab06f4d716114213f8cb019bcb20");
+            "edce8cd0f14a1448ffd6dd60e415efabcd2315384ab603d2b89f35c1e2ef1462",
+            "8ab46352a20e8fb21cb6d1e353dee161891ed632f490032749a8d9d7a5758afe",
+            "3c0646ae83c4b9bd4a3bba7dc6118476e13545b6111530b6dc79bd0e9262f388",
+            "239345534930baffc5cf3c8afbfc5b1686e247c8b5b469cc4bd6b082155a5ed1",
+            "25fed5e9966a6b5334f646b8b39c6242b07a0e75aace7fb587da2ee94d257952",
+            "84bd1ff62665d65295fb0df926204421f3b706c293ec7f4cd2ac977486777092");
 
     final TestWallet alice = TestWallet.of(1);
     final TestWallet bob = TestWallet.of(2);

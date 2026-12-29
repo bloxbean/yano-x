@@ -50,6 +50,8 @@ interface PendingReview {
   reject: (error: Error) => void;
 }
 
+const LINK = /^#\/(pay|batch)\?/;
+
 /** An intent that has no receipt this long after its expiry was refused at admission or never sequenced. */
 export const EXPIRY_GRACE_MS = 30_000;
 
@@ -159,7 +161,7 @@ interface PaymentsValue {
   pendingReview: PendingReview | null;
   /** A flow context for the connected wallet; throws when none is connected. */
   flow: () => FlowContext;
-  /** A payment request link this page was opened with, until a pay sheet takes it. */
+  /** A payment request or batch link this page was opened with, until its sheet takes it. */
   payLink: string | null;
   takePayLink: () => string | null;
   now: number;
@@ -408,11 +410,11 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
     return { config: config.data, api, info, wallet, credential, account, view, review };
   }, [config.data, api, info, wallet, credential, account, queries, review]);
 
-  // A payment request link: #/pay?... when the page opens, or later.
+  // A payment request (#/pay?...) or batch (#/batch?...) link: when the page opens, or later.
   const [payLink, setPayLink] = useState<string | null>(() =>
-    window.location.hash.startsWith('#/pay?') ? window.location.href : null);
+    LINK.test(window.location.hash) ? window.location.href : null);
   useEffect(() => {
-    const onHash = () => { if (window.location.hash.startsWith('#/pay?')) setPayLink(window.location.href); };
+    const onHash = () => { if (LINK.test(window.location.hash)) setPayLink(window.location.href); };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);

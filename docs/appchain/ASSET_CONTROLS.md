@@ -184,6 +184,9 @@ These are governed commands on `~governance/asset-payments`, decided by the memb
 
 Members never set the admin, a role, the KYC policy or a power.
 
+Code 10, `FEATURE_ACTIVATE`, is not about assets: it turns on a later ledger rule at a height. See
+[turn on a new ledger rule](deployment/payments-gateway-runbook.md#turn-on-a-new-ledger-rule).
+
 ## Domain API
 
 These routes sit beside the other payments routes under `chains/{chain_id}/payments/`. All are read-only, and each

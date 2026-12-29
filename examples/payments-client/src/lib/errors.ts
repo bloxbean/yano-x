@@ -11,7 +11,7 @@ const MESSAGES: Record<string, string> = {
   SESSION_LIMIT: 'The payment is over the session\'s per-payment or total limit.',
   GRANT_EXPIRED: 'The session has expired. Authorize a new one.',
   UNKNOWN_GRANT: 'The session is not on the ledger: it was revoked, replaced or never accepted.',
-  ACTION_NOT_DELEGABLE: 'A session key may only send transfers; this action needs the owner\'s signature.',
+  ACTION_NOT_DELEGABLE: 'The session does not allow this action; it needs the owner\'s signature.',
   TOO_MANY_GRANTS: 'This account has the maximum number of active sessions. Revoke one first.',
   INSUFFICIENT_BALANCE: 'The available balance is too low for this amount.',
   INSUFFICIENT_MIN_ADA_CREDIT: 'The account\'s min-ADA credit for this asset is lower than the amount requested.',
@@ -135,6 +135,11 @@ const LOCAL_FIRST = new Set(['ACCOUNT_FROZEN', 'ACCOUNT_HELD', 'ASSET_PAUSED_BY_
 /** The explanation of a ledger or API code: the node's words, else this client's table, else undefined. */
 export function describeCode(code: string | undefined | null): string | undefined {
   if (!code) return undefined;
+  // ADR-078 D5: a refused batch names the payment that stopped it, e.g. UNKNOWN_RECIPIENT#7.
+  const leg = /^([A-Z0-9_]+)#(\d{1,2})$/.exec(code);
+  if (leg) {
+    return `Payment ${leg[2]} was refused, so nothing in the batch was paid. ${describeCode(leg[1]) ?? leg[1]}`;
+  }
   return LOCAL_FIRST.has(code) ? MESSAGES[code] ?? nodeWords[code] : nodeWords[code] ?? MESSAGES[code];
 }
 

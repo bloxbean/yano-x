@@ -73,11 +73,12 @@ artifact identity and that every runtime plugin has a bundle publication.
 
 <!-- catalog:modules-start -->
 
-### `runtime-plugin` (18)
+### `runtime-plugin` (19)
 
 | Gradle module | Artifact id | Plugin bundle id | Source |
 |---|---|---|---|
 | `:state-machines:stdlib` | `yano-x-stdlib` | `org.yanoproject.x.stdlib` | [state-machines/stdlib](https://github.com/bloxbean/yano-x/blob/main/state-machines/stdlib) |
+| `:state-machines:execution` | `yano-x-execution` | `org.yanoproject.x.execution` | [state-machines/execution](https://github.com/bloxbean/yano-x/blob/main/state-machines/execution) |
 | `:capabilities:asset-gateway-cardano` | `yano-x-asset-gateway-cardano` | `org.yanoproject.x.asset-gateway.cardano` | [capabilities/asset-gateway-cardano](https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-cardano) |
 | `:ledgers:asset-payments:ledger` | `yano-x-asset-payments-ledger` | `org.yanoproject.x.asset-payments` | [ledgers/asset-payments/ledger](https://github.com/bloxbean/yano-x/blob/main/ledgers/asset-payments/ledger) |
 | `:capabilities:authenticated-map-validators` | `yano-x-authenticated-map-validators` | `org.yanoproject.x.authenticated-map-validators` | [capabilities/authenticated-map-validators](https://github.com/bloxbean/yano-x/blob/main/capabilities/authenticated-map-validators) |
@@ -96,11 +97,12 @@ artifact identity and that every runtime plugin has a bundle publication.
 | `:ledgers:eutxo:bridge-cardano` | `yano-x-eutxo-bridge-cardano` | `org.yanoproject.x.eutxo.bridge.cardano` | [ledgers/eutxo/bridge-cardano](https://github.com/bloxbean/yano-x/blob/main/ledgers/eutxo/bridge-cardano) |
 | `:ledgers:eutxo:indexer-jdbc` | `yano-x-eutxo-indexer-jdbc` | `org.yanoproject.x.eutxo.indexer` | [ledgers/eutxo/indexer-jdbc](https://github.com/bloxbean/yano-x/blob/main/ledgers/eutxo/indexer-jdbc) |
 
-### `library` (28)
+### `library` (29)
 
 | Gradle module | Artifact id | Plugin bundle id | Source |
 |---|---|---|---|
 | `:state-machines:stdlib-contracts` | `yano-x-stdlib-contracts` | — | [state-machines/stdlib-contracts](https://github.com/bloxbean/yano-x/blob/main/state-machines/stdlib-contracts) |
+| `:state-machines:execution-abi` | `yano-x-execution-abi` | — | [state-machines/execution-abi](https://github.com/bloxbean/yano-x/blob/main/state-machines/execution-abi) |
 | `:capabilities:asset-gateway-contracts` | `yano-x-asset-gateway-contracts` | — | [capabilities/asset-gateway-contracts](https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-contracts) |
 | `:capabilities:cardano-wallet-auth` | `yano-x-cardano-wallet-auth` | — | [capabilities/cardano-wallet-auth](https://github.com/bloxbean/yano-x/blob/main/capabilities/cardano-wallet-auth) |
 | `:capabilities:asset-gateway-cardano-support` | `yano-x-asset-gateway-cardano-support` | — | [capabilities/asset-gateway-cardano-support](https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-cardano-support) |
@@ -160,12 +162,13 @@ artifact identity and that every runtime plugin has a bundle publication.
 | `:tooling:studio` | `yano-x-studio` | — | [tooling/studio](https://github.com/bloxbean/yano-x/blob/main/tooling/studio) |
 | `:products:cardano-history:cli` | `yano-x-cardano-history-cli` | — | [products/cardano-history/cli](https://github.com/bloxbean/yano-x/blob/main/products/cardano-history/cli) |
 
-### `test-library` (3)
+### `test-library` (4)
 
 | Gradle module | Artifact id | Plugin bundle id | Source |
 |---|---|---|---|
 | `:sdk:effects-testkit` | `yano-x-effects-testkit` | — | [sdk/effects-testkit](https://github.com/bloxbean/yano-x/blob/main/sdk/effects-testkit) |
 | `:sdk:appchain-testkit` | `yano-x-appchain-testkit` | — | [sdk/appchain-testkit](https://github.com/bloxbean/yano-x/blob/main/sdk/appchain-testkit) |
+| `:sdk:execution-tck` | `yano-x-execution-tck` | — | [sdk/execution-tck](https://github.com/bloxbean/yano-x/blob/main/sdk/execution-tck) |
 | `:ledgers:eutxo:testkit` | `yano-x-eutxo-testkit` | — | [ledgers/eutxo/testkit](https://github.com/bloxbean/yano-x/blob/main/ledgers/eutxo/testkit) |
 
 ### `web-application` (1)
@@ -174,13 +177,14 @@ artifact identity and that every runtime plugin has a bundle publication.
 |---|---|---|---|
 | `:products:eutxo:ui` | `yano-x-eutxo-ui` | — | [products/eutxo/ui](https://github.com/bloxbean/yano-x/blob/main/products/eutxo/ui) |
 
-### `test-fixture` (3)
+### `test-fixture` (4)
 
 | Gradle module | Artifact id | Plugin bundle id | Source |
 |---|---|---|---|
 | `:fixtures:eutxo-e2e` | `yano-x-eutxo-e2e` | — | [fixtures/eutxo-e2e](https://github.com/bloxbean/yano-x/blob/main/fixtures/eutxo-e2e) |
 | `:fixtures:governed-recipes` | `yano-x-governed-recipes` | — | [fixtures/governed-recipes](https://github.com/bloxbean/yano-x/blob/main/fixtures/governed-recipes) |
 | `:fixtures:appchain-plugin-conformance` | `yano-x-appchain-plugin-conformance` | — | [fixtures/appchain-plugin-conformance](https://github.com/bloxbean/yano-x/blob/main/fixtures/appchain-plugin-conformance) |
+| `:fixtures:execution-runtime-conformance` | `yano-x-execution-runtime-conformance` | — | [fixtures/execution-runtime-conformance](https://github.com/bloxbean/yano-x/blob/main/fixtures/execution-runtime-conformance) |
 
 <!-- catalog:modules-end -->
 

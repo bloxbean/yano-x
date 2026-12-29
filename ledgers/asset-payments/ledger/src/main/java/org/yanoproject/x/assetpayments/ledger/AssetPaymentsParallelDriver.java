@@ -110,7 +110,7 @@ final class AssetPaymentsParallelDriver {
      * across a run. {@code window} is the block's intents' replay window, over {@code state}.
      */
     void applyMessages(AppBlockExecutionContext context, ParallelExecutor executor, AppStateWriter writer,
-                       AssetAccounts.Store state, AppBlock block, List<AppMessage> messages,
+                       AssetAccounts.Store state, AppBlock block, List<AppMessage> messages, BatchLegBudget budget,
                        AfterCommitEvents.Subscription after, ReplayWindow.BlockWork window) {
         AppOutcomeEmitter outcomes = context.outcomes();
         CommitHook<AssetPaymentsStateMachine.IntentDecision> hook = (index, writes, decision, hookWriter) ->
@@ -120,7 +120,7 @@ final class AssetPaymentsParallelDriver {
             String topic = messages.get(visible).getTopic();
             if (!AssetPaymentsContract.INTENT_TOPIC.equals(topic)) {
                 if (machine.handles(topic)) {
-                    machine.applyMessage(context, state, block, messages, visible, after, window); // a barrier
+                    machine.applyMessage(context, state, block, messages, budget, visible, after, window); // barrier
                 }
                 visible++;
                 continue;
@@ -129,7 +129,8 @@ final class AssetPaymentsParallelDriver {
             for (; visible < messages.size(); visible++) {
                 AppMessage message = messages.get(visible);
                 if (AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
-                    run.add(new IntentTask(message, context.originalMessageIndex(visible), block));
+                    run.add(new IntentTask(message, context.originalMessageIndex(visible), block,
+                            budget.skips(visible)));
                 } else if (machine.handles(message.getTopic())) {
                     break;
                 }
@@ -144,15 +145,19 @@ final class AssetPaymentsParallelDriver {
         private final AppMessage message;
         private final int originalIndex;
         private final AppBlock block;
+        /** ADR-078 D6: a batch past the block's leg budget. */
+        private final boolean skipped;
 
-        IntentTask(AppMessage message, int originalIndex, AppBlock block) {
+        IntentTask(AppMessage message, int originalIndex, AppBlock block, boolean skipped) {
             this.message = message;
             this.originalIndex = originalIndex;
             this.block = block;
+            this.skipped = skipped;
         }
 
         @Override
         public TaskOutput<AssetPaymentsStateMachine.IntentDecision> execute(TaskView view) {
+            if (skipped) return TaskOutput.of(AssetPaymentsStateMachine.OVER_LEG_BUDGET);
             AssetAccounts.Store store = StagedStore.readOnly(view);
             try {
                 return TaskOutput.of(VerifierFailures.reportingTo(view::invalidateSpeculation,

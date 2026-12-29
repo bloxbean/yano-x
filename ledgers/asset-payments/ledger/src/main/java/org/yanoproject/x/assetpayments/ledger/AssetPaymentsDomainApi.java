@@ -56,6 +56,8 @@ import org.yanoproject.x.framework.api.plugin.domain.DomainApiResponse;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiRoute;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiRouteSet;
 import org.yanoproject.x.framework.api.plugin.domain.DomainHttpMethod;
+import org.yanoproject.x.walletauth.BatchPayer;
+import org.yanoproject.x.walletauth.BatchSignature;
 import org.yanoproject.x.walletauth.CardanoCredential;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.SessionGrantV1;
@@ -311,7 +313,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
         // ADR-066 D3 (r14): an issuer command's notAfterMs lies at most this far past the block time.
         issuerMaxTtl(chain).ifPresent(ttl -> out.put("issuerMaxTtlMs", ttl));
         out.put("actions", actions(chain).stream().sorted().toList());
-        out.put("sessionActions", AssetPaymentsContract.SESSION_ACTIONS.stream().sorted().toList());
+        out.put("sessionActions", AssetPaymentsContract.SESSION_ACTIONS.stream().filter(actions(chain)::contains)
+                .sorted().toList());
         out.put("depositObserverId", chain.info().depositObserverId());
         out.put("withdrawalsEnabled", !chain.info().payoutObserverId().isEmpty());
         out.put("minAdaPayout", chain.info().minAdaPayout().toString());
@@ -1269,6 +1272,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 && !body.path("authorizer").path("kind").asText("OWNER").equals("OWNER")) {
             throw new BadRequest("OWNER_ONLY", requested + " is signed by the account's owner, never by a session");
         }
+        boolean batch = AssetPaymentsContract.TRANSFER_BATCH.equals(requested);
+        if (batch && !actions(chain).contains(requested)) return noBatches();
         IntentEnvelopeV1 envelope = PaymentsIntentJson.envelope(body, chain.domain());
         byte[] bytes = envelope.encode();
         Map<String, Object> out = new LinkedHashMap<>();
@@ -1278,9 +1283,39 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("envelopeHex", HEX.formatHex(bytes));
         out.put("bodyHex", HEX.formatHex(envelope.body()));
         out.put("intentId", GatewayIds.intentId(bytes).hex());
-        out.put("signWith", envelope.authorizer() instanceof IntentEnvelopeV1.Owner
-                ? "CIP-30 signData(address, envelopeHex)" : "Ed25519 over the envelope bytes with the session key");
+        if (batch) {
+            out.put("payers", PaymentsBodies.TransferBatch.decode(envelope.body()).payers().stream().map(payer -> {
+                Map<String, Object> view = payerView(payer);
+                view.put("signWith", signWith(payer.authorizer()));
+                return view;
+            }).toList());
+        } else {
+            out.put("signWith", signWith(envelope.authorizer()));
+        }
         return ok(out);
+    }
+
+    private static String signWith(IntentEnvelopeV1.Authorizer authorizer) {
+        return authorizer instanceof IntentEnvelopeV1.Owner
+                ? "CIP-30 signData(address, envelopeHex)" : "Ed25519 over the envelope bytes with the session key";
+    }
+
+    private static Map<String, Object> payerView(BatchPayer payer) {
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("accountId", HEX.formatHex(payer.accountId()));
+        view.put("authorizer", authorizerView(payer.authorizer()));
+        return view;
+    }
+
+    private static Map<String, Object> authorizerView(IntentEnvelopeV1.Authorizer authorizer) {
+        return authorizer instanceof IntentEnvelopeV1.Session session
+                ? Map.of("kind", "SESSION", "grantId", session.grantId().hex()) : Map.of("kind", "OWNER");
+    }
+
+    /** ADR-078 D9: a payments component of a composite takes no batch. */
+    private DomainApiResponse noBatches() {
+        return error(422, "UNSUPPORTED_ACTION", "a composite chain's payments component does not execute "
+                + AssetPaymentsContract.TRANSFER_BATCH);
     }
 
     /**
@@ -1292,6 +1327,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * intent unused. It never submits; the verdict is advisory and the ledger decides again at block time.
      */
     private DomainApiResponse intentMessage(Chain chain, JsonNode body) {
+        if ("BATCH".equals(PaymentsIntentJson.text(body, "kind"))) return batchMessage(chain, body);
         PaymentsMessageV1 message = switch (PaymentsIntentJson.text(body, "kind")) {
             case "OWNER" -> new PaymentsMessageV1.Owner(PaymentsIntentJson.parseHex(text(body, "coseSign1Hex"), PaymentsIntentJson.ANY),
                     PaymentsIntentJson.parseHex(text(body, "coseKeyHex"), PaymentsIntentJson.ANY));
@@ -1303,18 +1339,13 @@ final class AssetPaymentsDomainApi implements DomainApi {
                     PaymentsIntentJson.parseHex(text(body, "currentKeyHex"), PaymentsIntentJson.ANY),
                     PaymentsIntentJson.parseHex(text(body, "newSign1Hex"), PaymentsIntentJson.ANY),
                     PaymentsIntentJson.parseHex(text(body, "newKeyHex"), PaymentsIntentJson.ANY));
-            default -> throw new BadRequest("INVALID_KIND", "kind is OWNER, SESSION or ROTATION");
+            default -> throw new BadRequest("INVALID_KIND", "kind is OWNER, SESSION, ROTATION or BATCH");
         };
         byte[] encoded = message.encode();
         WalletAuthorizer authorizer = new WalletAuthorizer(chain.domain(), chain.info().maxIntentTtlMs());
         Map<String, Optional<PaymentsViewQueries.Account>> accounts = new LinkedHashMap<>();
-        WalletAuthorizer.OwnerLookup owners = accountId -> committedAccount(chain, accountId, accounts)
-                .flatMap(PaymentsViewQueries.Account::record).map(AccountRecordV1::decode)
-                .map(record -> new CardanoCredential(CardanoCredential.Kind.values()[record.credentialKind()],
-                        record.keyHash(), chain.domain().addressNetworkId()));
-        WalletAuthorizer.GrantLookup grants = grantId -> accounts.values().stream()
-                .flatMap(Optional::stream).flatMap(account -> account.grants().stream())
-                .map(PaymentsViewQueries.Grant::grant).filter(grant -> grant.grantId().equals(grantId)).findFirst();
+        WalletAuthorizer.OwnerLookup owners = owners(chain, accounts);
+        WalletAuthorizer.GrantLookup grants = grants(accounts);
         long now = Math.max(System.currentTimeMillis(), blockTime(chain).orElse(0));
         WalletAuthorizer.Authorized authorized;
         try {
@@ -1328,6 +1359,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 }
                 case PaymentsMessageV1.Rotation rotation -> authorizer.authorizeRotation(rotation.currentSign1(),
                         rotation.currentKey(), rotation.newSign1(), rotation.newKey(), owners, now);
+                case PaymentsMessageV1.Batch ignored -> throw new IllegalStateException("handled by batchMessage");
             };
         } catch (WalletAuthException | IllegalArgumentException refused) {
             return error(422, "NOT_AUTHORIZED", refused.getMessage());
@@ -1338,10 +1370,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return error(422, "UNSUPPORTED_ACTION", "this ledger does not execute " + action);
         }
         // ADR-071 D6: the replay-window marker refuses a replay until the intent has expired anyway.
-        AppQueryResult used = at(chain, PaymentsViewQueries.INTENT_USED, authorized.intentId().bytes());
-        if (PaymentsViewQueries.decodeSingle(used.payload()).isPresent()) {
-            return error(409, "ALREADY_USED", "this intent was already used");
-        }
+        if (used(chain, authorized.intentId())) return error(409, "ALREADY_USED", "this intent was already used");
         IntentEnvelopeV1 envelope = authorized.envelope();
         if (depositAction) {
             DomainApiResponse refused = depositActionRefusal(chain, authorized);
@@ -1354,12 +1383,113 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("intentId", authorized.intentId().hex());
         out.put("action", envelope.action());
         out.put("accountId", HEX.formatHex(envelope.accountId()));
-        out.put("authorizer", envelope.authorizer() instanceof IntentEnvelopeV1.Session session
-                ? Map.of("kind", "SESSION", "grantId", session.grantId().hex()) : Map.of("kind", "OWNER"));
+        out.put("authorizer", authorizerView(envelope.authorizer()));
         out.put("notAfterMs", envelope.notAfterMs());
         out.put("checkedAtMs", now);
+        putSubmission(out, chain, encoded);
+        return ok(out);
+    }
+
+    private static void putSubmission(Map<String, Object> out, Chain chain, byte[] message) {
         out.put("submitPath", "app-chain/chains/" + encode(chain.id()) + "/messages");
-        out.put("submitBody", Map.of("topic", chain.ingressTopic(), "bodyHex", HEX.formatHex(encoded)));
+        out.put("submitBody", Map.of("topic", chain.ingressTopic(), "bodyHex", HEX.formatHex(message)));
+    }
+
+    private WalletAuthorizer.OwnerLookup owners(Chain chain,
+                                                Map<String, Optional<PaymentsViewQueries.Account>> accounts) {
+        return accountId -> committedAccount(chain, accountId, accounts)
+                .flatMap(PaymentsViewQueries.Account::record).map(AccountRecordV1::decode)
+                .map(record -> new CardanoCredential(CardanoCredential.Kind.values()[record.credentialKind()],
+                        record.keyHash(), chain.domain().addressNetworkId()));
+    }
+
+    /** The grants of the accounts read so far: read an account before looking up its grant. */
+    private static WalletAuthorizer.GrantLookup grants(Map<String, Optional<PaymentsViewQueries.Account>> accounts) {
+        return grantId -> accounts.values().stream()
+                .flatMap(Optional::stream).flatMap(account -> account.grants().stream())
+                .map(PaymentsViewQueries.Grant::grant).filter(grant -> grant.grantId().equals(grantId)).findFirst();
+    }
+
+    private boolean used(Chain chain, Hash32 intentId) {
+        AppQueryResult used = at(chain, PaymentsViewQueries.INTENT_USED, intentId.bytes());
+        return PaymentsViewQueries.decodeSingle(used.payload()).isPresent();
+    }
+
+    /**
+     * ADR-078 D10: checks a batch's signatures as far as they are present and reports who has signed:
+     * {@code {"kind": "BATCH", "envelopeHex", "signatures": [entry or null, one per payer in order]}}. An entry is a
+     * CIP-30 result ({@code kind OWNER, coseSign1Hex, coseKeyHex}), the same without its payload ({@code kind OWNER,
+     * protectedHex, publicKeyHex, signatureHex}), which is the form returned here, or a session key's
+     * ({@code kind SESSION, signatureHex}). Once every payer has signed, the answer carries the message to submit.
+     * Nothing is stored or submitted.
+     */
+    private DomainApiResponse batchMessage(Chain chain, JsonNode body) {
+        if (!actions(chain).contains(AssetPaymentsContract.TRANSFER_BATCH)) return noBatches();
+        byte[] bytes = PaymentsIntentJson.parseHex(text(body, "envelopeHex"), PaymentsIntentJson.ANY);
+        JsonNode entries = PaymentsIntentJson.array(body, "signatures");
+        Map<String, Optional<PaymentsViewQueries.Account>> accounts = new LinkedHashMap<>();
+        WalletAuthorizer.OwnerLookup owners = owners(chain, accounts);
+        WalletAuthorizer.GrantLookup grants = grants(accounts);
+        WalletAuthorizer authorizer = new WalletAuthorizer(chain.domain(), chain.info().maxIntentTtlMs());
+        long now = Math.max(System.currentTimeMillis(), blockTime(chain).orElse(0));
+        IntentEnvelopeV1 envelope;
+        List<BatchPayer> payers;
+        try {
+            payers = PaymentsBodies.TransferBatch.decode(IntentEnvelopeV1.decode(bytes).body()).payers();
+            envelope = authorizer.checkBatch(bytes, payers, now);
+        } catch (WalletAuthException | IllegalArgumentException refused) {
+            return error(422, "NOT_AUTHORIZED", refused.getMessage());
+        }
+        if (entries.size() != payers.size()) {
+            throw new BadRequest("INVALID_SIGNATURES", "signatures has one entry per payer, null where one is missing");
+        }
+        List<BatchSignature> signatures = new ArrayList<>();
+        List<Object> normalized = new ArrayList<>();
+        List<Object> views = new ArrayList<>();
+        long validUntil = envelope.notAfterMs();
+        for (int i = 0; i < payers.size(); i++) {
+            BatchPayer payer = payers.get(i);
+            Map<String, Object> view = payerView(payer);
+            committedAccount(chain, payer.accountId(), accounts); // the grant lookup reads it
+            if (payer.authorizer() instanceof IntentEnvelopeV1.Session session) { // signed yet or not
+                Optional<SessionGrantV1> grant = grants.grant(session.grantId());
+                if (grant.isPresent()) validUntil = Math.min(validUntil, grant.get().notAfterMs());
+            }
+            view.put("signed", !entries.get(i).isNull());
+            views.add(view);
+            if (entries.get(i).isNull()) {
+                normalized.add(null);
+                continue;
+            }
+            try {
+                BatchSignature signature = PaymentsIntentJson.batchSignature(entries.get(i), bytes);
+                authorizer.authorizePayer(bytes, payer, signature, owners, grants, now);
+                signatures.add(signature);
+                normalized.add(PaymentsIntentJson.batchSignatureView(signature));
+            } catch (WalletAuthException | IllegalArgumentException refused) {
+                return error(422, "NOT_AUTHORIZED", "payer " + i + ": " + refused.getMessage());
+            }
+        }
+        Hash32 intentId = GatewayIds.intentId(bytes);
+        if (used(chain, intentId)) return error(409, "ALREADY_USED", "this intent was already used");
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("topic", chain.ingressTopic());
+        out.put("intentId", intentId.hex());
+        out.put("action", envelope.action());
+        out.put("envelopeHex", HEX.formatHex(bytes));
+        out.put("payers", views);
+        out.put("signatures", normalized);
+        out.put("notAfterMs", envelope.notAfterMs());
+        out.put("validUntilMs", validUntil); // the earliest of the envelope's and the named grants' expiries
+        out.put("checkedAtMs", now);
+        boolean complete = signatures.size() == payers.size();
+        out.put("complete", complete);
+        if (complete) {
+            byte[] message = new PaymentsMessageV1.Batch(bytes, signatures).encode();
+            out.put("bodyHex", HEX.formatHex(message));
+            putSubmission(out, chain, message);
+        }
         return ok(out);
     }
 
@@ -2010,11 +2140,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
     static final String LANE = "LANE";
     static final String UNLISTED = "UNLISTED";
 
-    /** ADR-065: the user actions this chain executes; the two open-vault ones only with an open vault (I55). */
+    /**
+     * The user actions this chain executes: ADR-065's two only with an open vault (I55), and {@code TRANSFER_BATCH}
+     * only on a standalone ledger (ADR-078 D9).
+     */
     private static Set<String> actions(Chain chain) {
-        if (chain.info().openVault().isEmpty()) return AssetPaymentsContract.ACTIONS;
         Set<String> all = new java.util.TreeSet<>(AssetPaymentsContract.ACTIONS);
-        all.addAll(AssetPaymentsContract.OPEN_VAULT_ACTIONS);
+        if (chain.info().openVault().isPresent()) all.addAll(AssetPaymentsContract.OPEN_VAULT_ACTIONS);
+        if (chain.layout().componentId().isEmpty()) all.add(AssetPaymentsContract.TRANSFER_BATCH);
         return all;
     }
 

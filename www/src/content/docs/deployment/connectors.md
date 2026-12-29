@@ -122,7 +122,7 @@ The three bundles ship in the `plugins/` directory of the Yano X JVM distributio
 `yano.app-chain.state-publication-stores.<type>.targets.<alias>.*` and named in `anchor.publication.stores`; a type
 whose plugin is missing refuses startup. This is separate from the `object.put` and `ipfs.pin` effect executors of
 the same bundles: a store needs no effect configuration. Store credentials are read from files named in the settings.
-See [State publication and data availability](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/STATE_PUBLICATION.md#stores) for every setting.
+See [State publication and data availability](/payments/state-publication/#stores) for every setting.
 
 ## Cardano payments
 

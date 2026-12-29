@@ -1,5 +1,8 @@
 # Run a payments chain
 
+New to payments chains? [Get started](../PAYMENTS_GETTING_STARTED.md) sets up the
+same chain in one sitting. This page explains every step, for operators.
+
 - **Goal:** set up an `asset-payments` app ledger and its Cardano gateway with
   other operators, check that every member agrees, and take a user through
   register, deposit, pay and withdraw.
@@ -105,6 +108,12 @@ with `--gateway <chain>.<field>=<value>`:
 The chain's other settings, such as `data-availability.mode` (see
 [state publication](../STATE_PUBLICATION.md)) and node-local tuning, are given
 with `--setting`, as on any chain.
+
+One of them is fixed at genesis and worth a thought now: how many blocks' notice
+the members need before they [turn on a new ledger
+rule](payments-gateway-runbook.md#turn-on-a-new-ledger-rule). The default is 20;
+for 100, add
+`--setting pay.machines.asset-payments.feature-governance.min-activation-lag=100`.
 
 **Nothing in the gateway's namespaces is typed by hand.** The domain, the
 vaults' script hashes and addresses, the observers (`observers.deposits`,
@@ -223,7 +232,7 @@ and places it:
 | Node-local | `block.min-interval-ms`, `block.proposer-max-messages`, `state.mpf-node-cache.max-bytes` | Each node's starting value, in `config/node.yaml` |
 | Whole node | `execution.parallel.*` | Refused: each operator sets it in `config/local.yaml` |
 | Connector or secret | `effects.executors.*`, any key or seed | Refused: an operator's own, in `config/local.yaml` or the environment |
-| Unknown | a typo, or a removed setting | Refused: no node would read it. `seal` suggests the nearest setting when one is close |
+| Unknown | a typo, or a removed setting | Refused: no node would read it. `seal` suggests the nearest setting when one is close. Under `machines.asset-payments.` it checks values but not names, so read those again |
 
 A refusal names the chain and the setting. Fix the draft and seal again; the
 operators' cards stay valid.
@@ -533,6 +542,33 @@ check the review and sign. The receipt is `ACCEPTED` once the block is final.
 A **session key** lets the browser pay small amounts within limits you set,
 without a wallet prompt; it can never withdraw.
 
+### Pay several accounts at once, or swap
+
+Choose **Batch** for 2 to 64 payments that are all made, or none is. For a
+payout, every payment is from you: sign once. For a swap, add one payment from
+you and one from the other party, sign, and send them the link. Their client
+shows what they give and get, they sign, and the last signer submits it. A shared
+batch expires after five minutes (sooner on a chain with a short maximum intent
+lifetime). Before that a wallet signature can't be taken back, even by moving
+your funds away.
+
+If one payment is refused, nothing is paid and the receipt names that payment,
+for example `INSUFFICIENT_BALANCE#2`. A block executes at most 5,000 batch
+payments. A batch it has no room for gets no receipt: submit the same signed
+batch again, never a newly signed one. In a composite application the payments
+component does not support batches.
+
+A session key can sign your payments of a batch when you allowed batches while
+creating it; each payment counts toward the session's limits.
+
+An application of your own uses the same two routes of a member's node as the
+client, below `api/v1/plugins/org.yanoproject.x.asset-payments/chains/{chainId}/payments/`:
+`intents/encode` with the action `TRANSFER_BATCH` gives the bytes that every
+payer signs, and `intents/message` with the kind `BATCH` checks the signatures
+collected so far and, once all are there, returns the message to submit.
+[ADR-078](https://github.com/bloxbean/yano-x/blob/main/adr/078-atomic-batch-payments.md)
+defines the formats.
+
 ### Withdraw
 
 <!-- illustration: payments-withdrawal -->
@@ -613,6 +649,8 @@ a refusal.
 | `config/local.yaml changes sealed consensus settings: …` from `start` | Your local file sets a sealed setting. Remove it. |
 | Members show different heights or roots | Compare `status` on every member. A member with different plugins or settings cannot agree; install the sealed release and `join` again. |
 | A deposit stays uncredited | The L1 block is not stable yet, the account was not registered, or the deposit did not pay a configured vault with the exact datum. The deposit's record (`vaults/{vaultId}/deposits/{txId}/{index}`) says which. |
+| A batch gets no receipt | It is still waiting, this node does not show it yet, or a full block had no room for it. Until it expires, submit the same signed batch again (**Submit again** in the client). A newly signed one could pay twice. |
+| A batch is refused with a code such as `INSUFFICIENT_BALANCE#2` | Payment 2 was refused, so none was made. Correct it and sign a new batch. |
 | A withdrawal stays `RESERVED` | Its reserving block is not anchored yet, or the owner (carol) is stopped. After the exit delay it can be paid by proof. |
 | A deposit stays `CREDITED`, or a withdrawal `SETTLING`, just after a restart | The owner waits out what it submitted before the restart (section 12): at most one validity window, or 12 minutes if its record in `data/` was lost. Wait. |
 
