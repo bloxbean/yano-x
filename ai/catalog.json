@@ -12,9 +12,9 @@
     "recipes": 11,
     "capabilities": 39,
     "artifacts": 14,
-    "modules": 69,
+    "modules": 73,
     "configurationProperties": 44,
-    "runtimePlugins": 18
+    "runtimePlugins": 19
   },
   "recipes": [
     {
@@ -1942,6 +1942,24 @@
       "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/state-machines/stdlib-contracts"
     },
     {
+      "modulePath": ":state-machines:execution",
+      "directory": "state-machines/execution",
+      "artifactId": "yano-x-execution",
+      "publicationType": "runtime-plugin",
+      "pluginBundleId": "org.yanoproject.x.execution",
+      "bundleArtifactId": "yano-x-execution-bundle",
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/state-machines/execution"
+    },
+    {
+      "modulePath": ":state-machines:execution-abi",
+      "directory": "state-machines/execution-abi",
+      "artifactId": "yano-x-execution-abi",
+      "publicationType": "library",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/state-machines/execution-abi"
+    },
+    {
       "modulePath": ":capabilities:asset-gateway-contracts",
       "directory": "capabilities/asset-gateway-contracts",
       "artifactId": "yano-x-asset-gateway-contracts",
@@ -2129,6 +2147,15 @@
       "pluginBundleId": null,
       "bundleArtifactId": null,
       "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/sdk/appchain-testkit"
+    },
+    {
+      "modulePath": ":sdk:execution-tck",
+      "directory": "sdk/execution-tck",
+      "artifactId": "yano-x-execution-tck",
+      "publicationType": "test-library",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/sdk/execution-tck"
     },
     {
       "modulePath": ":sdk:client",
@@ -2444,6 +2471,15 @@
       "pluginBundleId": null,
       "bundleArtifactId": null,
       "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/fixtures/appchain-plugin-conformance"
+    },
+    {
+      "modulePath": ":fixtures:execution-runtime-conformance",
+      "directory": "fixtures/execution-runtime-conformance",
+      "artifactId": "yano-x-execution-runtime-conformance",
+      "publicationType": "test-fixture",
+      "pluginBundleId": null,
+      "bundleArtifactId": null,
+      "sourceUrl": "https://github.com/bloxbean/yano-x/blob/main/fixtures/execution-runtime-conformance"
     },
     {
       "modulePath": ":framework:api",

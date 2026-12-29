@@ -4,7 +4,7 @@
 
 yanoXVersion: 0.1.0-pre6
 yanoVersion: 0.1.0-pre23-a865ade-SNAPSHOT
-Generated: 2026-12-19T06:55:13.928Z
+Generated: 2026-12-29T17:56:51.447Z
 Site: https://yano-x.io
 Repo: https://github.com/bloxbean/yano-x
 
@@ -73,6 +73,10 @@ Repo: https://github.com/bloxbean/yano-x
 - [Plugin framework → How plugins load](https://yano-x.io/plugins/how-plugins-load/)
 - [Plugin framework → Consensus rules for plugins](https://yano-x.io/plugins/consensus-rules/)
 - [Plugin framework → Testing and deployment](https://yano-x.io/plugins/testing-and-deployment/)
+- [Payments ledger → Get started with a payments chain](https://yano-x.io/payments/)
+- [Payments ledger → Asset controls in the payments ledger](https://yano-x.io/payments/asset-controls/)
+- [Payments ledger → State publication and data availability](https://yano-x.io/payments/state-publication/)
+- [Payments ledger → Anchor leader handover and store incidents](https://yano-x.io/payments/anchor-leader-handover/)
 - [Deployment → Deploy Yano X](https://yano-x.io/deployment/)
 - [Deployment → Grow and change your application](https://yano-x.io/deployment/add-chain/)
 - [Deployment → Set up an application with other operators](https://yano-x.io/deployment/configure/)
@@ -853,6 +857,7 @@ Most tutorials state their time at the top.
 | Connect existing machines using YAML | [Declarative bindings: beginner to advanced](https://yano-x.io/bindings/) |
 | Combine existing rules or add custom Java logic | [Plugin framework](https://yano-x.io/plugins/) |
 | Deliver webhooks or other external actions | [Effects](https://yano-x.io/concepts/effects/) |
+| Run a payments ledger with deposits from Cardano | [Get started with a payments chain](https://yano-x.io/payments/) |
 | Plan a multi-node deployment | [Deployment guide](https://yano-x.io/deployment/) |
 | Look up an API, artifact, or setting | [Reference shelf](https://yano-x.io/reference/shelf/) |
 | Give a coding agent project context | [AI starter pack](https://yano-x.io/ai/starter-pack/) |
@@ -6528,6 +6533,1366 @@ into a concrete deployment plan.
 
 ---
 
+# Payments ledger
+
+---
+
+## Get started with a payments chain
+
+Source: https://yano-x.io/payments/
+
+> A live payments chain with its Cardano gateway, and one customer's money that went from Cardano to the ledger and back.
+
+- **Goal:** set up a payments chain with three members on one machine, and use
+  it as a customer would: register, deposit ADA from Cardano, pay, pay several
+  accounts at once, swap, and withdraw back to Cardano.
+- **Before you start:** the extracted Yano X JVM distribution, Java 25, `curl`,
+  `jq`, a running [Yaci DevKit](https://devkit.yaci.xyz) devnet, and about 6 GB
+  of free memory. For the wallet app you also need a source checkout of the same
+  release, Node 22 and npm.
+- **Time:** about 30 minutes with a new DevKit devnet. The nodes first read
+  DevKit's whole history; 600,000 blocks, about a week of one-second blocks, took
+  about 15 minutes.
+- **Outcome:** a live payments chain with its Cardano gateway, and one customer's
+  money that went from Cardano to the ledger and back.
+
+Everything here uses test ADA from DevKit. Yano is pre-release: read the
+[production guide](https://yano-x.io/deployment/production/) before any real funds are involved.
+
+#### What a payments chain is
+
+A payments chain is an [app ledger](https://yano-x.io/concepts/architecture/) that runs the
+`asset-payments` state machine. Customers lock ADA or tokens in a **vault** on
+Cardano, get the same balance on the ledger, pay each other there, and withdraw
+to any Cardano address.
+
+| Part | What it does |
+|---|---|
+| **Members** | The nodes that run the ledger. A threshold of them signs every block |
+| **Vault** | A Cardano script that holds the customers' deposits, one per asset |
+| **Gateway** | The vaults and the other scripts and transactions that connect the ledger to Cardano |
+| **Anchor** | The ledger's state root, recorded on Cardano. A withdrawal can be paid only after its block is anchored; without the operators, customers prove their claims against it |
+| **Account** | A customer's balance on the ledger, owned by the key in their own Cardano wallet |
+| **Intent** | What a customer signs: register, pay, withdraw. The ledger answers with a **receipt** |
+
+An ordinary payment needs the customer's own signature, or that of a session key
+they authorized, and every member checks it. So no single operator can spend a
+customer's balance. A dishonest threshold of members could, so the members should
+be independent of each other. A token whose issuer has declared powers over it is
+different: the issuer may freeze or move it, and the app labels it; see
+[asset controls](https://yano-x.io/payments/asset-controls/).
+
+If the operators stop, customers take their funds out on Cardano with a proof.
+The proof must match the last root on Cardano. It comes from a member that still
+runs, from public stores if the chain [publishes its state](https://yano-x.io/payments/state-publication/),
+or from the copy the app saves in the browser after each anchor while it is open.
+The default chain does not publish: if every member is gone and the customer's
+copy is older than the last root, that customer cannot exit. See
+[exit without the operators](https://yano-x.io/deployment/payments-chain/#exit-without-the-operators).
+
+#### 1. Create the chain
+
+You play all three operators, alice, bob and carol, in one terminal. Work in the
+directory of the extracted distribution:
+
+```bash
+./yano.sh appchain new paydemo --network devkit --operators alice,bob,carol \
+  --chain pay=custom-plugin --answer pay.stateMachine=asset-payments \
+  --gateway pay.vaults=lovelace:ADA:6 \
+  --gateway pay.exit-delay-ms=21600000 \
+  --setting pay.anchor.every-blocks=1 --setting pay.anchor.max-interval-minutes=2 \
+  --threshold majority --yes
+```
+
+This writes `paydemo.draft.yaml`: one chain named `pay`, two of three signatures
+per block, and one vault for ADA. The `anchor.*` settings ask for an anchor on
+Cardano after each new block, so that a withdrawal takes minutes; the defaults suit a public network. One anchor
+can cover several blocks.
+
+Each operator makes a key and a public member card:
+
+```bash
+port=0
+for op in alice bob carol; do
+  ./yano.sh appchain request paydemo.draft.yaml --name $op --host 127.0.0.1 \
+    --node-port $((13960 + port)) --http-port $((7660 + port)) \
+    --node-dir yano-node-$op --no-wait --yes
+  port=$((port + 1))
+done
+```
+
+The lead, alice, pays a small transaction on Cardano that makes the gateway's
+scripts unique. Then the draft is sealed:
+
+```bash
+./yano.sh appchain gateway prepare paydemo.draft.yaml --node-dir yano-node-alice --yes
+./yano.sh appchain seal paydemo.draft.yaml
+```
+
+> **✓ You should see** `✓ Seed transaction … is stable`, then
+> `✓ Sealed …/paydemo.chain` with the three members, the **chain fingerprint** and
+> the vault's Cardano address. Nobody typed a script hash or an address: `seal`
+> derives them.
+
+#### 2. Start the members
+
+Each operator joins with the sealed file and starts their node. Replace the
+fingerprint with the one `seal` printed after `chain fingerprint`:
+
+```bash
+FINGERPRINT=33a8-3f75-2745-4841-2181-b363-b2f0-91cd
+for op in alice bob carol; do
+  ./yano.sh appchain join paydemo.chain --expect-fingerprint $FINGERPRINT \
+    --node-dir yano-node-$op --yes
+done
+export JAVA_OPTS=-Xmx2g
+for op in alice bob carol; do
+  ./yano.sh appchain start --node-dir yano-node-$op --timeout 3600
+done
+```
+
+`join` refuses a file with another fingerprint. Operators on separate machines
+compare it on a call first.
+
+> **✓ You should see** `✓ Node alice is up at http://127.0.0.1:7660`, and the same
+> for bob on 7661 and carol on 7662.
+
+#### 3. Connect it to Cardano
+
+Alice records the ledger's root on Cardano and deploys the gateway. Every member
+then checks the deployment for itself, on Cardano, through its own node:
+
+```bash
+./yano.sh appchain anchor paydemo --chain pay --node-dir yano-node-alice --yes
+./yano.sh appchain gateway deploy paydemo --chain pay --node-dir yano-node-alice --yes
+for op in alice bob carol; do
+  ./yano.sh appchain gateway verify paydemo.pay.gateway.json --node-dir yano-node-$op --timeout 3600
+done
+```
+
+> **✓ You should see** `✓ This node anchors pay (anchor thread confirmed)`,
+> `✓ Deployed; wrote the deploy record ./paydemo.pay.gateway.json`, and for each
+> member `✓ Every vault is ready on this node's ledger`.
+
+While the nodes still read DevKit's history, `anchor` waits, and gives up after
+about 10 minutes with a message that ends in `submits nothing`. Run it again until
+it succeeds: it has paid nothing yet.
+
+Two members take on a job: carol pays withdrawals, and bob pays the ones that
+customers may claim by proof. The nodes read their roles when they start:
+
+```bash
+./yano.sh appchain gateway role owner paydemo --chain pay --node-dir yano-node-carol
+./yano.sh appchain gateway role relayer paydemo --chain pay --node-dir yano-node-bob
+for op in alice bob carol; do
+  ./yano.sh appchain stop --node-dir yano-node-$op
+  ./yano.sh appchain start --node-dir yano-node-$op --timeout 3600
+done
+./yano.sh appchain status paydemo --node-dir yano-node-alice --wait live --timeout 600
+```
+
+> **✓ You should see** `[Live]`, `members online 3/3`, `members agree`, and
+> `gateway: ready` with the same manifest digest for all three.
+
+The chain is ready for customers.
+
+#### 4. Open the wallet app
+
+Customers never run a node. In a second terminal, start the payments client from
+the source checkout, against alice's node:
+
+```bash
+cd examples/payments-client
+npm ci --legacy-peer-deps
+PAYMENTS_NODE_URL=http://127.0.0.1:7660 npm run dev
+```
+
+Open `http://localhost:5174/?devkit=http://localhost:10000/wallet-sdk.js` and
+connect **Yaci DevKit**, a browser wallet with funded test accounts. Another
+CIP-30 wallet works if it is on the chain's network and supports `signData`; the
+app says so when it does not.
+
+You need someone to pay, so make that customer first: connect, choose
+**Register** and note the account id. Then select another account at
+`http://localhost:10000/wallet`, reload the app, connect and register again: this
+is you. DevKit's wallet signs with the account selected there, so select the right
+one again before you act as the other customer.
+
+Before the wallet signs anything, the app shows what it means in plain words.
+
+| Do this | What happens |
+|---|---|
+| **Register** | Your wallet signs; nothing is paid on Cardano. You get an account id such as `acct_test1…` |
+| **Deposit** 100 ADA | Your wallet pays the vault on Cardano. The ledger credits you once the block is stable |
+| **Send** 5 ADA | You pay another registered account, by its account id or its Cardano address. The receipt reads `ACCEPTED` |
+| **Withdraw** 10 ADA | The ledger reserves the amount, carol's node pays it on Cardano, and the claim reads `PAID` |
+
+##### Pay several accounts at once
+
+Choose **Batch** and add 2 to 64 payments. All of them are made, or none. When
+they are all yours, you sign once: a payroll or a refund run is one signature.
+
+##### Swap
+
+In **Batch**, add one payment from you to the other person, and one from them to
+you, for example ADA against a token. Sign and send them the link. They see what
+they give and what they get, sign, and their app submits it. Wait for the receipt:
+the swap is done when it reads `ACCEPTED`. Until then nobody has paid, and neither
+side can end up having paid without being paid. Swapping two assets needs a chain with two
+vaults; see [choose your own settings](#6-choose-your-own-settings).
+
+A batch waits at most five minutes for its signatures. If the app offers
+**Submit again**, use it instead of signing a new batch: it sends the same signed
+batch, which can only be paid once.
+
+##### Pay without a wallet prompt
+
+**Session** gives the browser a key of its own for small payments, within limits
+that you set: the amount per payment, the total, and the time. It can never
+withdraw. Tick the box for batches if it may sign those too, and choose
+**Revoke** to end it early.
+
+#### 5. Use the API
+
+The app uses only public routes that your own application can call. Reads need no
+key:
+
+```bash
+PAY=http://127.0.0.1:7660/api/v1/plugins/org.yanoproject.x.asset-payments/chains/pay/payments
+curl -fsS $PAY/info | jq '{chainId, status: .domainStatus.status, ready: .gateway.ready, vaults: [.vaults[] | {ticker, vaultId, status}]}'
+```
+
+Every member must report the same height and state root:
+
+```bash
+for port in 7660 7661 7662; do
+  curl -fsS "http://127.0.0.1:$port/api/v1/app-chain/chains/pay/status" | jq -c '{tipHeight, stateRoot}'
+done
+```
+
+Everything a customer signs for the ledger takes the same four steps:
+
+1. `POST $PAY/intents/encode` with the action, for example `TRANSFER`, returns the
+   exact bytes to sign.
+2. The customer signs them: a wallet with CIP-30 `signData`, or a session key.
+3. `POST $PAY/intents/message` checks the signature and returns the message.
+4. `POST /api/v1/app-chain/chains/pay/messages` submits it.
+   `GET $PAY/receipts/{intentId}` then returns the outcome, with a proof.
+
+A `202` from step 4 means only that the node took the message. A payment is made
+when its receipt is `ACCEPTED`; `REJECTED` means that nothing was paid. The proof
+in the receipt is only as good as the root it leads to: a node's own root, if you
+trust that node, or a root anchored on Cardano that covers the payment.
+
+A deposit is a Cardano transaction instead: `POST $PAY/deposits/build` returns it
+unsigned, the wallet signs it with `signTx` and submits it, and
+`GET $PAY/vaults/{vaultId}/deposits/{txId}/{index}` shows when it is credited.
+
+The [client's README](https://github.com/bloxbean/yano-x/blob/main/examples/payments-client/README.md#payments-domain-api)
+lists every route. An application must also make the checks that the client makes
+before it asks for a signature: see
+[how an action is signed](https://github.com/bloxbean/yano-x/blob/main/examples/payments-client/README.md#how-an-action-is-signed).
+
+#### 6. Choose your own settings
+
+These are part of the chain's identity. Choose them before `seal`, with
+`--gateway pay.<field>=…` or `--setting pay.<name>=…` on `new`:
+
+| Choice | Give at `new` | Default |
+|---|---|---|
+| Assets | `--gateway pay.vaults=lovelace:ADA:6,<policy id>.<asset name hex>:USDM:6` | none; at least one vault |
+| How long until an unpaid withdrawal can be claimed by proof | `--gateway pay.exit-delay-ms=…` | 24 hours |
+| How often the root goes to Cardano | `--setting pay.anchor.every-blocks=…` | every 10 blocks |
+| Whether the state is published for exits without any node | `--setting pay.machines.asset-payments.data-availability.mode=…` | see [state publication](https://yano-x.io/payments/state-publication/) |
+| Notice before a new ledger rule | `--setting pay.machines.asset-payments.feature-governance.min-activation-lag=…` | 20 blocks |
+
+`seal` refuses unknown names and most wrong values, but not a misspelled name
+under `machines.asset-payments.`. Read the settings in the sealed file before
+anyone joins.
+
+A node's own tuning is not part of the chain. Each operator sets the cache and the
+threads in `config/local.yaml`, and the memory with `JAVA_OPTS`; a change takes
+effect when the node starts again. See
+[sizing and performance](https://yano-x.io/deployment/sizing/).
+
+#### Stop, restart or remove it
+
+```bash
+for op in alice bob carol; do ./yano.sh appchain stop --node-dir yano-node-$op; done
+```
+
+`stop` keeps all data, and `start` continues where the chain stopped. To remove
+this trial, stop the nodes and delete the three `yano-node-…` directories, the
+`paydemo.*` files and the three `.member` cards. The directories hold the operators' keys, so never do that on a
+chain that holds funds.
+
+#### If something does not work
+
+| You see | What to do |
+|---|---|
+| A command waits for a long time | The nodes are still reading DevKit's history. `status` shows how far they are |
+| **Deposit** is not offered | The sheet says what it waits for. Usually the gateway is not verified on that node, or the node has not restarted since |
+| A deposit is not credited | Wait for its Cardano block to become stable. The account must be registered |
+| A receipt reads `REJECTED` | It names the reason, for example `INSUFFICIENT_BALANCE`. In a batch, `#2` means payment 2 |
+| A withdrawal stays `RESERVED` | Its block is not on Cardano yet, or carol's node is stopped |
+
+More cases are in the operators' guide,
+[troubleshooting](https://yano-x.io/deployment/payments-chain/#troubleshooting).
+
+#### Where to go next
+
+| You want to | Read |
+|---|---|
+| Understand each setup step, or set it up with real operators | [Run a payments chain](https://yano-x.io/deployment/payments-chain/) |
+| Run it on preview, preprod or mainnet | [Payments gateway runbook](https://yano-x.io/deployment/payments-gateway-runbook/) |
+| Know what load it takes and what nodes it needs | [Sizing and performance](https://yano-x.io/deployment/sizing/) |
+| Let a token's issuer freeze accounts or require KYC | [Asset controls](https://yano-x.io/payments/asset-controls/) |
+| Make exits work with every operator gone | [State publication](https://yano-x.io/payments/state-publication/) |
+| Know what the rules are and why | ADR-059 and, for batches, ADR-078 |
+
+---
+
+## Asset controls in the payments ledger
+
+Source: https://yano-x.io/payments/asset-controls/
+
+> The asset-payments machine (ADR-059) lets an issuer of a CIP-113 token apply the token's rules inside the ledger, and lets the ledger's members put one…
+
+The `asset-payments` machine (ADR-059) lets an issuer of a CIP-113 token apply the token's rules inside the ledger,
+and lets the ledger's members put one account on hold. This page is the reference for what ADR-066 milestones M1
+and M1b add to a standalone payments chain: the genesis settings, issuer commands, KYC attestations, what each
+control refuses, the members' governance actions, the domain API, the refusal codes and the trust labels.
+
+#### At a glance
+
+| | |
+|---|---|
+| Who controls | The asset's **issuer admin** (M-of-N keys) and the role holders it assigns: `freezer`, `forcedTransfer`, `pauser`, `kycManager` |
+| Which assets | CIP-113 vaults of a substandard with a working Yano X adapter (today `yano-x-test`) that declare `vaults.N.controls.*` at genesis |
+| Powers | `FREEZE` (bit 0), `FORCED_TRANSFER` (bit 1, needs `FREEZE`), `PAUSE` (bit 2), `KYC` (bit 3) |
+| Issuer topic | `asset-payments.issuer`, message body `IssuerCommandV1` |
+| KYC topic | `asset-payments.kyc`, message body `KycAttestationV1`, signed by a trusted verifier |
+| Members' actions | `ACCOUNT_HOLD` (7), `ACCOUNT_RESUME` (8), `ASSET_CONTROLS_RELAX` (9) on `~governance/asset-payments` |
+| State | `ap/controls/<VaultId>`, `ap/frozen/<VaultId>/<AccountId>`, `ap/issuer-pause/<VaultId>`, `ap/account-hold/<AccountId>`, `ap/issuer-receipt/<VaultId><CommandId>`, `ap/forced-transfer/<u64>`, `ap/kyc/<AccountId>/<verifier>`, `ap/kyc-verifier/<verifier>` |
+
+No control refuses or drops a deposit, a payout confirmation, a forced withdrawal, a forced release, exit mode, wiring
+or a governance command. Every holder can always leave through the escape hatch, so controls are allowed only on a
+chain that configures it (`forced.*` and `exit-mode-observer-id`). For a CIP-113 asset that exit stays subject to the
+issuer's own L1 rules, as the `ISSUER_CONTROLLED` label states.
+
+#### Genesis settings
+
+Controls are per asset and optional. They are consensus configuration under `machines.asset-payments.`, part of the
+settings digest, and stored as the twelfth element of the vault's `RegistryEntryV1`. A vault without them keeps its
+registry bytes.
+
+| Key | Meaning |
+|---|---|
+| `vaults.N.controls.powers` | Required. Comma-separated `FREEZE`, `FORCED_TRANSFER`, `PAUSE`, `KYC`. |
+| `vaults.N.controls.admin.threshold` | Required. M of the admin's M-of-N, 1 ≤ M ≤ N ≤ 8. |
+| `vaults.N.controls.admin.keys` | Required. Comma-separated 28-byte key hashes, lowercase hex. |
+| `controls.issuer-max-ttl-ms` | Chain-wide, only with controls: how far past the block time an issuer command's `notAfterMs` may lie. Default 24 hours, at most 7 days, so signatures can be collected across people. |
+| `vaults.N.controls.roles.<role>.threshold`, `.keys` | Optional initial holder of `freezer`, `forced-transfer`, `pauser` or `kyc-manager`. Absent means only the admin. |
+| `vaults.N.controls.kyc.require-sender`, `.require-receiver` | With `KYC`: the initial policy's flags, `true` or `false` (default `false`). |
+| `vaults.N.controls.kyc.verifiers` | With `KYC`: up to 8 trusted verifier key hashes, comma-separated lowercase hex (default none). |
+
+Genesis is refused when:
+
+- the vault is not a CIP-113 vault, or its `cip113.substandard` has no working Yano X adapter;
+- the chain has no escape hatch (`forced.*` and `exit-mode-observer-id`);
+- `FORCED_TRANSFER` is declared without `FREEZE`, a role holder is given for a power that is not declared, or
+  `kyc.*` is given without `KYC`;
+- with `FORCED_TRANSFER`, the admin or the `forced-transfer` holder has a threshold below 2 (`THRESHOLD_TOO_LOW`), so
+  no single key can move a balance.
+
+Example:
+
+```properties
+machines.asset-payments.vaults.1.controls.powers=FREEZE,FORCED_TRANSFER,PAUSE
+machines.asset-payments.vaults.1.controls.admin.threshold=2
+machines.asset-payments.vaults.1.controls.admin.keys=<key1>,<key2>,<key3>
+machines.asset-payments.vaults.1.controls.roles.forced-transfer.threshold=2
+machines.asset-payments.vaults.1.controls.roles.forced-transfer.keys=<key4>,<key5>
+machines.asset-payments.vaults.1.controls.roles.pauser.threshold=1
+machines.asset-payments.vaults.1.controls.roles.pauser.keys=<key6>
+```
+
+Powers are fixed at genesis: no command adds or widens one. The ledger cannot read L1 logic, so members also run a
+**listing check** before they admit such a genesis: the substandard's adapter must serve the asset's registry node,
+whose transfer hook must be a script, and the node must permission its token-specific third-party logic to a
+designated key (061-D12 requirement 1). The `asset-settlement` reconciliation task runs this
+check (`Cip113L1.controlsListingRefusal`) and logs an error naming the vault and the reason when a listing fails, for
+example `THIRD_PARTY_LOGIC_PERMISSIONLESS`, `TRANSFER_HOOK_UNSUPPORTED` or `NO_ADAPTER`. The devnet drill runs the
+same check (`Cip113Devnet controls-listing`, part of `all`). It is node-local and never consensus; the members' remedy
+is `ASSET_CONTROLS_RELAX`.
+
+`qa/harness/asset-gateway/DEVKIT_CONTROLS_DEMO.md` runs the whole M1 and M1b drill on a three-node Yaci DevKit chain
+with a controlled CIP-113 vault, step by step with each expected result.
+
+#### Issuer commands
+
+An issuer command is the body of an ordinary message on `asset-payments.issuer`, in the strict contract CBOR subset.
+An absent value is the empty array `[]` and a flag is `0` or `1`.
+
+```
+IssuerCommandV1 = [body, [+ [key_hash(28), cose_sign1, cose_key]]]       ; 1-16 signatures, one per key
+IssuerBodyV1    = [domain_id(32), vault_id(32), action, command_id(32), not_after_ms]
+action = [0, account(28), reason_hash(32)]                   FreezeAccount    freezer
+       / [1, account(28)]                                    UnfreezeAccount  freezer
+       / [2, from(28), to(28), amount, reason_hash(32)]      ForcedTransfer   forcedTransfer
+       / [3, new_admin : Authority]                          RotateAdmin      current admin and new admin
+       / [4, role : 0..3, holder : Authority / []]           SetRole          admin
+       / [5, paused : 0 / 1, reason_hash(32)]                PauseTransfers   pauser
+       / [6, policy : KycPolicyV1]                           SetKycPolicy     kycManager
+KycPolicyV1 = [require_sender : 0 / 1, require_receiver : 0 / 1, [* verifier(28)]]   ; 0-8 verifiers, ascending
+Authority = [threshold, [+ key_hash(28)]]                    ; keys ascending
+```
+
+- `domain_id` is the chain's `GatewayDomain` id. Each signature is a CIP-30 `signData` (`COSE_Sign1`) over the exact
+  body bytes, by a key whose hash is `key_hash`.
+- The action's role holder, or the admin, must reach its threshold with distinct keys; key sets never combine. The
+  admin may sign any action. `SetRole` needs the admin, and `RotateAdmin` needs both the current admin's threshold and
+  the new admin's.
+- `reason_hash` commits to the issuer's off-ledger reason, such as a court order. The ledger stores it and does not
+  interpret it.
+
+**Order of checks.** A command that does not decode, names another domain or a vault without controls, has expired,
+lies further out than `controls.issuer-max-ttl-ms`, or misses its threshold writes **nothing**. A replay of the same
+`(vault_id, command_id)` writes nothing. Every other command consumes a single-use marker and writes one
+`IssuerReceiptV1`, applied or refused, which keeps the signed `reason_hash` of a freeze, a forced transfer, a pause
+or a resume: `EXIT_MODE` once exit mode is recorded, `ISSUER_POWER_ABSENT` when the action's
+power is not set (`RotateAdmin` needs any power), then the action's own checks. The asset's status (`ISSUER_HOLD`,
+`TRANSFERS_PAUSED`, ...) does not affect issuer commands.
+
+**Freeze.** A frozen account neither sends nor receives the asset, and cannot withdraw it voluntarily. The issuer may
+freeze any account id, registered or not, so a sanctioned holder can be frozen before it first appears.
+
+**Forced transfer.** Moves available balance between two registered, different accounts through the same checked
+transfer as a user payment. It never touches amounts reserved for claims, refuses a frozen or held destination and a
+`u64` overflow (`BALANCE_OVERFLOW`), works during an issuer pause, and writes a `ForcedTransferRecordV1`. The asset's
+total liabilities never change.
+
+**Pause.** `PauseTransfers(true)` refuses every transfer and voluntary withdrawal of the asset until
+`PauseTransfers(false)`. Forced transfers stay possible.
+
+**KYC policy.** `SetKycPolicy` replaces the asset's flags and trusted verifiers. Removing a verifier ends the effect of
+all its attestations for that asset at once.
+
+A freeze, a pause or a KYC policy is effective only while its power bit is set: when members relax `FREEZE`, every
+existing freeze of that vault becomes inert, and relaxing `KYC` ends the KYC checks.
+
+#### KYC attestations
+
+A trusted verifier states that an account passed its KYC, until an expiry. The ledger stores no personal data: an
+attestation holds the account, the verifier, a sequence number, two times and a hash of the verifier's own record.
+
+```
+KycAttestationV1 = [domain_id(32), account(28), verifier(28), seq, issued_at_ms, expires_at_ms, claims_hash(32),
+                    cose_sign1, cose_key]
+```
+
+- The verifier's CIP-30 `signData` covers the first seven elements as one canonical array. `domain_id` is the chain's
+  `GatewayDomain` id, `verifier` the hash of the signing key, and `expires_at_ms = 0` a revocation.
+- **Order is the verifier's `seq`, never time.** Each `(account, verifier)` pair keeps its latest entry; a new one is
+  accepted only with a greater `seq`. Times decide validity only, so a clock-skewed attestation cannot shadow a later
+  revocation, and replaying an older attestation writes nothing.
+- **Known verifiers.** A verifier becomes known when any asset's policy first lists it, at genesis or by
+  `SetKycPolicy`, and stays known. A message from an unknown verifier writes nothing. An attestation is accepted only
+  for a registered account. While no asset trusts a known verifier, it may only update pairs that already have an
+  entry, so its revocations are never lost but it cannot create new entries.
+- One entry at `ap/kyc/<account>/<verifier>` serves every asset that trusts the verifier.
+- `seq` and the times are `0..2^63-1`.
+- The asset's controls show the ledger's flags (`ledgerRequireSender`, `ledgerRequireReceiver`) apart from the
+  substandard's own L1 KYC checks (`l1Kyc`, `NONE` for `yano-x-test`).
+
+An account is **verified** for an asset when it holds an entry from one of the asset's current verifiers whose
+`expires_at_ms` is after the block time. With `require_sender`, a transfer out of an unverified account is refused
+`KYC_REQUIRED`; with `require_receiver`, a transfer in to one is refused `RECIPIENT_KYC_REQUIRED`. A forced transfer's
+destination must always be verified. Deposits, voluntary withdrawals, `CLAIM_DEPOSIT`, `RELEASE_DEPOSIT`, forced
+withdrawals and releases, and exits are never gated.
+
+#### What a control refuses
+
+| Activity | Freeze (one asset) or hold (every asset) | Issuer pause |
+|---|---|---|
+| Transfer out, owner- or session-signed | `ACCOUNT_FROZEN` / `ACCOUNT_HELD` | `ASSET_PAUSED_BY_ISSUER` |
+| Transfer in | `RECIPIENT_FROZEN` / `RECIPIENT_HELD` | `ASSET_PAUSED_BY_ISSUER` |
+| Voluntary withdrawal | `ACCOUNT_FROZEN` / `ACCOUNT_HELD` | `ASSET_PAUSED_BY_ISSUER` |
+| Deposits, `CLAIM_DEPOSIT`, `RELEASE_DEPOSIT` | unchanged | unchanged |
+| Forced withdrawal, proof `Exit`, `BalanceExit`, exit mode | unchanged | unchanged |
+| Session authorize and revoke, owner rotation | allowed; a rotation keeps the freeze | allowed |
+
+A missing KYC refuses only transfers, and only the side its flag names (`KYC_REQUIRED`, `RECIPIENT_KYC_REQUIRED`).
+
+**Small balances.** A forced `ALL` whose amount or min-ADA credit is positive but below `min-ada-payout` is reserved
+anyway, for any account. Such a claim is never queued for a co-signed `Settle`; it is paid by the permissionless
+`Exit`, whose builder adds the missing lovelace from its funding inputs. An exact amount below the minimum, or `ALL` of
+an empty balance, is still `BELOW_MINIMUM`. The withdrawals route reports such a claim with lifecycle `EXIT_ONLY`.
+
+#### Members' governance
+
+These are governed commands on `~governance/asset-payments`, decided by the membership threshold like the existing
+`ASSET_*` actions. Each decision is kept in the governance history.
+
+| Code | Command | Effect |
+|---|---|---|
+| 7 | `[7, account(28), reason_hash(32)]` `ACCOUNT_HOLD` | Holds the account for every asset. Refused `NO_ESCAPE_HATCH` without `forced.*`, `ALREADY_HELD` when held. It may name any account id, registered or not. |
+| 8 | `[8, account(28)]` `ACCOUNT_RESUME` | Lifts the hold; `NOT_HELD` otherwise. |
+| 9 | `[9, vault_id, powers]` `ASSET_CONTROLS_RELAX` | Clears the given power bits, never sets one. Clearing `FREEZE` also clears `FORCED_TRANSFER`, and clearing `PAUSE` ends a pause. `NO_CONTROLS` or `NO_CHANGE` otherwise. |
+
+Members never set the admin, a role, the KYC policy or a power.
+
+Code 10, `FEATURE_ACTIVATE`, is not about assets: it turns on a later ledger rule at a height. See
+[turn on a new ledger rule](https://yano-x.io/deployment/payments-gateway-runbook/#turn-on-a-new-ledger-rule).
+
+#### Domain API
+
+These routes sit beside the other payments routes under `chains/{chain_id}/payments/`. All are read-only, and each
+fact carries its state key and proof path.
+
+| Route | Answers |
+|---|---|
+| `GET vaults/{vault_id}/controls` | The declared and current controls: powers, the admin's and each role's M-of-N (`heldByAdmin` when unassigned), the issuer pause, the trust labels |
+| `GET accounts/{account_id}/controls` | The account's hold, and per controlled asset whether it is frozen, paused or KYC-verified now; `transfersEnabled`, `canSend` and `canReceive` combine the members' status, the issuer pause, the freeze, the hold and the KYC flags |
+| `GET accounts/{account_id}/kyc` | Per controlled asset: the KYC policy's flags, each trusted verifier's entry (`seq`, times, revoked) with its proof, and whether the account counts as verified |
+| `GET kyc/verifiers?before=&limit=` | The known verifiers, newest first, each with the assets whose current policy trusts it |
+| `GET kyc/entries/{account_id}/{verifier}` | The stored entry of one account and verifier (`seq`, `issuedAtMs`, `expiresAtMs`, `claimsHash`, `revoked`) with its proof, whether the verifier is known and which assets trust it now; it is read whether or not the verifier is still trusted, and is 404 `KYC_ENTRY_NOT_FOUND` when the pair has no entry |
+| `POST kyc/attestations/encode` | The `bodyHex` a verifier signs, from `{account, verifier, seq, issuedAtMs, expiresAtMs, claimsHash}` |
+| `POST kyc/attestations/message` | The assembled attestation from `bodyHex`, `coseSign1Hex` and `coseKeyHex`, pre-checked as the ledger will: signature and network, a known verifier, a registered account, a greater `seq`, and an untrusted verifier only updating an existing pair |
+| `GET forced-transfers?account=&vault=&before=&limit=` | Forced-transfer records, newest first, for one account and/or one vault, or all |
+| `GET vaults/{vault_id}/frozen?before=&limit=` | The accounts the vault's issuer froze and that stay frozen, most recently first frozen first (a refreeze keeps an account's place), with `freezeEffective` (the `FREEZE` power still set) |
+| `GET vaults/{vault_id}/issuer-receipts?before=&limit=` | The vault's issuer receipts, newest first, each with its plain-words reason |
+| `GET issuer-receipts/{vault_id}/{command_id}` | An issuer command's receipt: outcome, reason and its plain-words text |
+| `GET refusal-codes` | The refusal codes in plain words |
+| `POST issuer-commands/encode` | The `bodyHex` every signer signs, from a JSON action such as `{"type": "FREEZE_ACCOUNT", "account": ..., "reasonHash": ...}` |
+| `POST issuer-commands/message` | The assembled message from `bodyHex` and each signer's `{coseSign1Hex, coseKeyHex}`, pre-checked against the controls committed now |
+
+Like `intents/message`, the message routes never submit. KYC validity in these routes is judged at the timestamp of
+the committed block they read (`checkedAtBlockTimeMs`, `checkedAtHeight`), as a transition at that height would judge
+it. If a node cannot give that block's time at a committed height, `verified`, `validNow` and the KYC part of
+`canSend` and `canReceive` are `null` (unknown), never `false`; a freeze, hold or pause still answers `false`. The
+encode routes take unsigned values as JSON integers or decimal strings and refuse fractions and exponents with a 400;
+`seq`, `issuedAtMs`, `expiresAtMs` and `notAfterMs` are `0..2^63-1`, and a well-formed larger one, of any length, is
+refused `OUT_OF_RANGE` (422). The client
+posts `submitBody` to the host's ordinary messages route. The `info` route also shows a controlled vault's current controls and, on a chain with controls,
+`issuerMaxTtlMs`.
+
+#### Refusal codes
+
+| Code | Meaning |
+|---|---|
+| `ACCOUNT_FROZEN` / `RECIPIENT_FROZEN` | The issuer froze the sender or the recipient for this asset |
+| `ACCOUNT_HELD` / `RECIPIENT_HELD` | Members hold the sender or the recipient, for every asset |
+| `ASSET_PAUSED_BY_ISSUER` | The issuer paused the asset's transfers and withdrawals |
+| `ISSUER_POWER_ABSENT` | The asset does not give its issuer this power, or members removed it |
+| `THRESHOLD_TOO_LOW` | With `FORCED_TRANSFER`, the admin or a `forcedTransfer` holder below 2-of-N |
+| `NO_ESCAPE_HATCH` | `ACCOUNT_HOLD` on a chain without the forced-withdrawal path |
+| `KYC_REQUIRED` / `RECIPIENT_KYC_REQUIRED` | The asset requires a valid KYC attestation from the sender or the recipient (a forced transfer's destination always) |
+
+Issuer receipts can also carry `EXIT_MODE`, `NOT_FROZEN`, `NOT_PAUSED`, `SELF_TRANSFER`, `UNKNOWN_ACCOUNT`,
+`UNKNOWN_RECIPIENT`, `BAD_AMOUNT`, `INSUFFICIENT_BALANCE` and `BALANCE_OVERFLOW`, and the members' decisions on the
+controls `NO_CONTROLS`, `NO_CHANGE`, `ALREADY_HELD` and `NOT_HELD`. `refusal-codes` gives each of them in plain words.
+
+#### Trust labels
+
+A controlled asset keeps `ISSUER_CONTROLLED` and adds one label for each power:
+`ISSUER_CAN_FREEZE_ACCOUNTS`, `ISSUER_CAN_FORCE_TRANSFERS`, `ISSUER_CAN_PAUSE_TRANSFERS` and `KYC_POLICY`. A
+vault's entry shows the powers declared at genesis. The `controls` view shows the ones still set, with the admin's and
+each role's M-of-N key hashes.
+
+#### Read more
+
+- ADR-066: the decision, invariants I59-I65, and M2-M3
+- [Asset gateway, Cardano runtime plugin](https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-cardano/README.md): CIP-113 vaults,
+  the escape hatch and the reconciliation task
+
+---
+
+## State publication and data availability
+
+Source: https://yano-x.io/payments/state-publication/
+
+> An asset-payments app ledger holds customer funds in Cardano vaults. If every operator disappears, customers leave through the escape hatch: anyone enters…
+
+An `asset-payments` app ledger holds customer funds in Cardano vaults. If every operator disappears, customers
+leave through the escape hatch: anyone enters exit mode on L1, and each customer proves their balance or claim
+against the last anchored root. L1 carries only that root. The proofs themselves come from somewhere else: a
+published copy of the state, a member node, or a proof the customer saved earlier. This page explains where they come
+from in each **data-availability mode**, and how to run the `published` mode, in which anyone can rebuild the state
+from L1 and public stores with no operator left.
+
+The design is ADR-059 D8g §7 (r28) and the M4a design note; the code is the reference for every setting below.
+For running the anchor leader, store outages and the override, see the
+[anchor leader handover runbook](https://yano-x.io/payments/anchor-leader-handover/).
+
+Yano is pre-release. `published` mode has passed unit, integration and self-test gates and live devnet drills with
+`file` stores, local Kubo, and the pinned RustFS 1.0.0-beta.9 and Kubo 0.42.0 images
+([`DEVKIT_PUBLICATION_DEMO.md`](https://github.com/bloxbean/yano-x/blob/main/qa/harness/asset-gateway/DEVKIT_PUBLICATION_DEMO.md)); a few drills of ADR-059
+§8, M4a criteria 12 and 13, are still open.
+
+#### At a glance
+
+| | |
+|---|---|
+| Genesis settings | `machines.asset-payments.data-availability.mode`, `...data-availability.checkpoint-interval-blocks` |
+| Node settings | `anchor.publication.*` and `state-publication-stores.<type>.targets.<alias>.*`, node-local, never consensus |
+| Store plugins | `file` (demo only), `s3` (MinIO, RustFS, AWS), `ipfs` (Kubo), all of contribution kind `state-publication-store` |
+| What is published | One change set per anchor advance, and a checkpoint of the whole state every `K` blocks |
+| What L1 carries | A pointer in metadata label 7015 on each advance: the change set's hash, size, CIDs and base root, and sometimes a checkpoint attestation |
+| Who checks | Every co-signing member compares the published bytes with its own before it signs; clients check every object against L1 |
+| Library | `framework/publication` (`yano-x-appchain-publication`): formats, codecs, CIDs and the rebuild client, with no node |
+
+#### The three modes
+
+The mode is a genesis setting. It always enters the ledger's settings digest, the default included, so two chains
+that differ only in their mode never share a digest, and the mode of a running chain cannot change. Choose it before
+the chain's genesis. The scripts, exit mode and every exit path are the same in all three modes; only where exit
+proofs come from differs.
+
+| Mode | What it guarantees without operators | Trust label |
+|---|---|---|
+| `published` | Exits work with every operator gone: anyone rebuilds the state at the frozen root from L1 and the data published to independent stores. | `PUBLISHED` |
+| `member-retention` (the default) | Exits work while one member organization survives and serves proofs, or with the user's own saved proofs for the frozen root. | `MEMBER_RETENTION` |
+| `none` | Exits need an operator's proofs, or the user's own saved proofs for the frozen root. | `OPERATORS_ONLY` |
+
+The sentences in this table are the ones the ledger reports. The payments domain API returns them under
+`trust.dataAvailability` of `GET .../payments/info`: `mode`, `label`, `meaning`, `checkpointIntervalBlocks`, and
+`notices`. In `published` mode a node adds notices about its own stores:
+
+| Notice | When |
+|---|---|
+| `local files only (demo)` | Every store target of this node is a `file` store. |
+| `no independent store declared` | No store target of this node has `independent=true`. |
+| `reduced guarantee: an independent store lacks recent change sets until backfill completes` | An `independent=true` store lacks a change set since the latest attested checkpoint, for example after the override. |
+
+The notices are node-local: two members can report different notices for the same chain. A node that co-signs
+nothing and names no stores adds none.
+
+##### Startup checks per mode
+
+The ledger checks this node's settings when it starts. A refusal names the setting to change.
+
+- **`published`**, on a co-signing member:
+  - the L1 the node follows must agree with the domain on mainnet: a node on mainnet (protocol magic `764824073`)
+    with a domain whose `address-network-id` is not 1, or the reverse, refuses to start;
+  - `anchor.publication.enabled=true` is required;
+  - `anchor.publication.min-retrievable` must be at least 2;
+  - the distinct store targets must number at least `min-retrievable` (on a mainnet domain, `file` targets are not
+    counted);
+  - on a mainnet domain, at least one target must be `independent=true`.
+
+  Proof pruning needs no setting here. On an MPF chain every tier prunes trie versions below its window (a
+  `classic-jmt` chain keeps every version), and every tier keeps the trie version of every anchored height from the
+  latest L1-stable anchor on (ADR-071 D9), which holds the spent anchor's root the change-set check reads.
+- **`published`**, on the anchoring node, when the chain has `forced.*` settings:
+  `anchor.max-interval-minutes + anchor.publication.publish-timeout-ms + anchor.publication.verify-timeout-ms` must be
+  at most a tenth of `min(forced.heartbeat-timeout-ms, forced.deadline-ms)`.
+- **`published`** warnings: the node's distinct store targets (counted by `target-id`, and without `file` targets on
+  a mainnet domain) number exactly `min-retrievable`, so one store outage halts new withdrawals; every store is a
+  `file` store; no store is declared independent; a store has no read endpoint (the warning names the setting to
+  add), so it never counts.
+- **`member-retention`**: a co-signing node with `anchor.publication.enabled=true` refuses to start, because no other member would produce the change sets it
+  checks. Configured stores are ignored, with a warning.
+- **`none`**: a co-signing node with `anchor.publication.enabled=true` refuses to start.
+
+A **mainnet domain** here means `machines.asset-payments.domain.address-network-id=1`.
+
+#### What is published
+
+##### Change sets
+
+Every anchor advance that is not a pure heartbeat has a change set, `state-change-set-v1`: the state entries that
+differ between the root of the anchor the advance spends (its base) and the new root. The first advance after
+bootstrap has the empty trie as its base, so its change set is the whole published state. Change sets chain by
+root: each names its base root, and the next one starts from this one's root.
+
+Each entry is one of:
+
+- a full put, `[0, key, value]`, for an entry under a disclosed prefix;
+- a redacted put, `[1, path, valueHash]`, for every other entry;
+- a delete, `[2, path]`.
+
+##### Checkpoints
+
+A checkpoint, `state-checkpoint-v1`, is the whole state at one root, in the same full or redacted form. It falls on
+the new root of an advance from height `s` to `n` when `floor(n / K) > floor(s / K)`, where `K` is
+`data-availability.checkpoint-interval-blocks` (default 86,400, at least 1,000). It is a manifest plus parts: path
+ranges cut at the first entry boundary at or past 1 GiB, each at most 4 GiB. A checkpoint is exported after its
+advance is L1-stable and never holds up anchoring. A checkpoint lets a client start replay from a recent root instead
+of from the bootstrap.
+
+##### Redaction
+
+Only what exits need is public. For `asset-payments` the disclosed prefixes are `ap/claim/`, `ap/claim-status/`,
+`ap/deposit/`, `ap/x/`, `ap/forced/`, `ap/domain-status`, `ap/account/`, `ap/registry/`, `ap/lanes`,
+`ap/claim-seq`, `ap/claim-index/`, `ap/held/`, `ap/domain` and `ap/exit-mode`: claims and their statuses, deposit
+records, exit leaves (balances), forced requests, the domain status and exit-mode records, accounts, the vault
+registry and held deposits. Everything else, such as single-use markers and the framework's outcome leaves, appears
+only as a path and a value hash. The root is the same either way.
+
+**Disclosed entries are public.** In `published` mode, anyone can read every account's exit leaf and every claim.
+Decide this before choosing the mode.
+
+##### Sizes
+
+At 200M payments a month (about 77 a second, anchors every 10 minutes, 1-second blocks), ADR-059 §11 gives these
+planning figures:
+
+| Object | Size |
+|---|---|
+| Change set per anchor | at most about 21 MB |
+| Change-set growth while stores are down | about 1.4 GB a day (single-use markers do not dedupe across anchors) |
+| Block entries in a checkpoint after 5 years | one redacted entry per block (ADR-071 D1): about 158 million at 1-second blocks |
+| Rest of a checkpoint | set by the number of accounts and live markers |
+
+The leader caps each change set at 1 GiB. After a long outage it anchors a lower height that fits and catches up
+over several advances; members accept any height at or below their own tip. The format limit is 4 GiB per object.
+
+##### No compression
+
+Objects are plain canonical CBOR (RFC 8949 §4.2.1). Most of their bytes are hashes, which do not compress, and
+members compare bytes: compressed bytes would have to be identical across members, library versions and settings.
+Stores may still apply a transport `Content-Encoding`.
+
+##### Where objects live
+
+Every object has a deterministic key under `v1/<namespace>/`, where the namespace is
+`blake2b-256(CBOR [chainId, chainGenesisId, applicationId, commitmentProfileId, formatFingerprint])`:
+
+```text
+v1/<namespace>/cs/<baseRootHex>-<stateRootHex>.ysnap     a change set
+v1/<namespace>/cp/<stateRootHex>/manifest.ysnap          a checkpoint manifest
+v1/<namespace>/cp/<stateRootHex>/part-<index>.ysnap      a checkpoint part
+```
+
+The same keys work in any S3 bucket, HTTP mirror or directory, so published data can be moved or copied without
+changing what L1 says. Each object also has a CID, computed in-house with fixed UnixFS parameters (CIDv1, raw
+leaves, 1 MiB chunks, sha2-256), so it can be fetched through any IPFS gateway.
+
+#### How it is verified
+
+1. **Members compare bytes before they co-sign.** Before signing an advance, each member computes its own change set
+   by diffing its own tries at the base root and the new root. The leader's pointer must name exactly that change
+   set's hash, size, base root and CIDs; otherwise the member refuses (`PUBLICATION_MISMATCH`). The member then reads
+   the change set from at least `min-retrievable` distinct stores, its own included, and each copy must match its own
+   bytes. Until it does, the member does not sign (PENDING) and retries with a backoff from 30 s to 5 min; each read
+   attempt is bounded by `verify-timeout-ms`, and the PENDING reason names the stores it could not read: it is logged
+   at INFO when it changes and shown as `anchor.publication.lastPendingReason` (with `lastPendingTargetHeight` and
+   `lastPendingSinceMs`) until the next signature. The leader runs the same check on itself before it starts a round, and does not sign a target whose
+   read-back no longer meets the floor in force, for example after an override ended.
+2. **L1 names the bytes.** The advance transaction carries the pointer in metadata label 7015. Pure heartbeats carry
+   no metadata.
+3. **Checkpoints are attested on L1.** A root check cannot prove disclosure: swapping `[0, key, value]` for
+   `[1, path, valueHash]` keeps the root. So a checkpoint counts only once a later advance's pointer names its
+   manifest's hash, size and CID, and the members co-sign that only if the manifest equals their own export. The
+   leader attaches an attestation only to small change sets (at most 64 MiB, never a catch-up step), only in the first
+   two rounds of a target, and gives a checkpoint up after three targets; the next checkpoint supersedes it.
+4. **Clients rebuild.** The rebuild client in `framework/publication` walks the anchor thread back from the live
+   anchor (or, in exit mode, from the anchor the freeze referenced), collects the pointers, stops at the newest
+   attested checkpoint it can verify (or at the bootstrap), checks every object's bytes against its L1 hash, then
+   loads the checkpoint, applies the change sets in order and compares each resulting root. The final root must equal
+   the anchor datum's (and the frozen root). Proofs served from the rebuilt trie are byte-identical to a node's. A
+   store can therefore only be unavailable, never wrong.
+
+The exit app ([`examples/exit-app`](https://github.com/bloxbean/yano-x/blob/main/examples/exit-app/README.md#published-data-published-mode)) and the QA
+tool's `gw publication verify` use this client.
+
+**The guarantee.** From the first advance on, a root never becomes final on L1 while its data exists only on
+operator nodes. **The cost:** publication adds latency to anchoring and, because withdrawals are paid only at or below
+the anchored height, to withdrawals. A publication outage stops new withdrawals until it ends. Heartbeats continue,
+so the anchor stays fresh; see the [runbook](https://yano-x.io/payments/anchor-leader-handover/#store-outages).
+
+#### Stores
+
+A node reads and writes the stores its `anchor.publication.stores` names. The leader publishes; members mirror their
+own identical exports (`mirror=true`) and read back. A node reads every store first and writes only to those that
+lack the object. Distinct stores are counted by `target-id`, everywhere: in the startup checks, at signing and in
+backfill. Writes are create-only everywhere: an object is never replaced, and an existing object with the same bytes
+counts as success. Nodes never delete published objects, and store lifecycle rules must not expire them.
+
+A network store call (an S3 write or read, a Kubo add, a gateway or HTTP read) has a time limit of one minute plus
+one millisecond per KiB of the object, so a 1 GiB write has about 18 minutes. A whole publication attempt is bounded by `publish-timeout-ms` on the leader and `verify-timeout-ms` on
+a member, and is cancelled when it runs over.
+
+All three store bundles (`org.yanoproject.x.publication.file`, `org.yanoproject.x.objectstore.s3`,
+`org.yanoproject.x.ipfs`) ship in the `plugins/` directory of the Yano X JVM distribution. A store type whose plugin
+is missing refuses startup and names the available types.
+
+##### Chain settings
+
+Node-local, under `yano.app-chain.` (or `yano.app-chain.chains[i].` on a node with several chains). A change takes a
+restart.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `anchor.publication.enabled` | `false` | On a co-signing member, the check before signing; on the leader, publication. Required on co-signers in `published`, refused in the other modes. Needs the `mpf-blake2b256-v1` commitment profile. |
+| `anchor.publication.stores` | — | Comma-separated store aliases this node reads, and writes where it can. Required when enabled. |
+| `anchor.publication.min-retrievable` | `2` | Distinct store targets a change set must be read back from before signing. `asset-payments` requires at least 2 in `published`. |
+| `anchor.publication.mirror` | `true` | On a member, write this node's own exports (change sets, checkpoints and backfill) to its stores. With `false` the member only reads. The leader always writes. |
+| `anchor.publication.publish-timeout-ms` | `600000` | One publication attempt on the leader, and one backfill run. |
+| `anchor.publication.verify-timeout-ms` | `600000` | One member verification attempt. A pinned leader target is abandoned after twice this. |
+
+##### Store target settings
+
+Each target is `yano.app-chain.state-publication-stores.<type>.targets.<alias>.<field>`, where `<alias>` is the name
+`anchor.publication.stores` uses. An alias may appear under one type only. Every type has these two fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `target-id` | `<type>/<alias>` | The identity distinct stores are counted by. Give two aliases the same `target-id` when they reach the same storage. |
+| `independent` | `false` | The operator declares that someone other than the members runs this store, such as an auditor or a regulator. The node cannot check this. Refused on a `file` target. |
+
+###### `file`: local demos only
+
+| Field | Meaning |
+|---|---|
+| `directory` | Where objects are written and read. Created if missing. |
+| `read-base-url` | Optional: read over plain `http(s)` from a static server that exposes the directory. With no `directory`, the target is read-only. |
+
+The store refuses a key whose path below `directory` passes through a symbolic link, so a link planted in a shared
+directory cannot steer a read or a write elsewhere. A `file` store is a directory on one machine. It never outlives the operators, can never be `independent`, and on a
+mainnet domain never counts toward `min-retrievable`. Use it for a proof of concept on one machine, where every member
+and the exit app share the same directories.
+
+###### `s3`: MinIO, RustFS or AWS S3
+
+| Field | Default | Meaning |
+|---|---|---|
+| `endpoint` | — | The S3 API origin, for writes. It receives the credentials, so it must be `https`, or plain `http` to a loopback host. |
+| `bucket` | — | The bucket, for writes. |
+| `prefix` | none | Optional key prefix for writes. |
+| `region` | `us-east-1` | |
+| `path-style` | `true` | Path-style requests, as MinIO and RustFS expect. Set `false` for virtual-hosted AWS buckets. |
+| `access-key-file`, `secret-key-file` | — | Files holding the write credentials. Setting either makes the target writable; then `endpoint` and `bucket` are required. |
+| `read-base-url` | — | Where the keys resolve for anonymous reads: `GET <read-base-url><key>`. It must include the bucket and any `prefix`: the store does not add the prefix to reads. |
+| `allow-insecure-http` | `false` | Allow plain HTTP to a non-loopback `read-base-url`, for a local demo. It never applies to `endpoint`. Loopback hosts never need it. |
+
+Reads are anonymous GETs on `read-base-url`, exactly what an exit app or auditor without credentials does. **A target
+without `read-base-url` is never read back, so it never counts toward `min-retrievable`;** the node warns at startup
+and names the setting. The bucket must allow
+anonymous reads of the published keys. Writes use `PutObject` with `If-None-Match: *` and a SHA-256 checksum.
+
+###### `ipfs`: Kubo (optional)
+
+| Field | Meaning |
+|---|---|
+| `api-url` | The Kubo RPC origin, for `add` and pin. Makes the target writable. |
+| `gateway-url` | The gateway base for reads, `GET <gateway-url>ipfs/<cid>`. Without it the target is never read back and never counts; the node warns at startup. |
+| `bearer-token-file` | Optional: a file holding the RPC bearer token. With a token, `api-url` must be `https`, loopback included. |
+| `allow-insecure-http` | Plain HTTP to a non-loopback host, for a local demo. It never lets a bearer token travel over plain HTTP. |
+
+The store adds with `cid-version=1`, raw leaves, 1 MiB chunks and sha2-256, then pins. If Kubo reports a CID other
+than the in-house one, that IPFS target is unavailable for that object; nothing else is affected, and the status lists
+the alias under `cidMismatch`. When backfill restores an object to a writing IPFS target, the target counts again
+only once Kubo's pin reports the expected CID.
+
+##### Credentials
+
+S3 keys and the Kubo token are read from files named in the settings, never from the settings themselves. Keep each
+file readable only by the node's user, outside the data directory. A credential never appears in state, metadata,
+logs or status. An endpoint that receives a credential (the S3 `endpoint` with keys, the Kubo `api-url` with a
+token) refuses plain HTTP: S3 allows it only to a loopback host, and a Kubo token needs `https` even there.
+`allow-insecure-http=true` relaxes only endpoints that carry no credential.
+
+##### Mainnet and test networks
+
+| | Mainnet domain | Other networks |
+|---|---|---|
+| A co-signer without an `independent=true` target | refuses to start | starts, with a warning and the `no independent store declared` notice |
+| `file` targets toward `min-retrievable` | never counted | counted, with the demo warning and notice |
+| A co-signer whose L1 (protocol magic) disagrees with the domain's network on mainnet | refuses to start | refuses to start |
+
+The independent store is not needed at signing time, so its outage alone does not halt withdrawals. While it lacks a
+change set since the latest attested checkpoint, the status shows `independentStoreLagging` and the trust label
+shows the reduced-guarantee notice, until backfill completes.
+
+#### Quickstart: a local proof of concept with `file` stores
+
+This runs `published` mode on one machine with two shared directories and `min-retrievable` 2. It is a
+demonstration: `file` stores never outlive the operators, and the node and trust label say so.
+
+**What you need.** An `asset-payments` devnet deployment with script anchoring (anchor profile v2), like the one the
+QA harness builds on Yaci DevKit ([`DEVKIT_DEMO.md`](https://github.com/bloxbean/yano-x/blob/main/qa/harness/asset-gateway/DEVKIT_DEMO.md)). The mode is a
+genesis setting, so it must be set on every member before the chain's first block: a new deployment, not an existing
+one. The steps below add them to each member's settings by hand. The QA harness passes them for you: its time-advanced
+devnet drills (`devkit-exit-mode-demo.sh` with `KIND=published`, see
+[`DEVKIT_PUBLICATION_DEMO.md`](https://github.com/bloxbean/yano-x/blob/main/qa/harness/asset-gateway/DEVKIT_PUBLICATION_DEMO.md)) take the mode, the
+checkpoint interval and the store targets from `GW_DA_MODE`, `GW_DA_K` and `GW_PUB_STORES`, and serve the pointers on
+a Yano devnet L1 through `gw l1-proxy`.
+
+1. Create the two store directories, shared by every member and the exit app:
+
+   ```bash
+   DEMO=/tmp/yano-published-demo
+   mkdir -p "$DEMO/stores/a" "$DEMO/stores/b"
+   ```
+
+2. Add the genesis settings, identical on every member:
+
+   ```properties
+   yano.app-chain.machines.asset-payments.data-availability.mode=published
+   yano.app-chain.machines.asset-payments.data-availability.checkpoint-interval-blocks=1000
+   ```
+
+   `1000` is the smallest interval. A devnet makes blocks only when messages are pending, so it may take a while to
+   reach the first checkpoint; until then clients replay from the bootstrap, which is fine for a demo.
+
+3. Add the node settings on every co-signing member and on the anchor leader (absolute paths):
+
+   ```properties
+   yano.app-chain.anchor.publication.enabled=true
+   yano.app-chain.anchor.publication.stores=a,b
+   yano.app-chain.anchor.publication.min-retrievable=2
+   yano.app-chain.state-publication-stores.file.targets.a.directory=/tmp/yano-published-demo/stores/a
+   yano.app-chain.state-publication-stores.file.targets.b.directory=/tmp/yano-published-demo/stores/b
+   ```
+
+   As `-D` system properties, prefix each line with `-D`.
+
+4. Start the members. Each logs `state publication on (2 stores, min-retrievable 2)`, and three expected warnings:
+   exactly `min-retrievable` stores, every store a local file store, and no independent store.
+
+5. Submit a transfer or deposit and wait for the next anchor. Then check:
+
+   ```bash
+   NODE=http://localhost:7480/api/v1
+   CHAIN=<chain id>
+   # The publication status of the anchor (leader, or a member once it adopted the anchor identity)
+   curl -s "$NODE/app-chain/chains/$CHAIN/status" | jq .anchor.publication
+   # The trust label's data-availability field: PUBLISHED, with the two demo notices
+   curl -s "$NODE/plugins/org.yanoproject.x.asset-payments/chains/$CHAIN/payments/info" \
+     | jq .trust.dataAvailability
+   # The published change sets
+   find "$DEMO/stores/a" -name '*.ysnap'
+   ```
+
+   In the status, `lastPublishedMs` is set on the leader, `storeUp` shows `a` and `b` as `true`,
+   `effectiveMinRetrievable` is `2`, and `publicationMismatches` stays `0`. After the advance confirms,
+   `.anchor.rootAgeMs` is small and `.anchor.anchoredPausedWhileCommittedActive` is `false`.
+
+6. Rebuild the anchored root from L1 and the stores with the QA tool. The tool reads the label-7015 pointers from a
+   Blockfrost-compatible API that serves transaction CBOR (`txs/{hash}/cbor` or `txs/{hash}/metadata/cbor`); a Yano
+   node's own `/api/v1/` serves neither. Use a Yaci Store with `store.transaction.cbor-enabled=true`:
+
+   ```bash
+   GW_INDEXER=http://localhost:8080/api/v1/ \
+     gw publication verify --store file:$DEMO/stores/a --store file:$DEMO/stores/b
+   ```
+
+   `gw` is the harness's `GatewayDevnet` launcher with the deployment's `GW_DIR`, `GW_L1` and `GW_APP`. It prints
+   `matchesL1Datum` and exits 1 when the rebuild does not verify. See
+   [`DEVKIT_EXIT_MODE_DEMO.md`](https://github.com/bloxbean/yano-x/blob/main/qa/harness/asset-gateway/DEVKIT_EXIT_MODE_DEMO.md#published-state-gw-publication-adr-059-d8g-7)
+   for `fetch` and `cleanup`.
+
+7. Serve exits from the published data with the exit app, again with an L1 API that serves transaction CBOR:
+
+   ```bash
+   gw exit-manifest exit-manifest.json
+   java -jar examples/exit-app/builder/build/libs/yano-x-exit-app-builder-*-all.jar \
+     --manifest exit-manifest.json --l1 http://localhost:8080/api/v1/ \
+     --published file:$DEMO/stores/a
+   ```
+
+   `GET /api/manifest` then reports the published proof source, and the page shows the `PUBLISHED` label with the
+   demo notices.
+
+##### Optional: a local MinIO store
+
+To try the `s3` store without a cloud bucket, run MinIO on loopback. The image tag is the one the S3 connector's
+integration tests use; the first run pulls it, and the repository's automated tests do not use this setup.
+
+```bash
+docker run -d --name yano-publication-minio -p 127.0.0.1:19000:9000 \
+  -e MINIO_ROOT_USER=yano-demo -e MINIO_ROOT_PASSWORD=yano-demo-secret \
+  minio/minio:RELEASE.2025-09-07T16-13-09Z server /data
+docker exec yano-publication-minio sh -c 'mc alias set local http://127.0.0.1:9000 yano-demo yano-demo-secret \
+  && mc mb local/yano-publication && mc anonymous set download local/yano-publication'
+mkdir -p "$DEMO/secrets" && chmod 700 "$DEMO/secrets"
+printf yano-demo > "$DEMO/secrets/minio-access"
+printf yano-demo-secret > "$DEMO/secrets/minio-secret"
+```
+
+Then replace store `b` with it on every member:
+
+```properties
+yano.app-chain.anchor.publication.stores=a,minio
+yano.app-chain.state-publication-stores.s3.targets.minio.endpoint=http://127.0.0.1:19000
+yano.app-chain.state-publication-stores.s3.targets.minio.bucket=yano-publication
+yano.app-chain.state-publication-stores.s3.targets.minio.access-key-file=/tmp/yano-published-demo/secrets/minio-access
+yano.app-chain.state-publication-stores.s3.targets.minio.secret-key-file=/tmp/yano-published-demo/secrets/minio-secret
+yano.app-chain.state-publication-stores.s3.targets.minio.read-base-url=http://127.0.0.1:19000/yano-publication/
+```
+
+`gw publication verify` reads it with `--store http://127.0.0.1:19000/yano-publication/`, and the exit app with
+`--published auto --published-store http://127.0.0.1:19000/yano-publication/`. The root credentials are demo values;
+do not reuse them.
+
+#### Production checklist
+
+- **An independent store.** Each co-signing member names at least one store run by someone other than the members,
+  such as an auditor, a regulator or a community archive, with `independent=true`. On a mainnet domain the node will
+  not start without one. Get the host's agreement to keep the objects, and give clients its read URL.
+- **No `file` stores.** On mainnet they never count. Elsewhere they only demonstrate.
+- **Three stores, two required.** With `min-retrievable` 2 and only two stores, one outage halts new withdrawals.
+- **Mainnet strictness.** The domain's `address-network-id=1` makes the rules above hard refusals. Rehearse on a test
+  network with the same store layout first.
+- **Root-age paging.** A fresh anchor no longer means a current root: heartbeats keep the anchor's `updatedAtMs`
+  moving while publication is down. Page on root age, the time since the last advance that moved the anchored
+  height: `anchor.rootAgeMs` in every member's status. Page also on `anchor.anchoredPausedWhileCommittedActive`.
+  There are no gauges for them yet; see the [runbook's monitoring section](https://yano-x.io/payments/anchor-leader-handover/#what-to-monitor).
+- **Timing.** On the anchoring node, keep `anchor.max-interval-minutes` plus both publication timeouts within a tenth
+  of the smaller of `forced.heartbeat-timeout-ms` and `forced.deadline-ms`; the node refuses otherwise.
+- **Backups and retention.** No node deletes published objects. Turn off lifecycle expiry on buckets, keep IPFS pins,
+  and back up the independent store's contents. Each node's spool directory (beside its app-chain ledger directory,
+  named `<ledger directory>-publication`) is a cache, not state, and the node removes files it no longer needs.
+  Do not delete it on a running deployment: besides costing re-exports, it drops the node's pending backfill
+  obligations for every anchor confirmed before the deletion.
+- **Cleanup.** Run `gw publication cleanup` only as the runbook describes, keeping at least two attested checkpoints
+  (`--keep-checkpoints`, default 2), and never in exit mode. Today it deletes only from `file` stores.
+- **Credentials.** Write credentials live in files on each member, separate per store and per member. Readers need
+  none.
+
+#### Receipts
+
+Receipts are outcome records, not state. A receipt (`ReceiptV1`) is written for an accepted intent, and on a
+standalone chain also for a business `REJECTED`. Each block's outcome root and record count are fields of the block's
+permanent entry (`~yano/finalized-block-messages/v1/block/<height>`, ADR-071 D2), and the node keeps each receipt body
+with its index row in a side column family (`app_outcomes`) of its `appchain-chainstate`. The ledger writes no
+`ap/receipt/` state. A receipt proof is the record, its Merkle path to the block's outcome root, the block's entry,
+and a state proof of that entry under a later root, normally the L1-anchored one; the verifier derives the entry key
+from the record's height. Receipts are not published: block entries are redacted in change sets and checkpoints, and
+the side store is never published.
+
+- **Retention.** Entries are never deleted, so a saved receipt proof stays valid against its own anchor, and every
+  node keeps the records. How long a node keeps record bodies is its own storage tier, not a chain setting:
+  `receipts.retention` is refused. Replay protection does not depend on receipts: it rests on the single-use marker.
+- **Lookup.** `GET .../payments/receipts/{intentId}` is the one entry point. It proves the receipt under the latest
+  anchored root, or under the committed root (labelled committed, not anchored) when the receipt is newer than the
+  anchor.
+- **`NOT_INDEXED`.** `found: false` with `status: NOT_INDEXED` means this node has no index row: it is not an
+  authenticated absence, because outcome roots cannot prove that a receipt never existed. The response says whether
+  the intent's single-use marker is still in state (`used`). `STATE_PRUNED` (410) means the root's proofs were pruned
+  on this node.
+- **Verify receipt and Save proof.** The payments client verifies the outcome proof itself and shows the outcome from
+  the verified body. **Save proof** downloads the record and its proof (public data only) for evidence; it verifies
+  later against its own anchor. The badge says **Verified on L1** only when the client resolved the anchor
+  transaction itself through `l1ApiUrl`; otherwise it says the proof is valid and the root is reported by the node.
+  See the [payments client](https://github.com/bloxbean/yano-x/blob/main/examples/payments-client/README.md).
+
+#### Wallet exit proofs
+
+In every mode, the payments client keeps the proofs a wallet's exits need, at each anchored root the node reports,
+and in exit mode at the frozen root:
+
+- first the essential set: the exit leaf of every vault the wallet holds value in, the domain status leaf, the
+  reserved claims paying the wallet's keys, the deposits refundable to its keys and its pending forced requests;
+- then, within 2,000 proofs, every other deposit-shaped output at those vaults: another depositor's credited output
+  may have to be accepted by proof before a balance exit has custody to spend.
+
+Each proof is checked against its root before it is kept. An incomplete set never replaces the last complete one.
+**Export** writes the exit app's snapshot format; the exit app accepts it as an uploaded proof source.
+
+This matters most outside `published`. In `member-retention`, exits work while one member organization serves
+proofs; a user whose saved set covers the frozen root needs no member at all. In `none`, a saved set is the user's
+only proof source besides the operators. Export the set and keep it somewhere other than the browser.
+
+#### Reusing the publication library
+
+`framework/publication` ([README](https://github.com/bloxbean/yano-x/blob/main/framework/publication/README.md)) holds everything about published data
+that needs no node: the formats and their CDDL (`state-publication-v1.cddl`), the label-7015 pointer, the disclosure
+rules and their canonical order, the in-house CIDs, the pre-hashed MPF trie and the rebuild client. It depends only
+on `framework/api` and the MPF library, so exit apps, wallets, auditors and tools use the same code as the node.
+
+Another ledger uses the same pipeline by naming its disclosure rules in `AppStateMachine.publicStatePrefixes()` and
+its checkpoint interval in `publicationCheckpointIntervalBlocks()`. Every rule starts with a `kind`. Version 1
+defines one kind, the prefix rule `[0, component / null, local-prefix]`; inside a composite, each component's rules
+carry its component id. A reader refuses a kind it does not know, so a new kind arrives only with the code that
+evaluates it. A disclosed entry must fit the format's bounds: a key of at most 1,024 bytes and a value of at most
+16 MiB.
+
+A future privacy or ZK ledger can reuse it unchanged: its commitments, nullifiers and encrypted notes reveal nothing,
+so it discloses them in full. **Ciphertexts must come from the sender, inside the signed message, never from a
+node.** A node that produced them would have to hold plaintext and keys, and publishing would carry what the node
+chose instead of what the sender committed to.
+
+---
+
+## Anchor leader handover and store incidents
+
+Source: https://yano-x.io/payments/anchor-leader-handover/
+
+> This runbook is for operators of an asset-payments app ledger with script anchoring (anchor profile v2) and an escape hatch (ADR-059 D8g). One member, the…
+
+This runbook is for operators of an `asset-payments` app ledger with script anchoring (anchor profile v2) and an
+escape hatch (ADR-059 D8g). One member, the **anchor leader** (`yano.app-chain.anchor.enabled=true`), builds every
+anchor advance and heartbeat on Cardano; the other members co-sign. If no advance or heartbeat lands for
+`forced.heartbeat-timeout-ms`, anyone can put the domain into exit mode, which is terminal. The leader is therefore
+custody-relevant for liveness, and losing it must be handled within a known time.
+
+The runbook covers handing the leader role to a **standby** member, store outages in `published` mode, the
+publication override, backfill, store cleanup, and what to monitor. Publication itself is described in
+[State publication and data availability](https://yano-x.io/payments/state-publication/).
+
+Yano is pre-release. The procedures below follow ADR-059 D8g §1 and §7 and the code; the live handover and store
+drills (ADR-059 §8, M4a criteria 12 and 13) have not been run yet.
+
+#### By mode
+
+| Mode | What a handover involves |
+|---|---|
+| `published` | Everything below, including the store steps, the override, backfill and cleanup. |
+| `member-retention` | Anchoring only. Every storage tier keeps the anchored versions the standby needs (ADR-071 D9). |
+| `none` | Anchoring only. |
+
+#### Standby prerequisites
+
+Check these on the standby (B) before you need it:
+
+1. **The pinned anchor identity.** B has the same `anchor-profile.*` settings as the leader, including the pinned
+   identity, and has adopted the anchor (its status shows `anchor.identityPinned: true`).
+2. **A funded fee wallet.** B's `anchor.signing-key` names a wallet with enough ADA for many anchors. Every member
+   with a UTxO storage filter (`yano.filters.utxo.enabled=true`) must admit B's wallet address or payment credential
+   in `yano.filters.utxo.addresses` or `yano.filters.utxo.payment-credentials`. A member that cannot resolve B's fee
+   input refuses to co-sign with `lastCosignRefusalKind: unresolvable-input`.
+3. **In `published`: stores the members read.** B has write settings (`access-key-file`/`secret-key-file`, or
+   `api-url`, or `directory`) for at least `min-retrievable` of the stores the members name in their own
+   `anchor.publication.stores`, with the same `read-base-url` or `gateway-url`, counted by distinct `target-id`. A
+   standby that writes elsewhere publishes data the members never find: they stay PENDING and B anchors nothing but
+   heartbeats. B also follows the same L1 network as the domain: a co-signer whose L1 protocol magic disagrees with
+   the domain's network on mainnet refuses to start.
+4. **The same cadence.** B has the leader's `anchor.every-blocks` and `anchor.max-interval-minutes`.
+5. **For asset gateway chains:** B has the same `machines.asset-payments.forced.*` settings, and the anchor floor on
+   if it prunes. In `published`, B's `anchor.max-interval-minutes` plus both publication timeouts must stay within a
+   tenth of the smaller exit-mode timeout; B refuses to start as leader otherwise.
+
+There is no automated check of this list yet; go through it by hand.
+
+#### Bootstrap checklist
+
+Heartbeats start only once the anchor height is at least 1. The first advance after bootstrap must land well within
+`forced.heartbeat-timeout-ms`. Deposits wait for it anyway. In `published`, the first advance's change set is the
+whole published state, so check that it published (`anchor.publication.lastPublishedMs` on the leader) and that the
+members signed it.
+
+#### Planned handover (A to B)
+
+1. No membership handoff is pending: the anchor status of A shows no `pendingHandoffMembers`.
+2. B is healthy: its L1 tip is current, its UTxO view holds the anchor output and B's fee wallet, and its co-sign
+   status shows no recent refusal. In `published`, B's last read-backs succeeded (`anchor.publication.storeUp` all
+   `true` on B) and B can write to the stores the members read.
+3. On A: set `yano.app-chain.anchor.enabled=false` and restart. Wait until A's last advance is visible on L1 (B's
+   `anchor.lastAnchoredHeight` and `anchor.anchorUpdatedAtMs` match A's last round), or 120 s.
+4. On B: set `yano.app-chain.anchor.enabled=true` with its `anchor.signing-key`, and restart.
+5. Check that an advance from B is L1-stable (`anchor.stableAnchoredHeight` moves) and that the members' refusal and
+   publication fields are clear.
+6. If A is leaving the consortium, hand over first, then remove A by governance.
+
+#### Unplanned handover
+
+- **U1.** Confirm that A is down, not slow: its node, its L1 view and its last anchor time. A slow leader that comes
+  back next to a new one wastes rounds and fees: both race for the same anchor output.
+- **U2.** Fence A so it cannot restart as leader: stop its service, and set `anchor.enabled=false` in its
+  configuration before anyone restarts it.
+- **U3.** Promote B, as in steps 4 and 5 above.
+- **U4.** A pending membership handoff stays pending and is carried by B. Remove no member early.
+- **U5.** If A's last advance was in flight, B's first round fails or waits; B retries after that transaction lands
+  or expires (`anchor.validity-slots`).
+- **U6.** Keep A at `anchor.enabled=false` until a planned handover back.
+- **U7.** The settlement owner (`effects.executors.asset-settlement.owner=true`) is a separate role. Move it
+  separately if A held it; a new owner whose fee wallet `gateway role` has just created does not wait, so stop A and
+  wait until its last submission has landed or expired before promoting B; an owner restarted with an existing fee
+  wallet waits out its own last submission (its startup grace).
+
+#### Store outages
+
+In `published` mode, a member signs an advance only after reading its change set back from `min-retrievable`
+distinct stores. When too few stores answer:
+
+- **Only heartbeats land.** The leader keeps one pinned target until it publishes; it never anchors an unpublished
+  root. Heartbeats need no stores, so the anchor stays fresh and exit-mode trigger (a) does not fire. Each failed
+  attempt logs `publication of anchor target <h> failed (...); heartbeats continue`.
+- **New withdrawals wait.** Settlement pays only claims at or below the anchored height, so the anchored height
+  stops and so do new payouts. Deposits are accepted only at an anchored height too.
+- **Root age grows.** The anchor's `updatedAtMs` keeps moving, but the anchored height does not. Every member's
+  `anchor.rootAgeMs` grows; that is the signal to page on, not anchor age.
+- **Trigger (b) is the residual risk.** If a user's forced withdrawal request waits behind the stale root for about
+  `forced.deadline-ms`, anyone can enter exit mode. That freezes a published root, so exits still work, but the
+  domain ends.
+- **After recovery** the leader anchors its pinned target. If the change set from the anchored root to the tip is
+  over 1 GiB, it anchors a lower height first and catches up in steps (`targetCatchUp: true` in the status). A 3-day
+  backlog at 200M payments a month takes about 5 steps.
+
+Members whose stores are down see the same: they answer PENDING (no signature) and retry with a backoff from 30 s to
+5 min, each read bounded by `verify-timeout-ms`. The PENDING reason names the store aliases the member could not
+read, for example `read back from 1 of 2 stores (unreadable: b)`; before the member's first read-back finishes it is
+`read-back in progress`. The member logs it at INFO whenever it changes and shows it in its own status as
+`anchor.publication.lastPendingReason`, with `lastPendingTargetHeight` and `lastPendingSinceMs`, until its next
+signature or refusal. A member never signs bytes it has not read back, and never refuses bytes that match its own.
+
+**Act on the outage, in this order:** fix the store; or relocate (O1 below); or, if neither is possible in time,
+coordinate the override.
+
+##### The paused root
+
+A store outage can also keep a `PAUSED` domain status anchored after the members have resumed the domain. If the
+anchored status is still `PAUSED` `maxPauseMs` after the pause began, anyone can enter exit mode through trigger (c).
+The leader handles this by targeting the resume height first, the smallest advance that clears the pause, before
+catching up further (within the 1 GiB step cap). It still needs publication to anchor it.
+
+Every member reports the case: `anchor.anchoredPausedWhileCommittedActive` is `true` when the domain status in the
+state at the anchored height is `PAUSED` and the committed status is `ACTIVE` with a `sinceHeight` above the anchored
+height. It is a mandatory page. It is only ever `true` in `published` mode, the only mode with a resume-height target.
+Treat it as urgent: use the override if the stores cannot be fixed before `maxPauseMs`.
+
+#### The override (`published`)
+
+The override lowers **one member's** `min-retrievable` to 1 for a limited time. It is never 0: the member still
+compares the pointer with its own change set and still reads the bytes back from one store. It is per member,
+persisted in the node's ledger metadata (it survives a restart), and expires by itself.
+
+```bash
+### Set: untilMs is epoch milliseconds, at most 24 h ahead of this node's clock; reason is 1-256 characters.
+UNTIL=$(( ($(date +%s) + 6 * 3600) * 1000 ))
+curl -s -X POST "$NODE/app-chain/chains/$CHAIN/admin/anchor/publication-override" \
+  -H "X-API-Key: $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d "{\"untilMs\": $UNTIL, \"reason\": \"INC-1234: store b unreachable\"}"
+### -> {"chainId": "...", "overrideUntilMs": ...}
+
+### End it early
+curl -s -X DELETE "$NODE/app-chain/chains/$CHAIN/admin/anchor/publication-override" -H "X-API-Key: $ADMIN_KEY"
+### -> {"chainId": "...", "overrideWasActive": true}
+```
+
+`$NODE` is the node's `/api/v1` base and `$ADMIN_KEY` an unscoped full API key. A node without
+`anchor.publication.enabled=true` answers 409. An `untilMs` that is not within the next 24 hours, or a missing
+reason, is 400. A new `POST` replaces the earlier override. While it is active, the status shows `overrideActive`,
+`overrideUntilMs`, `overrideReason` and `effectiveMinRetrievable: 1`, each overridden signature logs a warning, and
+`overriddenSignatures` counts them.
+
+**Coordination.** The override is useful only when enough members set it, and every one of them lowers the data
+guarantee. Run it as an incident:
+
+- **O1.** Prefer relocation. Add a working store to the members' and the leader's `anchor.publication.stores` (a
+  restart each). Published keys and CIDs work in any store.
+- **O2.** Otherwise the incident lead declares one `untilMs` (at most 24 h) and one reason, and sends both to every
+  member organization.
+- **O3.** At least threshold-many members, plus the leader, set it. Fewer than threshold-many signers cannot anchor
+  anyway.
+- **O4.** Each member checks that at least one store serves the leader's target: its status shows
+  `anchor.publication.effectiveMinRetrievable: 1`, and the leader's `anchor.cosignPending` fills. Setting the
+  override makes the member read again at once; an earlier failed read never turns into a signature without a fresh
+  read.
+- **O5.** After recovery, each member deletes its override. Then wait for backfill: the incident is closed only when
+  `backfillPending` and `independentStoreLagging` are `false` on the leader and on every member.
+- **O6.** Record the declaration, the members that set it, and the roots anchored under it (`targetHeight` values
+  and their L1 transactions).
+
+#### Backfill
+
+A change set signed under the override, or during an outage, may exist on only one store. Backfill brings it to the
+other stores.
+
+- **Obligations.** Every change set anchored on L1 above the **backfill cutoff** is an obligation on every node,
+  including advances the node never saw or signed: they come from the confirmed L1 anchors. The cutoff
+  (`backfillCutoffHeight`) is the newest checkpoint that an L1-stable advance attested and that is retrievable from
+  `min-retrievable` of the node's stores. `backfillObligations` counts what is outstanding.
+- **Bytes.** A node uses its spool copy, exports the change set again from its own tries if both roots are still
+  retained, or copies it from another of its stores after checking the bytes.
+- **Who writes.** The leader always writes; a member writes only with `mirror=true`. A member with `mirror=false`
+  still checks and reports.
+- **When.** About once a minute, each run bounded by `publish-timeout-ms`. An object already read back correctly
+  from a store is not read again until that store fails; once an hour, a revalidation re-reads up to 512 MiB of
+  them per run. Setting or clearing the override, or a failed publication, re-checks every store at the next tick.
+  An IPFS target counts again only once Kubo's pin reports the expected CID.
+
+The flags:
+
+- `backfillPending: true`: some obligation is readable from fewer than `min-retrievable` of this node's distinct
+  store targets, or its bytes are not known yet.
+- `independentStoreLagging: true`: an `independent=true` store lacks an obligation. The trust label shows the
+  reduced-guarantee notice until it clears.
+
+**Do not delete the spool directory** (`<ledger directory>-publication`) to fix a backfill problem. It is a cache,
+but it holds the recorded obligations: deleting it drops those of every anchor confirmed before the deletion, and
+the node no longer backfills them. The node already removes spool files it no longer needs: change sets at or below
+the cutoff, checkpoint parts once published, and, at startup, any file its index does not name.
+
+#### Store cleanup (offline, never in exit mode)
+
+Nodes never delete published objects. Over years, old checkpoints and change sets can be removed with the QA tool,
+keeping the newest attested checkpoints and everything after the oldest kept one. It reads L1 and the stores, and
+refuses outright if the domain is in exit mode.
+
+- **C1.** Dry run (the default):
+
+  ```bash
+  gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 \
+    --store file:/srv/stores/a --store https://archive.example/yano/
+  ```
+
+  It lists the attested checkpoints it would keep, each fetched from `--min-retrievable` distinct stores and
+  verified, and the keys it would delete. `--keep-checkpoints` is at least 2.
+- **C2.** Review the list against L1: the exit-mode thread is `NORMAL`, and the newest kept checkpoint's attestation
+  has been L1-stable for 7 days. The tool refuses otherwise.
+- **C3.** Run the same command with `--yes`. It reads the exit-mode thread again right before deleting and every 8
+  deletions, and stops (`stopped`) if anything changed.
+- **C4.** Record the run: the kept roots and the deleted keys and CIDs.
+
+Today the tool deletes only from `file:` stores. For S3 and IPFS it prints a note and deletes nothing; remove those
+objects (or unpin them) by hand from the reviewed list. The command's flags are described in
+[`DEVKIT_EXIT_MODE_DEMO.md`](https://github.com/bloxbean/yano-x/blob/main/qa/harness/asset-gateway/DEVKIT_EXIT_MODE_DEMO.md#published-state-gw-publication-adr-059-d8g-7).
+
+#### Local demo stores
+
+For a demo, use the `file` store with two shared directories, or a local MinIO; see the
+[quickstart](https://yano-x.io/payments/state-publication/#quickstart-a-local-proof-of-concept-with-file-stores).
+
+#### Timing budget
+
+- **Leader loss** is survivable for `forced.heartbeat-timeout-ms` minus one `anchor.max-interval-minutes`.
+- **A store outage** halts new withdrawals at once, and is survivable for about `forced.deadline-ms` while a forced
+  request waits, or `maxPauseMs` from a pause in the paused-root case.
+
+Aim to fix either within 10% of its budget. The startup check on the anchoring node keeps the publication timeouts
+within that margin.
+
+#### What to monitor
+
+Design note A.8 lists the alerts this runbook assumes. The two mandatory pages, root age and the paused root, are
+status fields on every member. The A.8 gauges and their thresholds **do not exist yet**: there is no Prometheus
+metric for root age, anchor age, publication, stores or the override. Until they exist, poll the status endpoint and
+alert on its fields:
+
+```bash
+curl -s "$NODE/app-chain/chains/$CHAIN/status" | jq '.anchor'
+```
+
+The `anchor` object appears on the leader, and on a member once it has adopted the anchor identity.
+
+| Alert (A.8) | Available today |
+|---|---|
+| Root age (mandatory, every member) | `anchor.rootAgeMs`: the node's L1 time (the later of its clock and its L1 tip) minus `anchor.lastRootAdvanceL1Ms`, the anchor datum's `updatedAtMs` at the last confirmed advance that moved the height. Heartbeats do not change it; it is persisted across restarts. Both fields are absent until this node has recorded such an advance. Page at 10% of `forced.deadline-ms` (A.8; no built-in threshold). |
+| Paused root (mandatory, every member) | `anchor.anchoredPausedWhileCommittedActive`: `true` when the anchored domain status is `PAUSED` and the committed one is `ACTIVE` (`published` mode). Page on `true`. |
+| Anchor age | `anchor.anchorUpdatedAtMs`, the anchor datum's `updatedAtMs` (moved by every advance and heartbeat). |
+| Anchor lag | The Prometheus gauge `yano_appchain_anchor_lag_blocks{chain}`, and `anchor.lagBlocks`. |
+| Fee wallet | Not exposed; watch the wallet's balance on L1. |
+| Anchor floor off on a pruning member | A startup failure in `member-retention` and on `published` co-signers. |
+| Publication failing | `anchor.publication.publicationFailures` (a count), `targetHeight` and `targetState` (`NEW`, `WORKING`, `READY` or `FAILED`), and the log line above. |
+| Member verification pending | `anchor.cosignPending` on the leader during a round (signatures collected / signers); on a member, `anchor.publication.lastPendingReason` (and the INFO log) names the unreadable stores, with `lastPendingSinceMs`. |
+| `PUBLICATION_MISMATCH` | `anchor.publication.publicationMismatches` (a count), `lastPublicationRefusal`, and `lastCosignRefusalKind: publication` on members. Page on any increase. |
+| Store unreachable | `anchor.publication.storeUp.<alias>`: `false` when the last read-back from that store did not return the expected bytes. `cidMismatch` lists IPFS aliases whose Kubo reported another CID. |
+| Store count equals `min-retrievable` | A startup warning only, counted by distinct `target-id`. A store without a read endpoint is a separate startup warning. |
+| Override active | `anchor.publication.overrideActive`, `overrideUntilMs`, `overriddenSignatures`, and `effectiveMinRetrievable` (1 under the override, else `minRetrievable`). |
+| Checkpoint progress | `anchor.publication.checkpoints` (each `height` and `state`: `LEASED`, `EXPORTING`, `READY` or `FAILED`), `attestedCheckpointHeight`, and `lastNoExport` on members. |
+| Backfill pending | `anchor.publication.backfillPending`, `independentStoreLagging`, `backfillObligations` (outstanding change sets) and `backfillCutoffHeight`. |
+| Every store is `file` | A startup warning and the `local files only (demo)` trust-label notice. |
+| Change-set size | `anchor.publication.changeSetBytes` (the last export), and `targetCatchUp` while the leader steps through a backlog. |
+
+`lastPublishedMs` and `overrideUntilMs` are wall-clock times on the node; `anchorUpdatedAtMs` and
+`lastRootAdvanceL1Ms` are anchor datum times, which follow L1.
+
+---
+
 # Deployment
 
 ---
@@ -6546,6 +7911,7 @@ machine, then set it up for real with the other operators.
 | See Yano X working | [Local showcase](https://yano-x.io/start-here/quickstart/) | Three nodes, useful data, proofs, and a console |
 | Rehearse a shared application | [`./yano.sh appchain try`](https://yano-x.io/deployment/configure/#1-practise-on-one-machine) | Every real setup step, on one machine, with three simulated operators |
 | Run an application with other operators | [Set up an application](https://yano-x.io/deployment/configure/) | Each operator runs their own node; everyone checks they have the same chain |
+| Try a payments ledger on one machine | [Get started with a payments chain](https://yano-x.io/payments/) | Three members, a Cardano gateway, and a customer who deposits, pays, swaps and withdraws |
 | Run a payments ledger with other operators | [Run a payments chain](https://yano-x.io/deployment/payments-chain/) | An `asset-payments` chain set up with the same ceremony, where its settings go, and what users do with it |
 | Run a payments gateway on preview, preprod or mainnet | [Payments gateway runbook](https://yano-x.io/deployment/payments-gateway-runbook/) | The pre-flight, budget, a preprod rehearsal, recovery, membership changes, user exits, monitoring and the mainnet gates |
 | Add or remove a member, or add another application | [Grow and change it](https://yano-x.io/deployment/add-chain/) | One command per operator, without resetting anything |
@@ -7530,7 +8896,7 @@ The three bundles ship in the `plugins/` directory of the Yano X JVM distributio
 `yano.app-chain.state-publication-stores.<type>.targets.<alias>.*` and named in `anchor.publication.stores`; a type
 whose plugin is missing refuses startup. This is separate from the `object.put` and `ipfs.pin` effect executors of
 the same bundles: a store needs no effect configuration. Store credentials are read from files named in the settings.
-See [State publication and data availability](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/STATE_PUBLICATION.md#stores) for every setting.
+See [State publication and data availability](https://yano-x.io/payments/state-publication/#stores) for every setting.
 
 #### Cardano payments
 
@@ -7792,6 +9158,9 @@ Source: https://yano-x.io/deployment/payments-chain/
 
 > A live payments chain whose members agree, a deployed gateway that every member checked on L1, and a user's deposit, transfer and paid withdrawal.
 
+New to payments chains? [Get started](https://yano-x.io/payments/) sets up the
+same chain in one sitting. This page explains every step, for operators.
+
 - **Goal:** set up an `asset-payments` app ledger and its Cardano gateway with
   other operators, check that every member agrees, and take a user through
   register, deposit, pay and withdraw.
@@ -7895,8 +9264,14 @@ with `--gateway <chain>.<field>=<value>`:
 | `continuation-floor` | 2000000 | The lovelace each vault keeps as its floor |
 
 The chain's other settings, such as `data-availability.mode` (see
-[state publication](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/STATE_PUBLICATION.md)) and node-local tuning, are given
+[state publication](https://yano-x.io/payments/state-publication/)) and node-local tuning, are given
 with `--setting`, as on any chain.
+
+One of them is fixed at genesis and worth a thought now: how many blocks' notice
+the members need before they [turn on a new ledger
+rule](https://yano-x.io/deployment/payments-gateway-runbook/#turn-on-a-new-ledger-rule). The default is 20;
+for 100, add
+`--setting pay.machines.asset-payments.feature-governance.min-activation-lag=100`.
 
 **Nothing in the gateway's namespaces is typed by hand.** The domain, the
 vaults' script hashes and addresses, the observers (`observers.deposits`,
@@ -8015,7 +9390,7 @@ and places it:
 | Node-local | `block.min-interval-ms`, `block.proposer-max-messages`, `state.mpf-node-cache.max-bytes` | Each node's starting value, in `config/node.yaml` |
 | Whole node | `execution.parallel.*` | Refused: each operator sets it in `config/local.yaml` |
 | Connector or secret | `effects.executors.*`, any key or seed | Refused: an operator's own, in `config/local.yaml` or the environment |
-| Unknown | a typo, or a removed setting | Refused: no node would read it. `seal` suggests the nearest setting when one is close |
+| Unknown | a typo, or a removed setting | Refused: no node would read it. `seal` suggests the nearest setting when one is close. Under `machines.asset-payments.` it checks values but not names, so read those again |
 
 A refusal names the chain and the setting. Fix the draft and seal again; the
 operators' cards stay valid.
@@ -8325,6 +9700,33 @@ check the review and sign. The receipt is `ACCEPTED` once the block is final.
 A **session key** lets the browser pay small amounts within limits you set,
 without a wallet prompt; it can never withdraw.
 
+##### Pay several accounts at once, or swap
+
+Choose **Batch** for 2 to 64 payments that are all made, or none is. For a
+payout, every payment is from you: sign once. For a swap, add one payment from
+you and one from the other party, sign, and send them the link. Their client
+shows what they give and get, they sign, and the last signer submits it. A shared
+batch expires after five minutes (sooner on a chain with a short maximum intent
+lifetime). Before that a wallet signature can't be taken back, even by moving
+your funds away.
+
+If one payment is refused, nothing is paid and the receipt names that payment,
+for example `INSUFFICIENT_BALANCE#2`. A block executes at most 5,000 batch
+payments. A batch it has no room for gets no receipt: submit the same signed
+batch again, never a newly signed one. In a composite application the payments
+component does not support batches.
+
+A session key can sign your payments of a batch when you allowed batches while
+creating it; each payment counts toward the session's limits.
+
+An application of your own uses the same two routes of a member's node as the
+client, below `api/v1/plugins/org.yanoproject.x.asset-payments/chains/{chainId}/payments/`:
+`intents/encode` with the action `TRANSFER_BATCH` gives the bytes that every
+payer signs, and `intents/message` with the kind `BATCH` checks the signatures
+collected so far and, once all are there, returns the message to submit.
+[ADR-078](https://github.com/bloxbean/yano-x/blob/main/adr/078-atomic-batch-payments.md)
+defines the formats.
+
 ##### Withdraw
 
 <!-- illustration: payments-withdrawal -->
@@ -8364,7 +9766,7 @@ The [exit app](https://github.com/bloxbean/yano-x/blob/main/examples/exit-app/RE
 builds these transactions from L1 and from proofs: proofs the payments client
 saved in the browser (on by default), proofs served by any node that still
 runs, or, in the `published` mode, proofs rebuilt from the
-[published state](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/STATE_PUBLICATION.md). It holds no key; the user's wallet
+[published state](https://yano-x.io/payments/state-publication/). It holds no key; the user's wallet
 signs. Its builder starts with the manifest file from step 14. Its `--l1` is
 an L1 indexer with the full transaction history, here DevKit's Yaci Store; a
 node's `/api/v1/` is not enough, because it does not show the inputs of the
@@ -8405,13 +9807,15 @@ a refusal.
 | `config/local.yaml changes sealed consensus settings: …` from `start` | Your local file sets a sealed setting. Remove it. |
 | Members show different heights or roots | Compare `status` on every member. A member with different plugins or settings cannot agree; install the sealed release and `join` again. |
 | A deposit stays uncredited | The L1 block is not stable yet, the account was not registered, or the deposit did not pay a configured vault with the exact datum. The deposit's record (`vaults/{vaultId}/deposits/{txId}/{index}`) says which. |
+| A batch gets no receipt | It is still waiting, this node does not show it yet, or a full block had no room for it. Until it expires, submit the same signed batch again (**Submit again** in the client). A newly signed one could pay twice. |
+| A batch is refused with a code such as `INSUFFICIENT_BALANCE#2` | Payment 2 was refused, so none was made. Correct it and sign a new batch. |
 | A withdrawal stays `RESERVED` | Its reserving block is not anchored yet, or the owner (carol) is stopped. After the exit delay it can be paid by proof. |
 | A deposit stays `CREDITED`, or a withdrawal `SETTLING`, just after a restart | The owner waits out what it submitted before the restart (section 12): at most one validity window, or 12 minutes if its record in `data/` was lost. Wait. |
 
 **Next:** the [payments gateway runbook](https://yano-x.io/deployment/payments-gateway-runbook/) for
 preview, preprod and mainnet, [sizing and performance](https://yano-x.io/deployment/sizing/), the
 [production guide](https://yano-x.io/deployment/production/), and
-[asset controls](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/ASSET_CONTROLS.md) for issuer-controlled tokens.
+[asset controls](https://yano-x.io/payments/asset-controls/) for issuer-controlled tokens.
 
 ---
 
@@ -8791,9 +10195,36 @@ preprod copy of the application), and rely on it only after that.
 | Add a member | the new operator runs `request paydemo.chain`; each existing operator runs `approve <name>.member`; the new operator runs `join paydemo.chain` and `start`, waits for `up to date`, then `gateway verify paydemo.pay.gateway.json` (any operator sends the record) and restarts. `status` must show the new member with the same manifest digest |
 | Remove a member | each other operator runs `approve --remove <name>` (on a node with more than one application, name it: `approve --remove <name> --app paydemo`). If the member led anchoring or held the owner role, move that role first (below). The lead (alice) cannot be removed: with fixed sequencing she is the chain's fixed proposer, and `approve --remove alice` is refused |
 | Replace a member (lost key, new host) | for any member but the lead, remove it and add it under a new name, as in [recover from a lost key](https://yano-x.io/deployment/add-chain/#recover-from-a-lost-key). The lead's lost key means a new application (section 6) |
-| Move the anchor leader | the current leader runs `anchor paydemo --chain pay --stop` (the application is named, as a node may run more than one); the new leader runs `anchor paydemo --chain pay`, which creates and asks you to fund its own anchor wallet. If the old leader is gone for good, the new one adds `--take-over`. Check before and after as the [anchor leader handover runbook](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/ANCHOR_LEADER_HANDOVER.md) lists; a slow leader is not a gone one. Moving the anchor leader away from alice does not make her removable: she stays the fixed proposer |
+| Move the anchor leader | the current leader runs `anchor paydemo --chain pay --stop` (the application is named, as a node may run more than one); the new leader runs `anchor paydemo --chain pay`, which creates and asks you to fund its own anchor wallet. If the old leader is gone for good, the new one adds `--take-over`. Check before and after as the [anchor leader handover runbook](https://yano-x.io/payments/anchor-leader-handover/) lists; a slow leader is not a gone one. Moving the anchor leader away from alice does not make her removable: she stays the fixed proposer |
 | Move the settlement owner | stop the current owner's node; wait until anything it submitted has landed or expired on L1: the old owner's `data/settlement-pending-ttl.pay.*` file holds the last slot of its latest submission's validity window, so wait until the L1 tip slot is past it (elapsed time alone is not the check); when that file cannot be read, wait 12 minutes instead. Make sure the new owner's node shows `up to date`; then, on the new owner, `gateway role owner paydemo --chain pay`, fund the fee wallet, restart. Exactly one member may run as owner: `status` reports `… all run as the gateway's owner; exactly one may` otherwise. This release has no command that takes the owner role back from a node: move it when the old owner leaves for good, and ask the maintainers before moving it between two members that both stay |
 | Add a relayer | `gateway role relayer paydemo --chain pay` on that member, fund, restart |
+
+##### Turn on a new ledger rule
+
+A later release may bring a payments rule that changes how blocks execute. Such
+a rule has a feature id and stays off until the members approve a height for it
+(ADR-078 D7). This release knows no such feature yet; the switch ships first, so
+that every node already understands it.
+
+1. **Upgrade every node** to the build that knows the feature. Check each one:
+   `GET chains/{chain_id}/payments-governance` lists the feature under
+   `features.known`.
+2. **Approve a height.** A threshold of members submits the same command,
+   the CBOR array `[1, sequence, [10, feature_id, height]]`, to
+   `payments-governance/commands`. `sequence` is the one that
+   `payments-governance` shows, and all members use the same. The height must
+   be at least `feature-governance.min-activation-lag` blocks (default 20, a
+   setting fixed at genesis) above the block that decides it.
+3. **Check** `features.recorded` on every member before the height: each must show
+   `known: true`. To wait longer, approve a later height; to cancel, approve
+   height 0. Both work until the block before the height.
+
+From the height on, every node uses the new rule. A node whose build does not
+know it stops executing blocks and logs the feature and the height, so it cannot
+diverge; install the new build and restart it, and it catches up. If too few
+members upgraded, finality waits until a threshold has. The route refuses an
+approval for a feature its own node does not know (`UNKNOWN_FEATURE`), unless you
+add `accept-unknown-feature=true`.
 
 #### 8. Users: deposits, exits and the forced inbox
 
@@ -9336,10 +10767,10 @@ The demo anchors to a devnet the cluster runs itself. In production, anchoring i
   cannot change later. In `published`, each co-signing member names at least one store run independently of the
   members, such as an auditor's or a regulator's, with `independent=true`; on a mainnet domain the node will not start
   without one, and a local `file` store never counts. Disclosed state (balances by account, claims, deposits) is
-  public in that mode. See [state publication](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/STATE_PUBLICATION.md#production-checklist).
+  public in that mode. See [state publication](https://yano-x.io/payments/state-publication/#production-checklist).
 - **The anchor leader** of a payments ledger is custody-relevant for liveness: if no anchor advance or heartbeat
   lands for `forced.heartbeat-timeout-ms`, anyone can end the domain through exit mode. Prepare a standby member and
-  follow the [leader handover runbook](https://github.com/bloxbean/yano-x/blob/main/docs/appchain/ANCHOR_LEADER_HANDOVER.md).
+  follow the [leader handover runbook](https://yano-x.io/payments/anchor-leader-handover/).
 
 #### 8. Before you go live
 
@@ -21275,11 +22706,12 @@ artifact identity and that every runtime plugin has a bundle publication.
 
 <!-- catalog:modules-start -->
 
-##### `runtime-plugin` (18)
+##### `runtime-plugin` (19)
 
 | Gradle module | Artifact id | Plugin bundle id | Source |
 |---|---|---|---|
 | `:state-machines:stdlib` | `yano-x-stdlib` | `org.yanoproject.x.stdlib` | [state-machines/stdlib](https://github.com/bloxbean/yano-x/blob/main/state-machines/stdlib) |
+| `:state-machines:execution` | `yano-x-execution` | `org.yanoproject.x.execution` | [state-machines/execution](https://github.com/bloxbean/yano-x/blob/main/state-machines/execution) |
 | `:capabilities:asset-gateway-cardano` | `yano-x-asset-gateway-cardano` | `org.yanoproject.x.asset-gateway.cardano` | [capabilities/asset-gateway-cardano](https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-cardano) |
 | `:ledgers:asset-payments:ledger` | `yano-x-asset-payments-ledger` | `org.yanoproject.x.asset-payments` | [ledgers/asset-payments/ledger](https://github.com/bloxbean/yano-x/blob/main/ledgers/asset-payments/ledger) |
 | `:capabilities:authenticated-map-validators` | `yano-x-authenticated-map-validators` | `org.yanoproject.x.authenticated-map-validators` | [capabilities/authenticated-map-validators](https://github.com/bloxbean/yano-x/blob/main/capabilities/authenticated-map-validators) |
@@ -21298,11 +22730,12 @@ artifact identity and that every runtime plugin has a bundle publication.
 | `:ledgers:eutxo:bridge-cardano` | `yano-x-eutxo-bridge-cardano` | `org.yanoproject.x.eutxo.bridge.cardano` | [ledgers/eutxo/bridge-cardano](https://github.com/bloxbean/yano-x/blob/main/ledgers/eutxo/bridge-cardano) |
 | `:ledgers:eutxo:indexer-jdbc` | `yano-x-eutxo-indexer-jdbc` | `org.yanoproject.x.eutxo.indexer` | [ledgers/eutxo/indexer-jdbc](https://github.com/bloxbean/yano-x/blob/main/ledgers/eutxo/indexer-jdbc) |
 
-##### `library` (28)
+##### `library` (29)
 
 | Gradle module | Artifact id | Plugin bundle id | Source |
 |---|---|---|---|
 | `:state-machines:stdlib-contracts` | `yano-x-stdlib-contracts` | — | [state-machines/stdlib-contracts](https://github.com/bloxbean/yano-x/blob/main/state-machines/stdlib-contracts) |
+| `:state-machines:execution-abi` | `yano-x-execution-abi` | — | [state-machines/execution-abi](https://github.com/bloxbean/yano-x/blob/main/state-machines/execution-abi) |
 | `:capabilities:asset-gateway-contracts` | `yano-x-asset-gateway-contracts` | — | [capabilities/asset-gateway-contracts](https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-contracts) |
 | `:capabilities:cardano-wallet-auth` | `yano-x-cardano-wallet-auth` | — | [capabilities/cardano-wallet-auth](https://github.com/bloxbean/yano-x/blob/main/capabilities/cardano-wallet-auth) |
 | `:capabilities:asset-gateway-cardano-support` | `yano-x-asset-gateway-cardano-support` | — | [capabilities/asset-gateway-cardano-support](https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-cardano-support) |
@@ -21362,12 +22795,13 @@ artifact identity and that every runtime plugin has a bundle publication.
 | `:tooling:studio` | `yano-x-studio` | — | [tooling/studio](https://github.com/bloxbean/yano-x/blob/main/tooling/studio) |
 | `:products:cardano-history:cli` | `yano-x-cardano-history-cli` | — | [products/cardano-history/cli](https://github.com/bloxbean/yano-x/blob/main/products/cardano-history/cli) |
 
-##### `test-library` (3)
+##### `test-library` (4)
 
 | Gradle module | Artifact id | Plugin bundle id | Source |
 |---|---|---|---|
 | `:sdk:effects-testkit` | `yano-x-effects-testkit` | — | [sdk/effects-testkit](https://github.com/bloxbean/yano-x/blob/main/sdk/effects-testkit) |
 | `:sdk:appchain-testkit` | `yano-x-appchain-testkit` | — | [sdk/appchain-testkit](https://github.com/bloxbean/yano-x/blob/main/sdk/appchain-testkit) |
+| `:sdk:execution-tck` | `yano-x-execution-tck` | — | [sdk/execution-tck](https://github.com/bloxbean/yano-x/blob/main/sdk/execution-tck) |
 | `:ledgers:eutxo:testkit` | `yano-x-eutxo-testkit` | — | [ledgers/eutxo/testkit](https://github.com/bloxbean/yano-x/blob/main/ledgers/eutxo/testkit) |
 
 ##### `web-application` (1)
@@ -21376,13 +22810,14 @@ artifact identity and that every runtime plugin has a bundle publication.
 |---|---|---|---|
 | `:products:eutxo:ui` | `yano-x-eutxo-ui` | — | [products/eutxo/ui](https://github.com/bloxbean/yano-x/blob/main/products/eutxo/ui) |
 
-##### `test-fixture` (3)
+##### `test-fixture` (4)
 
 | Gradle module | Artifact id | Plugin bundle id | Source |
 |---|---|---|---|
 | `:fixtures:eutxo-e2e` | `yano-x-eutxo-e2e` | — | [fixtures/eutxo-e2e](https://github.com/bloxbean/yano-x/blob/main/fixtures/eutxo-e2e) |
 | `:fixtures:governed-recipes` | `yano-x-governed-recipes` | — | [fixtures/governed-recipes](https://github.com/bloxbean/yano-x/blob/main/fixtures/governed-recipes) |
 | `:fixtures:appchain-plugin-conformance` | `yano-x-appchain-plugin-conformance` | — | [fixtures/appchain-plugin-conformance](https://github.com/bloxbean/yano-x/blob/main/fixtures/appchain-plugin-conformance) |
+| `:fixtures:execution-runtime-conformance` | `yano-x-execution-runtime-conformance` | — | [fixtures/execution-runtime-conformance](https://github.com/bloxbean/yano-x/blob/main/fixtures/execution-runtime-conformance) |
 
 <!-- catalog:modules-end -->
 

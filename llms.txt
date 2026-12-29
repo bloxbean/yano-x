@@ -2,7 +2,7 @@
 
 yanoXVersion: 0.1.0-pre6
 yanoVersion: 0.1.0-pre23-a865ade-SNAPSHOT
-generatedAt: 2026-12-19T06:55:13.928Z
+generatedAt: 2026-12-29T17:56:51.447Z
 
 > Yano X is the Java 25, JVM-only extension ecosystem for Yano app ledgers. An app ledger (an "app chain" in Yano's CLI, configuration, and APIs) is an application-specific replicated ledger with deterministic state, threshold finality, authenticated state proofs, optional Cardano anchoring, and controlled external effects. Yano X supplies the stock state machines, capabilities, connectors, products, SDKs, and the batteries-included JVM distribution that run on top of the Yano host.
 
@@ -90,6 +90,13 @@ Key facts an AI agent should know before generating Yano X code or configuration
 - [How plugins load](https://yano-x.io/plugins/how-plugins-load/): A plugin JAR is checked twice: by tools before you deploy it, and by every node when it starts. Neither check makes plugin code safe to run. This page…
 - [Consensus rules for plugins](https://yano-x.io/plugins/consensus-rules/): Plugin code that runs inside apply() is consensus code. Every member executes it and must derive the same state root. This page is the contract.
 - [Testing and deployment](https://yano-x.io/plugins/testing-and-deployment/): The seven-rung testing ladder for a Yano X plugin, the effect failure modes worth testing explicitly, and the operational rules for running plugins in production.
+
+## Payments ledger
+
+- [Get started with a payments chain](https://yano-x.io/payments/): A live payments chain with its Cardano gateway, and one customer's money that went from Cardano to the ledger and back.
+- [Asset controls in the payments ledger](https://yano-x.io/payments/asset-controls/): The asset-payments machine (ADR-059) lets an issuer of a CIP-113 token apply the token's rules inside the ledger, and lets the ledger's members put one…
+- [State publication and data availability](https://yano-x.io/payments/state-publication/): An asset-payments app ledger holds customer funds in Cardano vaults. If every operator disappears, customers leave through the escape hatch: anyone enters…
+- [Anchor leader handover and store incidents](https://yano-x.io/payments/anchor-leader-handover/): This runbook is for operators of an asset-payments app ledger with script anchoring (anchor profile v2) and an escape hatch (ADR-059 D8g). One member, the…
 
 ## Deployment
 
