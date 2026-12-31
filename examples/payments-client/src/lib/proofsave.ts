@@ -76,6 +76,8 @@ export interface SavedProofs {
   frozen: boolean;
   /** False when the plan could not be completed; such a set never replaces a complete one. */
   complete: boolean;
+  /** Verified contiguous claim-index interval [start,end) within the target count. */
+  scan?: { owner: string; start: string; end: string; total: string };
   anchor: { transactionHash?: string; l1Slot?: number };
   savedAtMs: number;
   /** What could not be saved, in plain words. */
@@ -94,23 +96,43 @@ export interface ForcedInbox {
   policyId: string;
 }
 
-/**
- * Facts verified at an earlier root that cannot change, kept across anchors: a claim-index entry names one claim for
- * good, a claim leaf never changes, and a PAID status is final. A claim whose leaf does not pay the holder, or whose
- * status is final, is not read again.
- */
-export interface ClaimCache {
-  /** Sequence → claim id. */
-  index: Map<string, string>;
-  /** Claims that do not pay the holder, or whose status is final: skipped. */
-  settled: Set<string>;
+export function claimOwner(info: Info, holder: Holder): string {
+  return JSON.stringify([info.chainId, info.intentDomain.genesisId, info.componentId ?? null, info.domainId ?? '',
+    info.intentDomain.addressNetworkId, holder.accountId, [...new Set(holder.keyHashes)].sort()]);
 }
 
-export const newClaimCache = (): ClaimCache => ({ index: new Map(), settled: new Set() });
+/** Resume old coverage only when the old root is still on the current chain. */
+export function claimWindow(total: bigint, budget: bigint, prior?: SavedProofs['scan']) {
+  let start = total;
+  let end = total;
+  if (prior && [prior.start, prior.end, prior.total].every(v => /^\d{1,20}$/.test(v))
+    && BigInt(prior.start) <= BigInt(prior.end) && BigInt(prior.end) <= BigInt(prior.total)
+    && BigInt(prior.total) <= total) {
+    start = BigInt(prior.start);
+    end = BigInt(prior.end);
+  }
+  // Extend towards new claims first, then backfill older ones. Never jump over an unscanned gap.
+  const high = end + budget < total ? end + budget : total;
+  const left = budget - (high - end);
+  const low = left < start ? start - left : 0n;
+  return { low, high, ranges: [[end, high], [low, start]] as const };
+}
+
+function exitHasValue(hex: string, vault: string): boolean {
+  const item = readAll(fromHex(hex));
+  if (item.kind !== 'array' || item.items.length !== 5) throw new Error('invalid exit leaf');
+  const [version, holder, id, value, ada] = item.items;
+  if (version.kind !== 'uint' || version.value !== 1n || holder.kind !== 'bytes' || holder.value.length !== 28
+    || id.kind !== 'bytes' || toHex(id.value) !== vault || value.kind !== 'uint' || ada.kind !== 'uint') {
+    throw new Error('invalid exit leaf identity or amount');
+  }
+  return value.value > 0n || ada.value > 0n;
+}
 
 /** The reads proof saving needs; the payments API and an L1 reader in service, fakes in tests. */
 export interface SaveSources {
   target(): Promise<SaveTarget | null>;
+  rootAt?(height: number): Promise<string>;
   /** The account view, or null when the account is not registered (a refund-only holder). */
   account(accountId: string): Promise<AccountView | null>;
   outputsAt(address: string, limit: number): Promise<{ outputs: VaultOutput[]; complete: boolean }>;
@@ -139,13 +161,6 @@ export function namesKey(datumHex: string | null, keyHashes: string[]): boolean 
   if (!datumHex) return false;
   const datum = datumHex.toLowerCase();
   return keyHashes.some((key) => datum.includes(`581c${key.toLowerCase()}`));
-}
-
-/** P5-1: a vault is held only while any of its amounts is non-zero. */
-export function holds(balance: { available?: string; minAdaCredit?: string; reserved?: string;
-  reservedMinAda?: string }): boolean {
-  return [balance.available, balance.minAdaCredit, balance.reserved, balance.reservedMinAda]
-    .some((amount) => amount !== undefined && amount !== '0' && /^[0-9]+$/.test(amount) && BigInt(amount) > 0n);
 }
 
 /** UserExits.paysKey: a key-hash payment credential on this network. */
@@ -223,7 +238,7 @@ interface Planned {
  */
 export async function buildSavedProofs(info: Info, holder: Holder, sources: SaveSources,
                                        options: { inbox?: ForcedInbox | null; previous?: SavedProofs | null;
-                                         maxProofs?: number; maxClaims?: number; claimCache?: ClaimCache } = {}):
+                                         maxProofs?: number; maxClaims?: number } = {}):
   Promise<SavedProofs | null> {
   const target = await sources.target();
   if (!target) return null;
@@ -232,11 +247,20 @@ export async function buildSavedProofs(info: Info, holder: Holder, sources: Save
   const domainId = info.domainId ?? '';
   const notes: string[] = [];
   let complete = true;
-  const previous = options.previous && options.previous.height === target.height
-    && options.previous.stateRoot === target.stateRoot ? options.previous : null;
+  const owner = claimOwner(info, holder);
+  const prior = options.previous?.scan?.owner === owner ? options.previous : null;
+  const previous = prior?.height === target.height && prior.stateRoot === target.stateRoot ? prior : null;
+  let resume = previous;
+  if (prior && prior.height < target.height && sources.rootAt) {
+    try {
+      if (await sources.rootAt(prior.height) === prior.stateRoot) resume = prior;
+    } catch {
+      // A pruned block cannot establish continuity. Restart discovery at this root.
+    }
+  }
   const proofs: Record<string, ProofEnvelope> = { ...(previous?.proofs ?? {}) };
   const fetchVerified = async (key: string, what: string): Promise<ProofEnvelope> => {
-    if (proofs[key]) return proofs[key];
+    if (proofs[key] && !envelopeMismatch(proofs[key], key, target)) return proofs[key];
     const envelope = await sources.proof(key, target.height);
     const mismatch = envelopeMismatch(envelope, key, target);
     if (mismatch) throw new Error(`${what}: ${mismatch}; nothing from this attempt was kept`);
@@ -249,79 +273,80 @@ export async function buildSavedProofs(info: Info, holder: Holder, sources: Save
     else if (entry.essential && !existing.essential) planned.set(entry.keyHex, { ...existing, essential: true });
   };
 
-  // Exit leaves of every listed vault; held vaults are those with value.
+  // The key binds the account. The holder inside an exit leaf can change on owner rotation.
   const account = await sources.account(holder.accountId);
   const held = new Set<string>();
-  for (const balance of account?.balances ?? []) {
+  for (const balance of account ? info.vaults : []) {
     // Derived here, never taken from the node.
-    plan({ keyHex: keyHex(LocalKeys.exitLeaf(balance.vaultId, holder.accountId), component),
-      what: `the exit leaf in ${balance.vaultId}`, essential: true });
-    if (holds(balance)) held.add(balance.vaultId);
+    const key = keyHex(LocalKeys.exitLeaf(balance.vaultId, holder.accountId), component);
+    const what = `the exit leaf in ${balance.vaultId}`;
+    const leaf = await fetchVerified(key, what);
+    proofs[key] = leaf;
+    plan({ keyHex: key, what, essential: true });
+    if (leaf.presence === 'PRESENT' && exitHasValue(leaf.valueHex!, balance.vaultId)) {
+      held.add(balance.vaultId);
+    }
   }
   plan({ keyHex: keyHex(LocalKeys.domainStatus(), component), what: 'the domain status leaf', essential: true });
 
   // RESERVED claims paying the holder, through the anchored claim index.
   const unitOfVault = (vaultId: string) => info.vaults.find((vault) => vault.vaultId === vaultId)?.asset.unit;
-  // At the same root the claim index cannot change: a merge reuses the claims found, without a new scan.
-  if (previous) {
-    for (const [claimId, unit] of Object.entries(previous.claims)) {
-      plan({ keyHex: keyHex(LocalKeys.claimLeaf(claimId), component), what: `claim ${claimId}`, essential: true,
-        claim: { claimId, unit } });
-      plan({ keyHex: keyHex(LocalKeys.claimStatus(claimId), component), what: `claim ${claimId} status`,
-        essential: true });
-    }
-  }
   const seqKey = keyHex(LocalKeys.claimSequence(), component);
-  const seq = previous ? null : await fetchVerified(seqKey, 'the claim sequence');
   let count = 0n;
-  if (seq && seq.presence === 'PRESENT' && seq.valueHex) {
-    const item = readAll(fromHex(seq.valueHex));
-    if (item.kind !== 'array' || item.items[0]?.kind !== 'uint') throw new Error('the claim sequence is malformed');
-    count = item.items[0].value;
-  }
-  const maxClaims = BigInt(options.maxClaims ?? MAX_CLAIMS_SCANNED);
-  const cache = options.claimCache ?? newClaimCache();
-  const scanned = count > maxClaims ? maxClaims : count;
-  if (count > scanned) {
-    complete = false;
-    notes.push(`only the newest ${scanned} of ${count} claims were scanned`);
-  }
-  for (let i = count - 1n; i >= count - scanned; i--) {
-    let claimId = cache.index.get(i.toString());
-    if (claimId === undefined) {
-      const index = await fetchVerified(keyHex(LocalKeys.claimIndex(i), component), `claim index ${i}`);
-      if (index.presence !== 'PRESENT' || !index.valueHex || index.valueHex.length !== 64) continue;
-      claimId = index.valueHex;
-      cache.index.set(i.toString(), claimId);
+  if (previous?.scan) count = BigInt(previous.scan.total);
+  else {
+    const seq = await fetchVerified(seqKey, 'the claim sequence');
+    if (seq.presence === 'PRESENT') {
+      const item = readAll(fromHex(seq.valueHex!));
+      if (item.kind !== 'array' || item.items.length !== 1 || item.items[0].kind !== 'uint') {
+        throw new Error('the claim sequence is malformed');
+      }
+      count = item.items[0].value;
     }
-    if (cache.settled.has(claimId)) continue;
+  }
+  if (resume?.scan && BigInt(resume.scan.total) > count) resume = null;
+  const budget = BigInt(options.maxClaims ?? MAX_CLAIMS_SCANNED);
+  if (budget < 0n) throw new Error('negative claim budget');
+  const { low, high, ranges } = claimWindow(count, budget, resume?.scan);
+  const scan = { owner, start: String(low), end: String(high), total: String(count) };
+  if (low !== 0n || high !== count) {
+    complete = false;
+    notes.push(`checked ${high - low} of ${count} claims so far; retry to continue`);
+  }
+  const checkClaim = async (claimId: string) => {
     const leafKey = keyHex(LocalKeys.claimLeaf(claimId), component);
     const leaf = await fetchVerified(leafKey, `claim ${claimId}`);
-    if (leaf.presence !== 'PRESENT' || !leaf.valueHex) continue;
-    let decoded;
-    try {
-      decoded = decodeClaimLeaf(leaf.valueHex);
-    } catch {
-      continue;
-    }
-    if (decoded.claimId !== claimId || !holder.keyHashes.some((key) => paysKey(decoded.recipient, key, networkId))) {
-      cache.settled.add(claimId);
-      continue;
-    }
+    if (leaf.presence !== 'PRESENT') throw new Error('missing indexed claim');
+    const decoded = decodeClaimLeaf(leaf.valueHex!);
+    if (decoded.claimId !== claimId) throw new Error('wrong indexed claim');
+    if (!holder.keyHashes.some(key => paysKey(decoded.recipient, key, networkId))) return;
     const statusKey = keyHex(LocalKeys.claimStatus(claimId), component);
     const status = await fetchVerified(statusKey, `claim ${claimId} status`);
-    if (status.presence !== 'PRESENT' || !status.valueHex) continue;
-    if (!claimReserved(status.valueHex, claimId)) {
-      // A status other than RESERVED (PAID, PAID_MISMATCH) is final.
-      cache.settled.add(claimId);
-      continue;
+    if (status.presence !== 'PRESENT') throw new Error('missing claim status');
+    if (!claimReserved(status.valueHex!, claimId)) {
+      const item = readAll(fromHex(status.valueHex!));
+      if (item.kind !== 'array' || item.items.length !== 6 || item.items[0].kind !== 'uint'
+        || item.items[0].value !== 1n || item.items[1].kind !== 'bytes' || toHex(item.items[1].value) !== claimId
+        || item.items[2].kind !== 'uint' || ![1n, 2n].includes(item.items[2].value)) {
+        throw new Error('invalid claim status');
+      }
+      return;
     }
     const unit = unitOfVault(decoded.vaultId);
+    if (!unit) throw new Error(`claim ${claimId} has an unknown vault`);
+    held.add(decoded.vaultId);
     proofs[leafKey] = leaf;
     proofs[statusKey] = status;
-    plan({ keyHex: leafKey, what: `claim ${claimId}`, essential: true, ...(unit ? { claim: { claimId, unit } } : {}) });
+    plan({ keyHex: leafKey, what: `claim ${claimId}`, essential: true, claim: { claimId, unit } });
     plan({ keyHex: statusKey, what: `claim ${claimId} status`, essential: true });
-    if (!unit) notes.push(`claim ${claimId}: its vault is not one this chain lists`);
+  };
+  for (const id of Object.keys(resume?.claims ?? {})) await checkClaim(id);
+  for (const [start, end] of ranges) {
+    for (let i = end - 1n; i >= start; i--) {
+      const index = await fetchVerified(keyHex(LocalKeys.claimIndex(i), component), `claim index ${i}`);
+      if (index.presence !== 'PRESENT' || index.valueHex?.length !== 64) throw new Error(`missing claim index ${i}`);
+      await checkClaim(index.valueHex);
+    }
   }
 
   // Deposit-shaped outputs at every vault address and the open vault's.
@@ -355,7 +380,12 @@ export async function buildSavedProofs(info: Info, holder: Holder, sources: Save
   // The holder's pending forced requests: their record, or its absence.
   if (options.inbox) {
     const policy = options.inbox.policyId.toLowerCase();
-    for (const out of (await sources.outputsAt(options.inbox.address, MAX_OUTPUTS_PER_ADDRESS)).outputs) {
+    const inbox = await sources.outputsAt(options.inbox.address, MAX_OUTPUTS_PER_ADDRESS);
+    if (!inbox.complete) {
+      complete = false;
+      notes.push('not every forced inbox output could be read');
+    }
+    for (const out of inbox.outputs) {
       if (!namesKey(out.datumHex, holder.keyHashes)) continue;
       const tokens = out.units.filter((unit) => unit.startsWith(policy) && unit.length === 56 + 64);
       if (tokens.length !== 1) continue;
@@ -388,7 +418,7 @@ export async function buildSavedProofs(info: Info, holder: Holder, sources: Save
   }
   return { version: 1, mode: 'ANCHORED', height: target.height, stateRoot: target.stateRoot, proofs: out, claims,
     requests, source: 'payments-client', chainId: info.chainId, accountIds: [holder.accountId],
-    frozen: target.frozen, complete, anchor: { transactionHash: target.transactionHash, l1Slot: target.l1Slot },
+    frozen: target.frozen, complete, scan, anchor: { transactionHash: target.transactionHash, l1Slot: target.l1Slot },
     savedAtMs: sources.now(), notes };
 }
 
@@ -437,6 +467,7 @@ export async function saveTarget(api: PaymentsApi, info: Info): Promise<SaveTarg
 export function apiSources(api: PaymentsApi, info: Info, l1Base: string): SaveSources {
   return {
     target: () => saveTarget(api, info),
+    rootAt: async height => (await api.block(height)).stateRoot,
     account: async (id) => {
       const view = await api.account(id);
       return view.registered ? view : null;
@@ -495,6 +526,11 @@ export function supersedes(next: SavedProofs, current: SavedProofs | null): bool
     return false;
   }
   if (next.height < current.height) return false;
+  if (next.height === current.height && next.stateRoot === current.stateRoot && next.scan) {
+    if (!current.scan || current.scan.owner !== next.scan.owner || (next.frozen && !current.frozen)) return true;
+    const covered = (scan: NonNullable<SavedProofs['scan']>) => BigInt(scan.end) - BigInt(scan.start);
+    if (covered(next.scan) !== covered(current.scan)) return covered(next.scan) > covered(current.scan);
+  }
   return next.height !== current.height || next.stateRoot !== current.stateRoot
     || Object.keys(next.proofs).length > Object.keys(current.proofs).length;
 }

@@ -27,6 +27,19 @@ import java.util.function.BiFunction;
  */
 final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyCheck.Deposits {
     private final BiFunction<String, byte[], byte[]> query;
+    private AssemblyClaims rolling = new AssemblyClaims();
+
+    /** Only called under OwnerAssembly.serialized. Reconciliation retains its independent full walk. */
+    Optional<AssemblyClaims> refresh() {
+        try {
+            if (rolling.update(this)) return Optional.of(rolling);
+        } catch (RuntimeException failure) {
+            rolling = new AssemblyClaims();
+            throw failure;
+        }
+        rolling = new AssemblyClaims();
+        return Optional.empty();
+    }
 
     /** @param query a committed-state query, answering the payload or null */
     CommittedClaims(BiFunction<String, byte[], byte[]> query) {
@@ -393,7 +406,7 @@ final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyChec
         });
     }
 
-    private Optional<byte[]> payload(String path, byte[] request) {
+    Optional<byte[]> payload(String path, byte[] request) {
         try {
             return Optional.ofNullable(query.apply(path, request));
         } catch (RuntimeException unavailable) {

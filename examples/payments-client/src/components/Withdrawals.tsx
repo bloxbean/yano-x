@@ -48,7 +48,8 @@ export function WithdrawalsPanel({ onNew }: { onNew: () => void }) {
     <div className="space-y-3" data-testid="withdrawals">
       {withdrawals.isLoading && <Skeleton className="h-24 w-full" />}
       {withdrawals.isError && <ErrorBox>Cannot read the withdrawals: {(withdrawals.error as Error).message}</ErrorBox>}
-      {withdrawals.data && list.length === 0 && (
+      {withdrawals.data?.incomplete && <ErrorBox>Withdrawal history is incomplete. Checking again…</ErrorBox>}
+      {withdrawals.data && !withdrawals.data.incomplete && list.length === 0 && (
         <EmptyState icon={<ArrowUpFromLine size={18} />} title="No withdrawals">
           A withdrawal reserves the amount on the ledger, then a settlement pays it on Cardano.
           <button type="button" onClick={onNew} className="ml-1 font-medium text-accent-strong hover:underline">Withdraw…</button>

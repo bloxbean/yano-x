@@ -354,13 +354,12 @@ final class AssetPaymentsDomainApi implements DomainApi {
             view.put("addedAtHeight", vault.addedAtHeight());
             // ADR-072 D8, I73: a gateway vault is offered for deposits only once this node has verified reference
             // outpoints, a node-local rule on top of the ledger's readiness.
-            boolean offered = !readiness.containsKey(vault.vaultId()) || deployment.unverified().isEmpty();
-            view.put("depositsEnabled", ready && offered && vault.status().depositsEnabled());
+            view.put("depositsEnabled", depositGate(vault, readiness, deployment, open.frozen()) == null);
             // ADR-066 D9: a controlled asset's current controls, next to its ISSUER_CONTROLLED label.
             Map<String, Object> current = vault.controls().isPresent() ? currentControls(chain, vault.vaultId())
                     : null;
             // ADR-066 D5a (K7): transfers run only while neither the members' status nor the issuer pauses them.
-            view.put("transfersEnabled", Availability.transfersEnabled(vault, current != null
+            view.put("transfersEnabled", !open.frozen() && Availability.transfersEnabled(vault, current != null
                     && Boolean.TRUE.equals(current.get("issuerPaused"))));
             if (ready) {
                 view.put("proof", proof(chain, AssetPaymentsContract.registryKey(vault.vaultId()), vault.encode()));
@@ -397,6 +396,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
         field.put("checkpointIntervalBlocks", da.checkpointIntervalBlocks());
         Map<String, Object> trust = new LinkedHashMap<>();
         trust.put("label", TRUST_LABEL);
+        context.queryService().effectDocument(chain.id(), ExitManifestV1.SIGNERS_DOCUMENT)
+                .ifPresent(signers -> trust.put("anchorSigners", signers));
         trust.put("dataAvailability", field);
         return trust;
     }
@@ -627,6 +628,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         // P3-2: the latest anchored root by default, never one past this response's committed point.
         Optional<AppAnchorCommitment> anchor = context.queryService().latestAnchor(chain.id())
                 .filter(found -> found.anchoredHeight() >= 1 && found.anchoredHeight() <= committed);
+        Optional<Long> latestAnchor = anchor.map(AppAnchorCommitment::anchoredHeight);
         OutcomeProofLookup lookup = lookup(chain, source, intentId, recordHeight, recordOrdinal,
                 anchor.map(AppAnchorCommitment::anchoredHeight).orElse(committed));
         if (anchor.isPresent() && (lookup.status() == OutcomeProofLookup.Status.NOT_IN_ROOT
@@ -645,6 +647,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("intentId", intentId.hex());
         out.put("source", source);
         out.put("status", lookup.status().name());
+        out.put("latestAnchorHeight", latestAnchor.orElse(null));
         out.put("found", lookup.status() == OutcomeProofLookup.Status.AVAILABLE);
         out.put("proofPath", receiptProofPath(chain, source, intentId, recordHeight, recordOrdinal));
         Optional<AppAnchorCommitment> root = anchor;
@@ -827,10 +830,54 @@ final class AssetPaymentsDomainApi implements DomainApi {
         return instructions(chain, target, query);
     }
 
-    private DomainApiResponse instructions(Chain chain, Target target, Map<String, List<String>> query) {
+    // D6/D8 apply to dedicated gateway vaults. An unfunded lane can still intentionally hold a deposit.
+    private record DepositBlock(String code, String message) { }
+
+    private static DepositBlock depositGate(RegistryEntryV1 vault, Map<Hash32, List<String>> readiness,
+                                            Deployment deployment, boolean frozen) {
+        if (frozen) {
+            return new DepositBlock("EXIT_MODE", "the ledger has recorded exit mode: it credits no deposit now, "
+                    + "and an output sent now is in no frozen root, so it could only be refunded with RefundAbsent "
+                    + "to a payable refund address");
+        }
+        List<String> unmet = readiness.get(vault.vaultId());
+        if (unmet != null && !unmet.isEmpty()) {
+            return new DepositBlock("VAULT_NOT_READY", "this vault is not ready yet (" + String.join(", ", unmet)
+                    + "); a deposit sent now is recorded uncredited");
+        }
+        if (unmet != null && deployment.unverified().isPresent()) {
+            return new DepositBlock("REFERENCE_SCRIPTS_NOT_VERIFIED", "this node does not offer deposits yet: "
+                    + deployment.unverified().get());
+        }
+        if (!vault.status().depositsEnabled()) {
+            return new DepositBlock("DEPOSITS_PAUSED", "this vault does not credit deposits now");
+        }
+        return null;
+    }
+
+    private DomainApiResponse checkDeposit(Chain chain, Target target) {
         RegistryEntryV1 vault = target.entry();
         DomainApiResponse programmable = programmableVault(vault);
         if (programmable != null) return programmable;
+        OpenState open = openState(chain);
+        DepositBlock block = depositGate(vault, readiness(chain), deploymentOf(chain), open.frozen());
+        if (block == null) return null;
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", block.code());
+        body.put("message", block.message());
+        body.put("vaultId", vault.vaultId().hex());
+        body.put("committed", committed(chain.result()));
+        if (open.frozen()) {
+            body.put("recovery", recovery(chain, open, Optional.empty(), vault.vaultId(),
+                    Optional.of(vault.asset()), Optional.empty(), Optional.empty()));
+        }
+        return respond(409, body);
+    }
+
+    private DomainApiResponse instructions(Chain chain, Target target, Map<String, List<String>> query) {
+        RegistryEntryV1 vault = target.entry();
+        DomainApiResponse blocked = checkDeposit(chain, target);
+        if (blocked != null) return blocked;
         byte[] depositor = PaymentsIntentJson.address(single(query, "address")
                 .orElseThrow(() -> new BadRequest("ADDRESS_REQUIRED", "address (the depositing wallet) is required")));
         Beneficiary beneficiary = beneficiary(chain, depositor, single(query, "account"));
@@ -927,7 +974,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     /**
-     * The freeze, pause, never-credited and activation refusals shared by the instructions and the builder, each
+     * The credit-probe and activation refusals shared by the instructions and the builder, each
      * naming its target ({@code vaultId}) and the committed point it was judged at, so a client can tell that the
      * refusal answers its request at the point it shows.
      */
@@ -944,17 +991,6 @@ final class AssetPaymentsDomainApi implements DomainApi {
     private Map<String, Object> refusalBody(Chain chain, Target target, Outcome outcome, byte[] depositor,
                                             OptionalLong tip) {
         RegistryEntryV1 vault = target.entry();
-        if (outcome.codes().contains("EXIT_MODE")) {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("error", "EXIT_MODE");
-            body.put("message", "the ledger has recorded exit mode: it credits no deposit now, and an output sent "
-                    + "now is in no frozen root, so it could only be refunded with RefundAbsent to a payable refund "
-                    + "address");
-            body.put("recovery", recovery(chain, openState(chain), Optional.empty(), vault.vaultId(),
-                    Optional.of(vault.asset()), Optional.empty(), Optional.empty()));
-            body.put("status", 409);
-            return body;
-        }
         if (!vault.status().depositsEnabled() || outcome.codes().contains("DEPOSITS_PAUSED")) {
             return errorBody(409, "DEPOSITS_PAUSED", "this vault does not credit deposits now");
         }
@@ -1180,24 +1216,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
         }
         RegistryEntryV1 vault = target.entry();
         Hash32 vaultId = vault.vaultId();
-        DomainApiResponse programmable = programmableVault(vault);
-        if (programmable != null) return programmable;
-        Map<Hash32, List<String>> readiness = readiness(chain);
-        List<String> unmet = readiness.getOrDefault(vaultId, List.of());
-        if (!unmet.isEmpty()) {
-            return error(409, "VAULT_NOT_READY", "this vault is not ready yet (" + String.join(", ", unmet)
-                    + "); a deposit sent now is recorded uncredited");
-        }
-        if (readiness.containsKey(vaultId)) {
-            Optional<String> unverified = deploymentOf(chain).unverified();
-            if (unverified.isPresent()) {
-                return error(409, "REFERENCE_SCRIPTS_NOT_VERIFIED", "this node does not offer deposits yet: "
-                        + unverified.get());
-            }
-        }
-        if (!vault.status().depositsEnabled()) {
-            return error(409, "DEPOSITS_PAUSED", "this vault does not credit deposits now");
-        }
+        DomainApiResponse blocked = checkDeposit(chain, target);
+        if (blocked != null) return blocked;
         BigInteger quantity = PaymentsIntentJson.amount(body, "quantity");
         BigInteger lovelace = body.has("lovelace") ? PaymentsIntentJson.amount(body, "lovelace") : BigInteger.ZERO;
         if (quantity.signum() <= 0) throw new BadRequest("INVALID_QUANTITY", "quantity must be positive");
@@ -1855,6 +1875,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         java.util.OptionalLong time = blockTime(chain);
         Map<Hash32, Kyc> kyc = kyc(chain, accountId, time);
         out.put("kyc", checkedAt(chain, time));
+        boolean exitMode = openState(chain).frozen();
         for (ControlViews.VaultFlag flag : view.vaults()) {
             RegistryEntryV1 vault = chain.vault(flag.vaultId()).orElseThrow(() -> new Moved(
                     "the account controls name vault " + flag.vaultId().hex() + ", which INFO does not list"));
@@ -1871,7 +1892,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                     .orElse(null));
             entry.put("issuerPaused", paused);
             Optional<Kyc> assetKyc = Optional.ofNullable(kyc.get(flag.vaultId()));
-            Availability availability = Availability.of(vault, paused, frozen, view.hold().isPresent(),
+            Availability availability = Availability.of(vault, paused || exitMode, frozen, view.hold().isPresent(),
                     assetKyc.isPresent() ? assetKyc.get().sendOk() : Boolean.TRUE,
                     assetKyc.isPresent() ? assetKyc.get().receiveOk() : Boolean.TRUE);
             entry.put("kycVerified", assetKyc.filter(value -> value.policy().isPresent()).map(Kyc::verified)

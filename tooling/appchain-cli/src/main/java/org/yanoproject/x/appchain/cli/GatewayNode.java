@@ -169,6 +169,46 @@ final class GatewayNode {
                 + java.util.HexFormat.of().formatHex(bytes, 1, 5));
     }
 
+    /** A public, operator-transferred acknowledgement. Both checks are strict prerequisites for takeover. */
+    record Handover(String network, String app, String chain, String genesis, long afterSlot, long afterMs) {
+        void check(String network, String app, String chain, String genesis, long tip, long now) {
+            if (!network.equals(this.network) || !app.equals(this.app) || !chain.equals(this.chain)
+                    || genesis == null || !genesis.equals(this.genesis) || afterSlot < 0 || afterMs < 0) {
+                throw CliException.failure("Handover belongs to a different deployment or is invalid");
+            }
+            if (tip <= afterSlot || now < afterMs) {
+                throw CliException.failure("Old owner may still have submissions pending. Wait for L1 past slot "
+                        + afterSlot + " and time " + afterMs + " ms UTC");
+            }
+        }
+    }
+
+    static Handover handover(String network, String app, String chain, String genesis, Path ttl,
+                             long now, long tip, Map<String, String> clock) {
+        long length = Long.parseLong(clock.get("slot.length-ms"));
+        long slot = Long.parseLong(clock.get("slot.zero-slot"))
+                + (now - Long.parseLong(clock.get("slot.zero-time-ms"))) / length;
+        long bound = Math.addExact(Math.max(slot, tip), Math.ceilDiv(720_000L, length));
+        try {
+            long recorded = Long.parseLong(Files.readString(ttl).strip());
+            if (recorded >= 0 && recorded <= bound) return new Handover(network, app, chain, genesis, recorded, 0);
+        } catch (IOException | NumberFormatException missing) {
+            // Keep the conservative fallback below for a missing, unreadable or malformed record.
+        }
+        return new Handover(network, app, chain, genesis, bound, Math.addExact(now, 720_000L));
+    }
+
+    static void relinquish(NodeDir node, String app, String chain) {
+        Map<String, String> settings = new TreeMap<>(stored(node, app, chain));
+        if (!"true".equals(settings.get("owner"))) throw CliException.failure("This node is not the owner");
+        settings.put("owner", "false");
+        String key = settings.remove("fee-wallet.key-file");
+        if ("true".equals(settings.get("exit-relayer.enabled")) && key != null) {
+            settings.put("exit-relayer.fee-wallet.key-file", key);
+        }
+        replace(node, app, chain, settings);
+    }
+
     /** Records {@code role} in this node's executor settings for the chain. */
     static void role(NodeDir node, String app, String chain, Role role, String feeKeyFile, String pendingTtlFile) {
         replace(node, app, chain, withRole(stored(node, app, chain), role, feeKeyFile, pendingTtlFile));

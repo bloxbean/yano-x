@@ -627,6 +627,16 @@ complete set; **Retry** collects again at the same root. **Export** writes the
 exit app's snapshot format (`mode: ANCHORED`). When the browser cannot keep a
 set, it stays in memory and the panel says to export it.
 
+Each pass checks up to 256 global claim entries. The wallet saves the verified range even on pages
+with no matches. A new anchor reuses that range only if the previous root is still in the same history.
+It rechecks outstanding claims and uses the target exit leaf and reserved claims to select custody proofs.
+The account withdrawal list is independent. It follows empty pages and reports incomplete history while
+catching up. The reserving account can differ from the recipient.
+
+Keep an export even on a `PUBLISHED` chain. The latest L1 anchor height reported on a receipt establishes
+neither independent proof availability nor withdrawal confirmation. Verify the receipt against the intended
+root and check the payout transaction separately. A partial export lists gaps when loaded into the exit app.
+
 ### Devnet with Yaci DevKit
 
 1. Start Yaci DevKit (`devkit start`, then `create-node` in the DevKit shell).

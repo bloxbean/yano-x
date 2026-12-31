@@ -15,8 +15,12 @@ export const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 export function summarizeSnapshot(data: unknown): string {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return 'not a snapshot object';
   const snapshot = data as Record<string, unknown>;
-  const count = (key: string) => (Array.isArray(snapshot[key]) ? `${(snapshot[key] as unknown[]).length} ${key}` : null);
-  return [snapshot.height !== undefined ? `height ${String(snapshot.height)}` : null,
+  const count = (key: string) => (snapshot[key] && typeof snapshot[key] === 'object'
+    ? `${Object.keys(snapshot[key]).length} ${key}` : null);
+  const warning = snapshot.complete === false ? 'Partial backup. Some exits may lack evidence. '
+    + (Array.isArray(snapshot.notes) ? snapshot.notes.filter(n => typeof n === 'string').slice(0, 4).join(' ') : '')
+    : null;
+  return [warning, snapshot.height !== undefined ? `height ${String(snapshot.height)}` : null,
     typeof snapshot.mode === 'string' ? snapshot.mode : null, count('proofs'), count('claims'), count('requests')]
     .filter(Boolean).join(' · ') || 'no recognised fields';
 }
@@ -65,7 +69,7 @@ export function SnapshotPanel({ snapshot, onSnapshot, accountIds, onAccountIds, 
       {snapshot ? (
         <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-2 px-3 py-2 text-sm"
           data-testid="snapshot-loaded">
-          <span className="min-w-0 truncate"><b>{snapshot.name}</b> · {snapshot.summary}</span>
+          <span className="min-w-0 break-words"><b>{snapshot.name}</b> · {snapshot.summary}</span>
           <Button variant="subtle" onClick={() => onSnapshot(null)} aria-label="Remove the snapshot"><X size={15} /></Button>
         </div>
       ) : (

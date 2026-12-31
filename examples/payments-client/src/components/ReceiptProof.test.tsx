@@ -20,6 +20,13 @@ afterEach(() => {
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
 describe('Verify receipt and Save proof (ADR-059 D14)', () => {
+  it('shows the gap between finality and the latest L1 anchor without promising recovery', () => {
+    const entry = V.receipts[5];
+    const view = { ...entry.response, latestAnchorHeight: 100, receipt: { ...entry.response.receipt!, height: 105 } };
+    render(<ReceiptProof intentId={entry.intentId} source={V.source} view={view} />);
+    expect(screen.getByText(/5 blocks short/).textContent).toContain('finalized height 105');
+  });
+
   it('shows the verified record, says the root is the node\'s without an L1 check, and saves the proof', async () => {
     const entry = V.receipts[5];
     render(<ReceiptProof intentId={entry.intentId} source={V.source} view={entry.response} />);
@@ -113,7 +120,7 @@ describe('the trust label (D18)', () => {
     render(<TrustPanel info={info} />);
     expect(screen.getByTestId('trust-label').textContent).toBe('FEDERATED_COSIGNED_WITH_ESCAPE_HATCH');
     expect(screen.getByTestId('trust-da').textContent).toMatch(/PUBLISHED/);
-    expect(screen.getByTestId('trust-da-meaning').textContent).toMatch(/every operator gone/);
+    expect(screen.getByTestId('trust-da-meaning').textContent).toMatch(/Independent recovery.*unverified/);
     expect(screen.getByTestId('trust-notices').textContent).toMatch(/local files only \(demo\)/);
   });
 

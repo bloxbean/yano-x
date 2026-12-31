@@ -2,9 +2,9 @@ import { useQuery } from '@tanstack/react-query';
 import { Download, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { errorMessage } from '../lib/errors';
-import { apiSources, buildSavedProofs, loadSavedProofs, savedFileName, saveTarget, savingEnabled, setSavingEnabled,
-  newClaimCache, storeSavedProofs, supersedes, type ClaimCache, type SavedProofs } from '../lib/proofsave';
-import { trustSummary } from '../lib/trust';
+import { apiSources, buildSavedProofs, claimOwner, loadSavedProofs, savedFileName, saveTarget,
+  savingEnabled, setSavingEnabled,
+  storeSavedProofs, supersedes, type SavedProofs } from '../lib/proofsave';
 import { usePayments } from '../state';
 import { Badge, Button } from '../ui';
 import { downloadJson } from './ReceiptProof';
@@ -26,34 +26,36 @@ export function ExitProofs() {
   const [error, setError] = useState<string | null>(null);
   const [kept, setKept] = useState<string | null>(null);
   const running = useRef<string | null>(null);
-  // Claim facts that cannot change (index entries, leaves, final statuses), kept across anchors for this account.
-  const claimCache = useRef<{ owner: string; cache: ClaimCache }>({ owner: '', cache: newClaimCache() });
+  const [loaded, setLoaded] = useState('');
+  const scope = info && credential && account
+    ? claimOwner(info, { accountId, keyHashes: [credential.keyHash, account.keyHash] }) : '';
   useEffect(() => {
+    running.current = null;
     if (!chainId || !accountId) return;
-    claimCache.current = { owner: `${chainId}:${accountId}`, cache: newClaimCache() };
     const stored = loadSavedProofs(chainId, accountId);
-    setComplete(stored.complete);
-    setPartial(stored.partial);
-  }, [chainId, accountId]);
+    setLoaded(scope);
+    setComplete(stored.complete?.scan?.owner === scope ? stored.complete : null);
+    setPartial(stored.partial?.scan?.owner === scope ? stored.partial : null);
+  }, [chainId, accountId, scope]);
   const deposits = activity.filter((item) => item.kind === 'deposit').length;
   const target = useQuery({ queryKey: ['x-save-target', chainId, info?.exitMode?.frozen, deposits],
     queryFn: () => saveTarget(api!, info!), enabled: !!api && !!info && enabled, refetchInterval: 60_000,
     retry: false });
   const targetKey = target.data ? `${target.data.height}:${target.data.stateRoot}` : null;
   const collect = useCallback(async () => {
-    if (!api || !info || !account || !credential || !targetKey) return;
-    const run = `${account.accountId}:${targetKey}:${deposits}`;
+    if (loaded !== scope || !api || !info || !account || !credential || !targetKey) return;
+    const run = `${scope}:${targetKey}:${deposits}:${target.dataUpdatedAt}`;
     if (running.current === run) return;
     running.current = run;
     try {
       const keyHashes = [...new Set([credential.keyHash, account.keyHash])];
       const inbox = config?.forcedInboxAddress && config.forcedInboxPolicyId
         ? { address: config.forcedInboxAddress, policyId: config.forcedInboxPolicyId } : null;
-      const previous = complete && `${complete.height}:${complete.stateRoot}` === targetKey ? complete : partial;
+      const previous = partial && (!complete || partial.height >= complete.height) ? partial : complete;
       const next = await buildSavedProofs(info, { accountId: account.accountId, keyHashes },
         apiSources(api, info, config?.l1ApiUrl || api.nodeUrl),
-        { inbox, previous, claimCache: claimCache.current.cache });
-      if (!next) return;
+        { inbox, previous });
+      if (!next || running.current !== run) return;
       setError(null);
       if (next.complete) {
         if (!supersedes(next, complete)) return;
@@ -71,16 +73,17 @@ export function ExitProofs() {
         setKept(`Verified but not kept in this browser (${errorMessage(failure)}): export it.`);
       }
     } catch (failure) {
+      if (running.current !== run) return;
       setError(errorMessage(failure));
       running.current = null;
     }
-  }, [api, info, account, credential, config, targetKey, deposits, complete, partial]);
+  }, [api, info, account, credential, config, targetKey, deposits, complete, partial, loaded, scope,
+    target.dataUpdatedAt]);
   useEffect(() => {
     if (enabled) void collect();
   }, [enabled, collect]);
-  if (!api || !account) return null;
-  const trust = trustSummary(info?.trust);
-  const shown = partial && (!complete || partial.height > complete.height) ? partial : complete;
+  if (!api || !account || loaded !== scope) return null;
+  const shown = partial && (!complete || partial.height >= complete.height) ? partial : complete;
   const count = shown ? Object.keys(shown.proofs).length : 0;
   return (
     <div className="space-y-1.5 rounded-xl border border-line bg-surface-2 px-3 py-2.5 text-xs"
@@ -109,11 +112,15 @@ export function ExitProofs() {
           onClick={() => { setSavingEnabled(chainId, !enabled); setEnabled(!enabled); }}>
           {enabled ? 'Turn off' : 'Turn on'}</Button>
       </div>
+      {complete && shown !== complete && <Button variant="ghost" className="text-xs"
+        onClick={() => downloadJson(savedFileName(complete), complete)}>
+        Export last complete set (height {complete.height})
+      </Button>}
       <p className="text-[11px] text-faint">
         After each anchor, this browser keeps the proofs your exits need, checked against the root the node reports
-        (the exit app checks them again against L1). {trust?.saveProofs !== false
-          ? 'On this chain your exits may depend on them if the operators stop serving proofs; export them and keep the'
-            + ' file.' : 'This chain publishes its state, so they are a convenience.'}
+        (the exit app checks them again against L1).
+        Export and keep the file. Even with publication configured, independent recovery at this root is unverified.
+        {info?.trust?.dataAvailability?.notices?.map(note => <span key={note}> {note}</span>)}
       </p>
       {shown && shown.notes.length > 0 && <ul className="list-disc pl-5 text-[11px] text-amber"
         data-testid="exit-proofs-notes">{shown.notes.slice(0, 4).map((note) => <li key={note}>{note}</li>)}</ul>}

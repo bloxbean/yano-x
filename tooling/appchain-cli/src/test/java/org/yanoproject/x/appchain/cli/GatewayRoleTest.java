@@ -23,6 +23,27 @@ class GatewayRoleTest {
     Path temporary;
 
     @Test
+    void handoverPreservesTheRelayerAndRequiresExpiryAndChainIdentity() throws Exception {
+        NodeDir node = new NodeDir(temporary.resolve("old"));
+        GatewayNode.role(node, "demo", "pay", GatewayNode.Role.OWNER, "fee", "ttl");
+        GatewayNode.role(node, "demo", "pay", GatewayNode.Role.RELAYER, "fee", "ttl");
+        GatewayNode.relinquish(node, "demo", "pay");
+        assertThat(GatewayNode.stored(node, "demo", "pay")).containsEntry("owner", "false")
+                .containsEntry("exit-relayer.fee-wallet.key-file", "fee").doesNotContainKey("fee-wallet.key-file");
+        var clock = Map.of("slot.length-ms", "1000", "slot.zero-slot", "0", "slot.zero-time-ms", "0");
+        Path ttl = temporary.resolve("ttl");
+        var lost = GatewayNode.handover("devkit", "demo", "pay", "g", ttl, 1000, 50, clock);
+        assertThatThrownBy(() -> lost.check("devkit", "demo", "pay", "g", 771, 720999));
+        assertThatThrownBy(() -> lost.check("devkit", "demo", "pay", "g", 770, 721000));
+        lost.check("devkit", "demo", "pay", "g", 771, 721000);
+        java.nio.file.Files.writeString(ttl, "150");
+        var known = GatewayNode.handover("devkit", "demo", "pay", "g", ttl, 1000, 50, clock);
+        assertThatThrownBy(() -> known.check("devkit", "demo", "pay", "g", 150, 1000));
+        assertThatThrownBy(() -> known.check("devkit", "demo", "pay", "other", 151, 1000));
+        known.check("devkit", "demo", "pay", "g", 151, 1000);
+    }
+
+    @Test
     void theOwnerAndARelayerEachPayFromTheirFeeWalletAndTheOwnerRelaysWithItsOwn() {
         Map<String, String> verified = Map.of("vaults.0.script-ref", "c3".repeat(32) + "#0");
         Map<String, String> owner = GatewayNode.withRole(verified, GatewayNode.Role.OWNER, "/n/secrets/fee.key",

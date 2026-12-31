@@ -119,6 +119,12 @@ public final class ShardMirror {
         plan.inserts().forEach(insert -> insert(insert.id()));
     }
 
+    /** Undo an unconfirmed insert before reconciling with the next live shard datum. */
+    public void discard(Hash32 id) {
+        if (!ids.contains(id)) throw new IllegalArgumentException("no such insert");
+        remove(id);
+    }
+
     private void remove(Hash32 id) {
         ids.remove(id);
         trie.delete(id.bytes());

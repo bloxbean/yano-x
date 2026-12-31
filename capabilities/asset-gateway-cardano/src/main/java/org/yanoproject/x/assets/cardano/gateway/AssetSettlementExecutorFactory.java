@@ -105,6 +105,17 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             AppQueryResult result = context.query(settings.layout().queryPath(path), request);
             return result == null ? null : result.payload();
         });
+        Supplier<Optional<String>> signers = () -> {
+            try {
+                return settings.pins().stream().findFirst()
+                        .or(() -> OpenVaultLanes.lanes(settings, committed).stream().findFirst())
+                        .flatMap(l1::anchor)
+                        .map(value -> value.datum().threshold() + " of " + value.datum().memberKeys().size());
+            } catch (RuntimeException unavailable) {
+                LOG.debug("Live anchor signers unavailable", unavailable);
+                return Optional.empty();
+            }
+        };
         byte[] memberKey = context.memberSigner().publicKey();
         byte[] memberKeyHash = Blake2bUtil.blake2bHash224(memberKey);
         AssetCosignService cosign = new AssetCosignService(context::diffuse, context.memberSigner(),
@@ -125,7 +136,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         if (!settings.owner()) {
             if (!taskSettings.exitRelayer()) {
                 CosignOnly product = new CosignOnly(cosign, null, null, reconciliation);
-                product.publishDocuments(ExitManifestV1.documents(config));
+                product.publishDocuments(ExitManifestV1.documents(config), signers);
                 if (schedule && reconciliation != null) {
                     SettlementTasks tasks = new SettlementTasks(context.chainId());
                     tasks.every(taskSettings.reconciliationIntervalMs(), "asset reconciliation",
@@ -146,7 +157,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             DepositAcceptor acceptor = taskSettings.acceptIntervalMs() > 0
                     ? DepositAcceptor.provedOnly(node, assembly, wallet) : null;
             CosignOnly product = new CosignOnly(cosign, relayer, acceptor, reconciliation);
-            product.publishDocuments(ExitManifestV1.documents(config));
+            product.publishDocuments(ExitManifestV1.documents(config), signers);
             if (schedule) {
                 SettlementTasks tasks = new SettlementTasks(context.chainId());
                 tasks.every(taskSettings.exitRelayIntervalMs(), "exit relayer", relayer::runOnce);
@@ -174,7 +185,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                 ? new DepositAcceptor(node, cosign, memberKey, assembly, wallet) : null;
         ExitRelayTask relayer = taskSettings.exitRelayer() ? new ExitRelayTask(node, assembly, wallet) : null;
         executor.wire(acceptor, relayer);
-        executor.publishDocuments(ExitManifestV1.documents(config));
+        executor.publishDocuments(ExitManifestV1.documents(config), signers);
         if (schedule && (acceptor != null || relayer != null || reconciliation != null)) {
             SettlementTasks tasks = new SettlementTasks(context.chainId());
             if (acceptor != null) tasks.every(taskSettings.acceptIntervalMs(), "deposit acceptor", acceptor::runOnce);
@@ -525,12 +536,16 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
 
         private volatile Map<String, String> documents = Map.of();
 
-        void publishDocuments(Map<String, String> documents) {
+        private volatile Supplier<Optional<String>> signers = Optional::empty;
+
+        void publishDocuments(Map<String, String> documents, Supplier<Optional<String>> signers) {
+            this.signers = signers;
             this.documents = Map.copyOf(documents);
         }
 
         @Override
         public Optional<String> publicDocument(String name) {
+            if (ExitManifestV1.SIGNERS_DOCUMENT.equals(name)) return signers.get();
             return Optional.ofNullable(documents.get(name));
         }
 

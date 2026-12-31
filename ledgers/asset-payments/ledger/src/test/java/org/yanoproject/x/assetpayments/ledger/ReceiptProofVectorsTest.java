@@ -605,19 +605,21 @@ class ReceiptProofVectorsTest {
         addMpf(cases, name, root, key, value, wire);
     }
 
-    /** An absence proof whose root is the upstream fold's, so only the preflight's shape rule can refuse it. */
-    static void addShape(ArrayNode cases, String name, byte[] key, byte[] wire) throws Exception {
-        Class<?> decoder = Class.forName("com.bloxbean.cardano.vds.mpf.proof.ProofDecoder");
-        java.lang.reflect.Method decode = decoder.getDeclaredMethod("decode", byte[].class, int.class);
-        decode.setAccessible(true);
-        com.bloxbean.cardano.vds.mpf.proof.WireProof proof =
-                (com.bloxbean.cardano.vds.mpf.proof.WireProof) decode.invoke(null, wire, 32);
-        com.bloxbean.cardano.vds.core.api.HashFunction hash = com.bloxbean.cardano.vds.core.hash.Blake2b256::digest;
-        byte[] root = proof.computeRoot(key, null, false, hash,
-                new com.bloxbean.cardano.vds.mpf.commitment.MpfCommitmentScheme(hash));
-        assertThat(com.bloxbean.cardano.vds.mpf.proof.ProofVerifier.verify(root, key, null, false, wire))
-                .as("the upstream fold accepts " + name).isTrue();
-        addMpf(cases, name, root, key, null, wire);
+    // Fixed cross-version vectors. CCL pre9 rejects non-canonical shapes during root computation itself.
+    // Keep the original roots so the same negative cases and positive controls exercise the public verifier.
+    static void addShape(ArrayNode cases, String name, byte[] key, byte[] wire) {
+        String root = switch (name) {
+            case "odd terminal leaf, raw bytes <= 15" ->
+                    "48ac17c8d171c7351b714f4b8f693cc182808a740c6e0cef027a59585a7a09fb";
+            case "odd terminal leaf, a raw byte above 15 (control)" ->
+                    "6faf15249c3e6508e3d4237b77c5f9ca2b7a39724d019c6f27e1bde11894afdf";
+            case "odd terminal fork, odd-leaf-shaped prefix" ->
+                    "fe39fc1914c37c661f785c6698c9571f71b15c8e4e852d637aa0548c19a4767d";
+            case "odd terminal fork, one nibble shorter (control)" ->
+                    "e046378b6086dd1f40c216a5f92b07cebc908e1787933cb60344827cc97ee713";
+            default -> throw new IllegalArgumentException(name);
+        };
+        addMpf(cases, name, HEX.parseHex(root), key, null, wire);
     }
 
     /**

@@ -1,7 +1,7 @@
 import clsx from 'clsx';
 import { Download, ShieldCheck, ShieldX } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { ReceiptView } from '../lib/api';
+import { paymentMilestones, type ReceiptView } from '../lib/api';
 import type { ClientConfig } from '../lib/config';
 import { explorerLink } from '../lib/display';
 import { authenticateRoot, bundleFileName, checkReceipt, receiptBundle, rootText, verdictBadge,
@@ -55,6 +55,7 @@ export function ReceiptProof({ intentId, source, view, compact }: { intentId: st
   const check = current?.check ?? null;
   const verified = check?.ok ? check : null;
   const template = config?.explorerTxUrl ?? '';
+  const facts = paymentMilestones(view.found, view);
   const anchorTx = verified?.root.anchor?.transactionHash;
   const run = async () => {
     const input = { intentId, source, view };
@@ -94,6 +95,15 @@ export function ReceiptProof({ intentId, source, view, compact }: { intentId: st
           </Badge>
         )}
       </div>
+      {view.receipt && facts.finalizedHeight != null && !compact && (
+        <p className="text-xs text-muted">
+          Node reports {view.receipt.outcome} at finalized height {view.receipt.height}.{' '}
+          {facts.anchorGap == null ? 'L1 coverage unknown.'
+            : `Latest L1 anchor ${facts.anchorHeight}. ${facts.anchorGap > 0
+              ? `${facts.anchorGap} blocks short.` : 'Covers this height.'}`}{' '}
+          A receipt alone cannot establish exit proof availability or L1 payout.
+        </p>
+      )}
       {verified && !compact && (
         <div className="space-y-1 text-[11px] text-faint" data-testid="receipt-root">
           <p data-testid="receipt-root-kind" data-kind={verified.root.kind}>{rootText(verified)}</p>
