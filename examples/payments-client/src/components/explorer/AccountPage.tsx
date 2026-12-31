@@ -108,7 +108,8 @@ export function AccountPage({ accountId }: { accountId: string }) {
           {withdrawals.isLoading && <Skeleton className="h-24 w-full" />}
           {withdrawals.isError && <ErrorBox>Cannot read the withdrawals: {(withdrawals.error as Error).message}</ErrorBox>}
           {withdrawals.data?.withdrawals.map((claim) => <ClaimCard key={claim.claimId} claim={claim} />)}
-          {withdrawals.data && withdrawals.data.withdrawals.length === 0 && (
+          {withdrawals.data?.incomplete && <ErrorBox>Withdrawal history is incomplete. Checking again…</ErrorBox>}
+          {withdrawals.data && !withdrawals.data.incomplete && withdrawals.data.withdrawals.length === 0 && (
             <EmptyState icon={<ArrowUpFromLine size={18} />} title="No withdrawals" />
           )}
         </div>

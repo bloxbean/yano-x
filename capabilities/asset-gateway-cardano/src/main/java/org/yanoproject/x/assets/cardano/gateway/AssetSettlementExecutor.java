@@ -247,12 +247,16 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
      * ADR-072 D8: the public documents of this node's gateway ({@link ExitManifestV1#documents}): the non-secret
      * settings its deployment manifest is built from, and its settlement roles.
      */
-    void publishDocuments(Map<String, String> documents) {
+    private volatile Supplier<Optional<String>> signers = Optional::empty;
+
+    void publishDocuments(Map<String, String> documents, Supplier<Optional<String>> signers) {
+        this.signers = signers;
         this.documents = Map.copyOf(documents);
     }
 
     @Override
     public Optional<String> publicDocument(String name) {
+        if (ExitManifestV1.SIGNERS_DOCUMENT.equals(name)) return signers.get();
         return Optional.ofNullable(documents.get(name));
     }
 
@@ -537,18 +541,14 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
     private Optional<ShardMirror> mirror(VaultPins pins, int shard, ResolvedOutput shardInput) {
         Optional<Hash32> liveRoot = shardInput.inlineDatum()
                 .flatMap(org.yanoproject.x.assets.contracts.GatewayDatums::shardDatum)
+                .filter(datum -> datum.shardIndex() == shard)
                 .map(org.yanoproject.x.assets.contracts.GatewayDatums.ShardDatum::nullifierRoot);
         // ADR-065 D12: an open-vault shard's mirror is the union of every lane's paid ids.
-        Optional<List<Hash32>> paid = pins.openVault()
-                ? OpenVaultLanes.shardSet(pins, committed).flatMap(ids -> committed.paid(ids, shard))
-                : committed.paid(pins.vaultId(), shard);
-        if (liveRoot.isEmpty() || paid.isEmpty()) return Optional.empty();
-        LinkedHashSet<Hash32> withOwn = new LinkedHashSet<>(paid.get());
-        withOwn.addAll(assembly.inserts(pins.shardSetId(), shard, paid.get(), l1));
-        ShardMirror optimisticMirror = ShardMirror.of(shard, withOwn);
-        if (optimisticMirror.matches(liveRoot.get())) return Optional.of(optimisticMirror);
-        ShardMirror confirmed = ShardMirror.of(shard, paid.get());
-        return confirmed.matches(liveRoot.get()) ? Optional.of(confirmed) : Optional.empty();
+        if (liveRoot.isEmpty()) return Optional.empty();
+        Optional<Set<Hash32>> set = OpenVaultLanes.shardSet(pins, committed);
+        if (set.isEmpty()) return Optional.empty();
+        return committed.refresh().flatMap(index ->
+                index.mirror(pins.shardSetId(), set.get(), shard, liveRoot.get(), assembly, l1));
     }
 
     /**

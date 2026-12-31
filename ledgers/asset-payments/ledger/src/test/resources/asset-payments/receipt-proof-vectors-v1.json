@@ -12,6 +12,7 @@
       "intentId" : "8404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0",
       "source" : "asset-payments",
       "status" : "AVAILABLE",
+      "latestAnchorHeight" : 3,
       "found" : true,
       "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/8404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0/proof?anchored=true",
       "committed" : {
@@ -78,6 +79,7 @@
       "intentId" : "d08693a8219c49586778498c4fe5f8f7b5139a2af2df3493ac1ef19b563e942e",
       "source" : "asset-payments",
       "status" : "AVAILABLE",
+      "latestAnchorHeight" : 3,
       "found" : true,
       "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/d08693a8219c49586778498c4fe5f8f7b5139a2af2df3493ac1ef19b563e942e/proof?anchored=true",
       "committed" : {
@@ -144,6 +146,7 @@
       "intentId" : "fd3aea1d9231f8b75879bf811de172aa8eb677f6e5613c06aede1be438b80c98",
       "source" : "asset-payments",
       "status" : "AVAILABLE",
+      "latestAnchorHeight" : 3,
       "found" : true,
       "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/fd3aea1d9231f8b75879bf811de172aa8eb677f6e5613c06aede1be438b80c98/proof?anchored=true",
       "committed" : {
@@ -210,6 +213,7 @@
       "intentId" : "d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4",
       "source" : "asset-payments",
       "status" : "AVAILABLE",
+      "latestAnchorHeight" : 3,
       "found" : true,
       "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4/proof?anchored=true",
       "committed" : {
@@ -276,6 +280,7 @@
       "intentId" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586",
       "source" : "asset-payments",
       "status" : "AVAILABLE",
+      "latestAnchorHeight" : 3,
       "found" : true,
       "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586/proof?anchored=true",
       "committed" : {
@@ -342,6 +347,7 @@
       "intentId" : "aee1bb8a7e47c5097b49b19f461f12deb43f37deee33a7baecdf6c52605a6ac4",
       "source" : "asset-payments",
       "status" : "AVAILABLE",
+      "latestAnchorHeight" : 3,
       "found" : true,
       "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/aee1bb8a7e47c5097b49b19f461f12deb43f37deee33a7baecdf6c52605a6ac4/proof?anchored=true",
       "committed" : {
@@ -403,6 +409,7 @@
     "intentId" : "abababababababababababababababababababababababababababababababab",
     "source" : "asset-payments",
     "status" : "NOT_INDEXED",
+    "latestAnchorHeight" : 3,
     "found" : false,
     "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/abababababababababababababababababababababababababababababababab/proof?anchored=true",
     "committed" : {

@@ -111,6 +111,8 @@ export function TrustPanel({ info }: { info: Info }) {
         {trust.dataAvailability && <Badge tone={trust.dataAvailability === 'PUBLISHED' ? 'accent' : 'amber'}
           data-testid="trust-da">data availability: {trust.dataAvailability}</Badge>}
       </div>
+      <p className="text-xs text-muted">Signing threshold at the live L1 anchor (node reported):{' '}
+        {info.trust?.anchorSigners ?? 'unknown'}</p>
       {trust.labelText && <p className="text-xs text-muted">{trust.labelText}</p>}
       {trust.meaning && <p className="text-xs text-muted" data-testid="trust-da-meaning">{trust.meaning}</p>}
       {trust.notices.length > 0 && (

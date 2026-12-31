@@ -444,6 +444,8 @@ export interface WithdrawalView {
  * in state. Every field is node data until {@code checkReceipt} verifies the proof.
  */
 export interface ReceiptView {
+  /** Node observation, independent of the proof root selected for this response. */
+  latestAnchorHeight?: number | null;
   chainId?: string;
   intentId: string;
   /** The outcome source the node used; the client checks it against this chain's own. */
@@ -466,6 +468,18 @@ export interface ReceiptView {
   withdrawals?: WithdrawalView[];
 }
 
+/** Keep the node's coverage report separate from evidence independently checked by the caller. */
+export function paymentMilestones(submitted: boolean, view?: ReceiptView, verifiedRecoveryRoot?: string,
+                                  confirmedWithdrawalTx?: string) {
+  const height = view?.found ? view.receipt?.height : undefined;
+  const anchor = view?.latestAnchorHeight;
+  const finalizedHeight = height && Number.isSafeInteger(height) && height > 0 ? height : null;
+  const anchorHeight = anchor != null && Number.isSafeInteger(anchor) && anchor >= 0 ? anchor : null;
+  const anchorGap = anchorHeight != null && finalizedHeight != null
+    ? Math.max(0, finalizedHeight - anchorHeight) : null;
+  return { submitted, finalizedHeight, anchorHeight, anchorGap, verifiedRecoveryRoot, confirmedWithdrawalTx };
+}
+
 /** app-chain/chains/{id}/anchor/commitment: the latest anchor the node observed and confirmed on L1. */
 export interface AnchorCommitment {
   chainId: string;
@@ -479,6 +493,7 @@ export interface AnchorCommitment {
 
 /** D18 (ADR-059 D8g §9, r28): the trust label and its data-availability field. */
 export interface TrustView {
+  anchorSigners?: string;
   label: string;
   dataAvailability?: {
     mode: string;
@@ -539,8 +554,19 @@ export class PaymentsApi {
   account = (accountId: string) => this.get<AccountView>(`accounts/${accountId}`);
   sessions = (accountId: string) => this.get<{ grants: GrantView[]; committed: Committed }>(
     `accounts/${accountId}/sessions`);
-  withdrawals = (accountId: string) => this.get<{ withdrawals: WithdrawalView[]; nextBefore: number | null }>(
-    `accounts/${accountId}/withdrawals?limit=20`);
+  private readonly histories = new Map<string, WithdrawalHistory>();
+
+  withdrawals = async (accountId: string) => {
+    let history = this.histories.get(accountId);
+    if (!history) {
+      history = new WithdrawalHistory();
+      if (this.histories.size >= 8) this.histories.delete(this.histories.keys().next().value!);
+      this.histories.set(accountId, history);
+    }
+    return history.refresh(before => this.get<WithdrawalPage>(
+      `accounts/${accountId}/withdrawals?limit=20` + (before ? `&before=${before}` : '')),
+      id => this.withdrawal(id));
+  };
   receipt = (intentId: string) => this.get<ReceiptView>(`receipts/${intentId}`);
   withdrawal = (claimId: string) => this.get<{ found: boolean; withdrawal?: WithdrawalView }>(`withdrawals/${claimId}`);
   depositInstructions = (vaultId: string, addressHex: string, accountId: string) =>
@@ -734,4 +760,71 @@ export async function scanForcedTransfers(read: (before: number) => Promise<Forc
     before = page.nextBefore;
   }
   return { ...page!, forcedTransfers: records, complete: !page!.nextBefore };
+}
+
+interface WithdrawalPage {
+  claimsScanned?: number;
+  withdrawals: WithdrawalView[];
+  nextBefore: number | null;
+}
+
+/** Bound backfill per poll, including empty pages. Revisit outstanding claims independently of the cursor. */
+export class WithdrawalHistory {
+  private readonly rows = new Map<string, WithdrawalView>();
+  private cursor: number | null = null;
+  private initialized = false;
+  private newest = 0;
+  private running?: Promise<WithdrawalPage & { incomplete: boolean }>;
+
+  refresh(page: (before: number | null) => Promise<WithdrawalPage>,
+          lookup: (id: string) => Promise<{ withdrawal?: WithdrawalView }>) {
+    this.running ??= this.read(page, lookup).finally(() => { this.running = undefined; });
+    return this.running;
+  }
+
+  private async read(page: (before: number | null) => Promise<WithdrawalPage>,
+                     lookup: (id: string) => Promise<{ withdrawal?: WithdrawalView }>) {
+    const seen = new Set<string>();
+    let failed = false;
+    try {
+      let before: number | null = null;
+      for (let pass = 0; pass < 16; pass++) {
+        const { withdrawals, nextBefore, claimsScanned }: WithdrawalPage = await page(before);
+        if (nextBefore != null && (!Number.isSafeInteger(nextBefore) || nextBefore <= 0
+          || (before !== null && nextBefore >= before))) throw new Error('invalid withdrawal cursor');
+        // The cursor counts global sequences. Even two empty windows can overlap.
+        const overlap = withdrawals.some(row => this.rows.has(row.claimId))
+          || (this.newest > 0 && nextBefore !== null && nextBefore <= this.newest);
+        if (before === null && claimsScanned != null && Number.isSafeInteger(claimsScanned) && claimsScanned >= 0) {
+          this.newest = (nextBefore ?? 0) + claimsScanned;
+        }
+        for (const row of withdrawals) {
+          this.rows.set(row.claimId, row);
+          seen.add(row.claimId);
+        }
+        if (before === null && nextBefore != null && this.initialized && overlap) {
+          before = this.cursor;
+        } else {
+          this.cursor = before = nextBefore ?? null;
+        }
+        this.initialized = true;
+        if (before === null) break;
+      }
+    } catch (error) {
+      if (!this.initialized) throw error;
+      failed = true;
+    }
+    for (const [id, row] of this.rows) {
+      if (seen.has(id) || ['PAID', 'PAID_MISMATCH'].includes(row.lifecycle)) continue;
+      try {
+        const { withdrawal } = await lookup(id);
+        if (withdrawal?.claimId === id) this.rows.set(id, { ...withdrawal, sequence: row.sequence });
+        else failed = true;
+      } catch {
+        failed = true;
+      }
+    }
+    return { withdrawals: [...this.rows.values()].sort((a, b) => (b.sequence ?? b.reservedHeight)
+      - (a.sequence ?? a.reservedHeight)), nextBefore: this.cursor, incomplete: failed || this.cursor !== null };
+  }
 }

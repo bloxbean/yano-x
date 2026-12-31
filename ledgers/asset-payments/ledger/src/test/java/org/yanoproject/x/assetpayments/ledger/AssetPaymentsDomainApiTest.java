@@ -932,6 +932,10 @@ class AssetPaymentsDomainApiTest {
                     assertThat(vault.path("depositsEnabled").asBoolean()).isFalse());
             assertThat(build(adaDeposit(alice.address(), utxos), 409).path("error").asText())
                     .isEqualTo("REFERENCE_SCRIPTS_NOT_VERIFIED");
+            for (JsonNode refusal : List.of(instructions(alice.address(), 409), assetInstructions("lovelace", 409))) {
+                assertThat(refusal.path("error").asText()).isEqualTo("REFERENCE_SCRIPTS_NOT_VERIFIED");
+                assertThat(refusal.has("datumHex") || refusal.has("vaultAddress")).isFalse();
+            }
             JsonNode none = call(AssetPaymentsDomainApi.DEPLOYMENT, DomainHttpMethod.GET, "deployment", Map.of(),
                     Map.of(), null, 404);
             assertThat(none.path("error").asText()).isEqualTo("NO_DEPLOYMENT_MANIFEST");
@@ -940,6 +944,23 @@ class AssetPaymentsDomainApiTest {
         assertThat(get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("gateway").path("depositsOffered")
                 .asBoolean()).isTrue();
         build(adaDeposit(alice.address(), utxos), 200);
+        instructions(alice.address(), 200);
+        assetInstructions("lovelace", 200);
+    }
+
+    @Test
+    void exitOverridesAReadyDedicatedVaultWithoutChangingLocalVerification() throws Exception {
+        ledger.block(T0, register(alice));
+        ledger.writer().put(AssetPaymentsContract.exitModeKey(), new PaymentsRecords.ExitModeV1(
+                Hash32.of(filled(32, 1)), Hash32.of(filled(32, 2)), 1, T0, 1).encode());
+        JsonNode info = get(AssetPaymentsDomainApi.INFO, "info", Map.of());
+        assertThat(info.path("gateway").path("depositsOffered").asBoolean()).isTrue();
+        assertThat(vault(info, ADA_VAULT).path("ready").asBoolean()).isTrue();
+        assertThat(vault(info, ADA_VAULT).path("depositsEnabled").asBoolean(true)).isFalse();
+        assertThat(vault(info, ADA_VAULT).path("transfersEnabled").asBoolean(true)).isFalse();
+        assertThat(instructions(alice.address(), 409).path("error").asText()).isEqualTo("EXIT_MODE");
+        assertThat(assetInstructions("lovelace", 409).path("error").asText()).isEqualTo("EXIT_MODE");
+        assertThat(build(adaDeposit(alice.address(), List.of()), 409).path("error").asText()).isEqualTo("EXIT_MODE");
     }
 
     /**
@@ -1272,6 +1293,9 @@ class AssetPaymentsDomainApiTest {
         assertThat(info.path("exitMode").path("frozen").asBoolean()).isTrue();
         assertThat(info.path("exitMode").path("height").asLong()).isEqualTo(ledger.height);
         assertThat(texts(vault(info, OpenVaultFixture.TOKE_LANE).path("creditBlockedBy"))).contains("EXIT_MODE");
+        JsonNode lane = vault(info, OpenVaultFixture.TOKE_LANE);
+        assertThat(lane.path("depositsEnabled").asBoolean(true)).isFalse();
+        assertThat(lane.path("transfersEnabled").asBoolean(true)).isFalse();
     }
 
     @Test
@@ -1749,6 +1773,7 @@ class AssetPaymentsDomainApiTest {
                 filled(32, 0x3c), filled(32, 0x12), "ab".repeat(32), 4_242);
         JsonNode anchored = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id", first.hex()));
         assertThat(anchored.path("root").path("kind").asText()).isEqualTo("anchored");
+        assertThat(anchored.path("latestAnchorHeight").asLong()).isEqualTo(1);
         assertThat(anchored.path("root").path("anchor").path("anchoredHeight").asLong()).isEqualTo(1);
         assertThat(anchored.path("root").path("anchor").path("transactionHash").asText()).isEqualTo("ab".repeat(32));
         assertThat(anchored.path("proof").path("stateHeight").asLong()).isEqualTo(1);

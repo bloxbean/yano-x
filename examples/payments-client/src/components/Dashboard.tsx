@@ -182,7 +182,9 @@ function AccountHero({ info, onAction }: { info: Info; onAction: (sheet: Sheet) 
           <Stat label="Ledger height" value={view.data?.committed.height ?? info.committed.height} live />
           <Stat label="Assets" value={info.vaults.length} />
           <Stat label="Sessions" value={registered ? sessions.data?.grants.length ?? '…' : '—'} />
-          <Stat label="Withdrawals pending" value={registered ? pending ?? '…' : '—'} />
+          <Stat label="Withdrawals pending" value={registered
+            ? withdrawals.data?.incomplete || withdrawals.isError ? `${pending ?? 0}+ (incomplete)` : pending ?? '…'
+            : '—'} />
         </div>
       </div>
       <div className="relative mt-6 flex flex-wrap items-center gap-2 border-t border-line/70 pt-5">

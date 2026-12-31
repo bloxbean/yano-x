@@ -3,7 +3,9 @@ package org.yanoproject.x.appchain.cli;
 import org.yanoproject.x.appchain.formats.SealedApp;
 
 import com.bloxbean.cardano.client.common.model.Network;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.yanoproject.x.appchain.formats.Draft;
 import org.yanoproject.x.appchain.formats.Ed25519;
@@ -24,6 +26,7 @@ import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -42,6 +45,7 @@ final class GatewayCommand {
             + " | deploy [<app>] [--chain <id>] [--l1 <url>] [--output <dir>] [--anchor-bootstrap <tx>] [--yes]"
             + " | verify <app>.<chain>.gateway.json [--l1 <url>] [--timeout <seconds>]"
             + " | role owner|relayer [<app>] [--chain <id>] [--l1 <url>]"
+            + " | role relinquish|takeover [<app>] --handover <file> [--chain <id>] [--l1 <url>]"
             + " | manifest [<app>] [--chain <id>] [--output <dir>]  [--node-dir <dir>]";
     static final String DEPLOYER_KEY = "gateway.key";
     static final String ANCHOR_KEY = "anchor.key";
@@ -75,7 +79,8 @@ final class GatewayCommand {
     int run(String[] arguments) throws IOException {
         if (arguments.length == 0) throw CliException.usage(USAGE);
         String[] rest = java.util.Arrays.copyOfRange(arguments, 1, arguments.length);
-        Args args = new Args(rest, Set.of("chain", "node-dir", "l1", "output", "timeout", "anchor-bootstrap"), Set.of("yes"));
+        Args args = new Args(rest, Set.of("chain", "node-dir", "l1", "output", "timeout",
+                "anchor-bootstrap", "handover"), Set.of("yes"));
         NodeDir node = new NodeDir(args.path("node-dir", NodeDir.defaultDir()));
         return switch (arguments[0]) {
             case "prepare" -> prepare(node, args);
@@ -352,10 +357,39 @@ final class GatewayCommand {
      */
     private int role(NodeDir node, Args args) throws IOException {
         args.maxPositionals(2, USAGE);
-        GatewayNode.Role role = GatewayNode.Role.of(args.positional(0));
+        boolean release = "relinquish".equals(args.positional(0));
+        boolean takeover = "takeover".equals(args.positional(0));
+        GatewayNode.Role role = release || takeover ? GatewayNode.Role.OWNER : GatewayNode.Role.of(args.positional(0));
+        if ((release || takeover) != (args.value("handover") != null)) throw CliException.usage(USAGE);
         SealedApp app = args.positional(1) == null ? node.onlyApp() : node.app(args.positional(1));
         SealedApp.Genesis genesis = app.genesis();
         SealedApp.ChainGenesis chain = plannedChain(genesis, args.value("chain"));
+        if (release || takeover) {
+            Path file = Path.of(args.value("handover"));
+            if (release) {
+                if (Processes.running(node)) throw CliException.failure("Stop this node before relinquishing");
+                if (Files.exists(file)) throw CliException.failure("Use a new handover file");
+                var wallet = Wallets.wallet(NodeDir.read(node.path("secrets", FEE_KEY)).strip(),
+                        network(genesis.network(), magic(genesis.network())));
+                Path ttl = GatewayNode.pendingTtlFile(node.path("data", "settlement-pending-ttl"),
+                        chain.id(), wallet.address());
+                long tip = l1(genesis.network(), args.value("l1")).tip().slot();
+                var record = GatewayNode.handover(genesis.network(), genesis.name(), chain.id(), chain.genesisId(),
+                        ttl, System.currentTimeMillis(), tip, GatewayNode.slotClock(node, genesis.network()));
+                GatewayNode.relinquish(node, genesis.name(), chain.id());
+                NodeConfig.write(node, node.joined());
+                Files.writeString(file, new ObjectMapper().writeValueAsString(record),
+                        StandardOpenOption.CREATE_NEW);
+                terminal.ok("Owner role removed. Give the next operator " + file + " over a trusted channel");
+                return 0;
+            }
+            GatewayNode.Handover record = new ObjectMapper().readerFor(GatewayNode.Handover.class)
+                    .with(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
+                    .with(DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES)
+                    .readValue(file.toFile());
+            record.check(genesis.network(), genesis.name(), chain.id(), chain.genesisId(),
+                    l1(genesis.network(), args.value("l1")).tip().slot(), System.currentTimeMillis());
+        }
         List<String> missing = org.yanoproject.x.assets.contracts.ExitManifestV1.missing(
                 GatewayNode.executorSettings(node, genesis.network(), genesis.name(), chain));
         if (!missing.isEmpty()) {

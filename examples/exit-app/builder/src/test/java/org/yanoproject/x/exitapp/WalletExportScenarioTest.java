@@ -307,6 +307,17 @@ class WalletExportScenarioTest {
         for (byte[] key : keys) proofs.set(Codec.hex(key), TestChain.envelope(o, key, HEIGHT));
         file.putObject("claims").put(s.claim().claimId().hex(), Codec.unit(LANE_A));
         file.putObject("requests");
+        String export = System.getenv("YANO_WALLET_SCENARIO_EXPORT");
+        if (export != null) {
+            file = (ObjectNode) JSON.readTree(Path.of(export).toFile());
+            assertThat(file.path("complete").asBoolean()).isTrue();
+            assertThat(file.path("requests").path(s.requestId().hex()).asText()).isEqualTo("ABSENT");
+            String forced = Codec.hex(Codec.concat(ProofKeyLayout.standalone().forcedKeyPrefix(),
+                    s.requestId().bytes()));
+            assertThat(file.path("proofs").path(forced).path("presence").asText()).isEqualTo("ABSENT");
+            assertThat(file.path("proofs").path(forced)).isEqualTo(
+                    JSON.readTree(JSON.writeValueAsBytes(TestChain.envelope(o, Codec.HEX.parseHex(forced), HEIGHT))));
+        }
         Snapshot snapshot = Snapshot.parse(file);
         o.enterExitMode();
         ExitPlanner planner = TestChain.planner(TestChain.deployment(TestChain.openManifest(o, STAND_IN_INBOX),

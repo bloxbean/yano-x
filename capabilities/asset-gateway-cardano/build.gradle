@@ -180,3 +180,12 @@ publishing {
         }
     }
 }
+
+tasks.register('claimHistoryBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Compare full and incremental claim reads and shard roots through one million claims'
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'org.yanoproject.x.assets.cardano.gateway.ClaimHistoryBenchmark'
+    maxHeapSize = '5g'
+}

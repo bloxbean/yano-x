@@ -34,6 +34,7 @@ public final class ExitManifestV1 {
     /** The name under which a node's settlement executor publishes {@link #inputs} to the chain's domain routes. */
     public static final String INPUTS_DOCUMENT = "asset-gateway/manifest-inputs";
     /** The name under which it publishes this node's settlement roles ({@link #roles}). */
+    public static final String SIGNERS_DOCUMENT = "asset-gateway/anchor-signers";
     public static final String ROLES_DOCUMENT = "asset-gateway/roles";
     /** The settings the manifest reads: every key under these prefixes, and the exact keys below. None is secret. */
     static final List<String> INPUT_PREFIXES = List.of("domain.", "slot.", "anchor.", "exit-mode.", "forced-inbox.",

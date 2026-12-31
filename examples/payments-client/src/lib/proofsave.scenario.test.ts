@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { WALLET_SCENARIO as W } from '../test/walletScenario';
 import type { AccountView, Info } from './api';
 import { dedicatedDepositKey, keyHex, LocalKeys, openDepositKey } from './keys';
-import { buildSavedProofs, MAX_CLAIMS_SCANNED, MAX_SAVED_PROOFS, newClaimCache, supersedes, type ProofEnvelope,
+import { buildSavedProofs, MAX_CLAIMS_SCANNED, MAX_SAVED_PROOFS, claimWindow, supersedes, type ProofEnvelope,
   type SaveSources, type SavedProofs } from './proofsave';
 
 const S = W.scenario;
@@ -79,6 +79,10 @@ describe('wallet export of the exit app\'s scenario (E6, E7, E8, P5-1)', () => {
   it('saves every key FrozenSnapshotPlan names, the domain status and the forced request, complete', async () => {
     const saved = (await buildSavedProofs(info, holder, sources(), { inbox: S.forcedInbox }))!;
     expect(saved.complete).toBe(true);
+    if (process.env.YANO_WALLET_SCENARIO_EXPORT) {
+      const { writeFileSync } = await import('node:fs');
+      writeFileSync(process.env.YANO_WALLET_SCENARIO_EXPORT, JSON.stringify(saved), { flag: 'wx' });
+    }
     for (const key of S.expectedKeys) expect(Object.keys(saved.proofs), key).toContain(key);
     // Another depositor's credited lane output, which the BalanceExit needs accepted first.
     const [otherTx, otherIndex] = S.outpoints.otherCredited.split('#');
@@ -91,7 +95,7 @@ describe('wallet export of the exit app\'s scenario (E6, E7, E8, P5-1)', () => {
       stateRoot: S.anchor.stateRoot });
   });
 
-  it('keeps the exit leaf of a listed zero balance, but saves no other user\'s deposit there', async () => {
+  it('uses anchored amounts even when live balances have dropped to zero', async () => {
     const saved = (await buildSavedProofs(info, holder, sources(), { inbox: S.forcedInbox }))!;
     const laneB = S.vaults[1].vaultId;
     expect(Object.keys(saved.proofs)).toContain(keyHex(LocalKeys.exitLeaf(laneB, S.holder.accountId)));
@@ -100,7 +104,7 @@ describe('wallet export of the exit app\'s scenario (E6, E7, E8, P5-1)', () => {
     const bare = (await buildSavedProofs(info, holder, sources({ account: async () => notHeld }),
       { inbox: S.forcedInbox }))!;
     const [otherTx, otherIndex] = S.outpoints.otherCredited.split('#');
-    expect(Object.keys(bare.proofs)).not.toContain(openDepositKey(S.domainId, [S.vaults[0].asset.unit], otherTx,
+    expect(Object.keys(bare.proofs)).toContain(openDepositKey(S.domainId, [S.vaults[0].asset.unit], otherTx,
       Number(otherIndex)).keyHex);
   });
 
@@ -196,25 +200,45 @@ describe('wallet export of the exit app\'s scenario (E6, E7, E8, P5-1)', () => {
     expect(Object.keys(saved.proofs)).not.toContain('00'.repeat(20));
   });
 
-  it('scans the newest 256 claims, and reuses verified claim-index facts across anchors', async () => {
-    expect(MAX_CLAIMS_SCANNED).toBe(256);
-    const cache = newClaimCache();
-    await buildSavedProofs(info, holder, sources(), { inbox: S.forcedInbox, claimCache: cache });
-    expect(cache.index.size).toBe(1);
-    const asked: string[] = [];
-    const saved = (await buildSavedProofs(info, holder, sources({}, asked), { inbox: S.forcedInbox,
-      claimCache: cache }))!;
-    expect(asked).not.toContain(keyHex(LocalKeys.claimIndex(0)));
-    expect(saved.claims).toEqual(Object.fromEntries(Object.entries(S.reservedClaims).map(([id, c]) => [id, c.unit])));
-    // A claim known not to pay the holder (or final) is not read again.
-    const settled = newClaimCache();
-    settled.index.set('0', Object.keys(S.reservedClaims)[0]);
-    settled.settled.add(Object.keys(S.reservedClaims)[0]);
-    const skipped: string[] = [];
-    const none = (await buildSavedProofs(info, holder, sources({}, skipped), { inbox: S.forcedInbox,
-      claimCache: settled }))!;
-    expect(none.claims).toEqual({});
-    expect(skipped).not.toContain(keyHex(LocalKeys.claimLeaf(Object.keys(S.reservedClaims)[0])));
+  it('keeps a truncated scan partial on reload, then resumes without losing the reserved claim', async () => {
+    const options = { inbox: S.forcedInbox, maxClaims: 0 };
+    const first = await buildSavedProofs(info, holder, sources(), options);
+    const second = await buildSavedProofs(info, holder, sources(), { ...options,
+      previous: JSON.parse(JSON.stringify(first)) });
+    expect(second?.complete).toBe(false);
+    const saved = await buildSavedProofs(info, holder, sources(), { ...options, previous: second, maxClaims: 1 });
+    expect(saved?.complete).toBe(true);
+    expect(Object.keys(saved!.claims)).toEqual(Object.keys(S.reservedClaims));
+    const changed = await buildSavedProofs(info, { ...holder, keyHashes: ['00'.repeat(28)] }, sources(),
+      { ...options, previous: saved });
+    expect(changed?.complete).toBe(false);
+  });
+
+  it('covers the oldest of 257 claims across pages and accounts for appended claims', () => {
+    expect(claimWindow(257n, BigInt(MAX_CLAIMS_SCANNED))).toMatchObject({ low: 1n, high: 257n });
+    expect(claimWindow(258n, 256n, { owner: '', start: '1', end: '257', total: '257' }).ranges)
+      .toEqual([[257n, 258n], [0n, 1n]]);
+  });
+
+  it('rechecks outstanding claims on a later anchor only with continuity', async () => {
+    const first = (await buildSavedProofs(info, holder, sources(), { inbox: S.forcedInbox }))!;
+    const previous = { ...first, height: first.height - 1 };
+    for (const matches of [true, false]) {
+      const asked: string[] = [];
+      const next = await buildSavedProofs(info, holder, sources({ rootAt: async () =>
+        matches ? first.stateRoot : 'ff'.repeat(32) }, asked), { inbox: S.forcedInbox, previous });
+      expect(asked.includes(keyHex(LocalKeys.claimIndex(0)))).toBe(!matches);
+      expect(asked).toContain(keyHex(LocalKeys.claimStatus(Object.keys(first.claims)[0])));
+      expect(next?.claims).toEqual(first.claims);
+    }
+  });
+
+  it('reports an incomplete forced inbox independently of vault listings', async () => {
+    const saved = await buildSavedProofs(info, holder, sources({ outputsAt: async address =>
+      address === S.forcedInbox.address ? { outputs: [], complete: false }
+        : { outputs: S.outputs[address] ?? [], complete: true } }), { inbox: S.forcedInbox });
+    expect(saved?.complete).toBe(false);
+    expect(saved?.notes.join(' ')).toContain('forced inbox');
   });
 
   it('notes that forced requests are not saved without the inbox', async () => {

@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * The concurrency contract of ADR-059 D9 ("What the owner builds", concurrency), shared by every L1 assembly of one
@@ -276,11 +277,16 @@ final class OwnerAssembly {
      * liveness only.
      */
     LinkedHashSet<Hash32> inserts(Hash32 vaultId, int shard, Collection<Hash32> paid, NodeL1View l1) {
+        return inserts(vaultId, shard, new HashSet<>(paid)::contains, l1);
+    }
+
+    LinkedHashSet<Hash32> inserts(Hash32 vaultId, int shard, Predicate<Hash32> accounted,
+                                   NodeL1View l1) {
         synchronized (lock) {
-            Set<Hash32> accounted = new HashSet<>(paid);
             OptionalLong tip = l1.appliedTipSlot();
             inserting.values().removeIf(pending -> vaultId.equals(pending.vaultId()) && pending.shard() == shard
-                    && (accounted.containsAll(pending.inserts()) || (pastTtl(pending, tip) && absent(pending, l1))));
+                    && (pending.inserts().stream().allMatch(accounted)
+                    || (pastTtl(pending, tip) && absent(pending, l1))));
             LinkedHashSet<Hash32> ids = new LinkedHashSet<>();
             for (Pending pending : inserting.values()) {
                 if (vaultId.equals(pending.vaultId()) && pending.shard() == shard) ids.addAll(pending.inserts());

@@ -62,11 +62,13 @@ export function receiptQuery(api: PaymentsApi, item: IntentActivity, source: str
     queryKey: ['receipt', api.chainId, item.intentId, source],
     // W63: only this intent's own receipt (its intent id, and action when found), verified here (ADR-059 D14), counts.
     queryFn: () => readReceipt(api, item.intentId, item.action, source),
-    // Polls until the receipt is found, or its absence is read after expiry and grace (A29); a failed read keeps
-    // polling.
-    refetchInterval: (query: { state: { data?: ReceiptRead; status: string; dataUpdatedAt: number } }) =>
-      query.state.status !== 'error' && (query.state.data?.found
-        || (query.state.data && query.state.dataUpdatedAt > item.notAfterMs + EXPIRY_GRACE_MS)) ? false : 2_000,
+    // A committed proof can later be served under a covering anchor.
+    refetchInterval: (query: { state: { data?: ReceiptRead; status: string; dataUpdatedAt: number } }) => {
+      const { data, status, dataUpdatedAt } = query.state;
+      if (status === 'error') return 2_000;
+      if (data?.found) return data.root?.kind === 'committed' ? 15_000 : false;
+      return data && dataUpdatedAt > item.notAfterMs + EXPIRY_GRACE_MS ? false : 2_000;
+    },
     refetchIntervalInBackground: true,
     retry: 2,
   } as const;

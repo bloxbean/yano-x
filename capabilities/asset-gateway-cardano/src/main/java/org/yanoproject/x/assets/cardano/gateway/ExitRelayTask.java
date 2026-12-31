@@ -18,7 +18,6 @@ import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -114,9 +113,9 @@ final class ExitRelayTask {
                 return lastOutcome = OwnerAssembly.WARMING_UP;
             }
             List<String> outcomes = new ArrayList<>();
-            AtomicReference<Optional<CommittedClaims.Index>> index = new AtomicReference<>();
-            Supplier<Optional<CommittedClaims.Index>> claims = () -> {
-                if (index.get() == null) index.set(node.committed().index());
+            AtomicReference<Optional<AssemblyClaims>> index = new AtomicReference<>();
+            Supplier<Optional<AssemblyClaims>> claims = () -> {
+                if (index.get() == null) index.set(node.committed().refresh());
                 return index.get();
             };
             // ADR-065 D12: the dedicated vaults, then each listed lane of the open vault.
@@ -135,7 +134,7 @@ final class ExitRelayTask {
         });
     }
 
-    private String relay(VaultPins pins, Supplier<Optional<CommittedClaims.Index>> claims) throws Exception {
+    private String relay(VaultPins pins, Supplier<Optional<AssemblyClaims>> claims) throws Exception {
         // ADR-061: a CIP-113 vault's proof Exit is assembled by the SDK and third-party builders; this release's
         // relayer does not build it, in either mode.
         if (pins.cip113()) return "nothing to relay: a CIP-113 proof Exit is not relayed by this release";
@@ -152,7 +151,7 @@ final class ExitRelayTask {
     }
 
     /** {@code NORMAL}: {@code EXIT_ELIGIBLE} claims under the referenced live anchor. */
-    private String relayAnchored(VaultPins pins, Supplier<Optional<CommittedClaims.Index>> claims,
+    private String relayAnchored(VaultPins pins, Supplier<Optional<AssemblyClaims>> claims,
                                  ResolvedOutput exitMode) throws Exception {
         Optional<NodeL1View.Anchored> anchor = node.l1().anchor(pins);
         if (anchor.isEmpty()) return "no live anchor";
@@ -161,7 +160,7 @@ final class ExitRelayTask {
         Optional<DomainStatusV1> anchoredStatus = proofs.get().inclusion(pins.domainStatusKey())
                 .flatMap(proof -> decodeStatus(proof.value()));
         if (anchoredStatus.isEmpty()) return "no status proof at the anchored height";
-        Optional<CommittedClaims.Index> index = claims.get();
+        Optional<AssemblyClaims> index = claims.get();
         if (index.isEmpty()) return "committed claims unavailable";
         List<ExitRelayer.Candidate> reserved = index.get().reserved(pins.vaultId());
         if (reserved.isEmpty()) return "no reserved claims";
@@ -180,7 +179,7 @@ final class ExitRelayTask {
      * {@code EXIT} (D8g §4, M4a): the user withdrawals {@code RESERVED} in the frozen root, proved at exactly the
      * frozen height and root, with no delay, no status check and no live anchor: the exit-mode thread is the reference.
      */
-    private String relayFrozen(VaultPins pins, Supplier<Optional<CommittedClaims.Index>> claims,
+    private String relayFrozen(VaultPins pins, Supplier<Optional<AssemblyClaims>> claims,
                                ResolvedOutput exitMode, UserExits.Mode mode) throws Exception {
         // No exit-mode rule reads the clock. The window starts at the applied L1 tip, which the next block's slot is
         // past (the wall clock usually runs ahead of the last block, and a later lower bound would not be valid yet),
@@ -195,7 +194,7 @@ final class ExitRelayTask {
             return "no proof at the frozen height " + mode.frozenHeight() + ": this node does not serve the frozen"
                     + " root (pruned before exit mode was recorded, or not yet applied)";
         }
-        Optional<CommittedClaims.Index> index = claims.get();
+        Optional<AssemblyClaims> index = claims.get();
         if (index.isEmpty()) return "committed claims unavailable";
         List<ExitRelayer.Candidate> reserved = index.get().reserved(pins.vaultId());
         if (reserved.isEmpty()) return "no reserved claims";
@@ -224,7 +223,7 @@ final class ExitRelayTask {
                           Map<Integer, ShardMirror> mirrors, Set<Integer> stopped, Set<Integer> waiting) {
     }
 
-    private Shards shards(VaultPins pins, List<ExitRelayer.Candidate> reserved, CommittedClaims.Index index) {
+    private Shards shards(VaultPins pins, List<ExitRelayer.Candidate> reserved, AssemblyClaims index) {
         Set<ResolvedOutput.Outpoint> held = new HashSet<>(assembly.held(node.l1()));
         Map<Integer, ResolvedOutput> shardInputs = new HashMap<>();
         Map<Integer, ShardMirror> mirrors = new HashMap<>();
@@ -360,20 +359,14 @@ final class ExitRelayTask {
      * confirmed only; empty when neither matches the live shard root.
      */
     private Optional<ShardMirror> mirror(VaultPins pins, int shard, ResolvedOutput shardInput,
-                                         CommittedClaims.Index index) {
+                                         AssemblyClaims index) {
         Optional<Hash32> liveRoot = shardInput.inlineDatum().flatMap(GatewayDatums::shardDatum)
                 .filter(datum -> datum.shardIndex() == shard).map(GatewayDatums.ShardDatum::nullifierRoot);
         if (liveRoot.isEmpty()) return Optional.empty();
         // ADR-065 D12: an open-vault shard's mirror is the union of every lane's paid ids.
         Optional<Set<Hash32>> set = OpenVaultLanes.shardSet(pins, node.committed());
         if (set.isEmpty()) return Optional.empty();
-        List<Hash32> paid = index.paid(set.get(), shard);
-        LinkedHashSet<Hash32> withOwn = new LinkedHashSet<>(paid);
-        withOwn.addAll(assembly.inserts(pins.shardSetId(), shard, paid, node.l1()));
-        ShardMirror optimistic = ShardMirror.of(shard, withOwn);
-        if (optimistic.matches(liveRoot.get())) return Optional.of(optimistic);
-        ShardMirror confirmed = ShardMirror.of(shard, paid);
-        return confirmed.matches(liveRoot.get()) ? Optional.of(confirmed) : Optional.empty();
+        return index.mirror(pins.shardSetId(), set.get(), shard, liveRoot.get(), assembly, node.l1());
     }
 
     private static Optional<DomainStatusV1> decodeStatus(byte[] value) {

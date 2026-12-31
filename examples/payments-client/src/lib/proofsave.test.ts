@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { RECEIPT_VECTORS as V } from '../test/receiptVectors';
 import { encode } from './cbor';
 import { fromHex, toHex } from './hex';
-import { claimReserved, decodeClaimLeaf, depositShaped, envelopeMismatch, holds, loadSavedProofs, MAX_SAVED_BYTES,
+import { claimReserved, decodeClaimLeaf, depositShaped, envelopeMismatch, loadSavedProofs, MAX_SAVED_BYTES,
   namesKey, paysKey, storeSavedProofs, supersedes, type ProofEnvelope, type SavedProofs } from './proofsave';
 
 const present = V.mpf.cases.filter((c) => c.valid && c.valueHex !== null);
@@ -35,14 +35,6 @@ describe('exit proof saving: the pure rules', () => {
     expect(depositShaped('zz')).toBe(false);
     expect(namesKey(`d8799f581c${HOLDER}ff`, [HOLDER])).toBe(true);
     expect(namesKey(`d8799f581c${'cd'.repeat(28)}ff`, [HOLDER])).toBe(false);
-  });
-
-  it('treats a vault as held only while one of its amounts is non-zero (P5-1)', () => {
-    expect(holds({ available: '0', minAdaCredit: '0', reserved: '0', reservedMinAda: '0' })).toBe(false);
-    for (const field of ['available', 'minAdaCredit', 'reserved', 'reservedMinAda']) {
-      expect(holds({ available: '0', minAdaCredit: '0', reserved: '0', reservedMinAda: '0', [field]: '1' }), field)
-        .toBe(true);
-    }
   });
 
   it('matches claims to the holder\'s key as UserExits.paysKey does, and reads their status', () => {
@@ -77,6 +69,16 @@ describe('exit proof saving: the pure rules', () => {
 describe('exit proof saving: which set is kept (E9, E10, P5-7)', () => {
   const A = 'aa'.repeat(32);
   const B = 'bb'.repeat(32);
+
+  it('persists progress even when a page contains only unrelated claims', () => {
+    const page = { ...saved(12, A, false), scan: { owner: 'a', start: '300', end: '556', total: '556' } };
+    expect(storeSavedProofs(saved(11, B, true), 'a')).toBe(true);
+    expect(storeSavedProofs(page, 'a')).toBe(true);
+    expect(storeSavedProofs({ ...page, scan: { ...page.scan, start: '44' } }, 'a')).toBe(true);
+    expect(storeSavedProofs(page, 'a')).toBe(false);
+    expect(loadSavedProofs('c', 'a').partial?.scan?.start).toBe('44');
+    expect(loadSavedProofs('c', 'a').complete?.height).toBe(11);
+  });
 
   it('compares height and root, and never replaces a frozen set', () => {
     expect(supersedes(saved(10, A, true), null)).toBe(true);
