@@ -190,21 +190,43 @@ const intentTtlMs = (info: Info): number =>
 const ingressTopic = (topic: unknown): string =>
   (typeof topic === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(topic) ? topic : INTENT_TOPIC);
 
+interface Checkout {
+  checkout?: string;
+  expires?: number;
+}
+
 /**
  * Encodes the intent locally, cross-checks the bytes with the node's encoder, gets the user's approval, signs, has
  * the domain API pre-check the signed message, and submits it through the host's SUBMIT route.
  */
 export async function runIntent(ctx: FlowContext, action: Action, bodyJson: Record<string, unknown>, fields: Field[],
-                                session?: StoredSession): Promise<Submitted> {
+                                session?: StoredSession, order?: Checkout): Promise<Submitted> {
+  if (!order?.checkout) return signAndSubmit(ctx, action, bodyJson, fields, session);
+  if (action !== 'TRANSFER' || !/^[a-f0-9]{32}$/.test(order.checkout)) throw new Error('invalid checkout');
+  const key = ['yx-checkout', ctx.info.intentDomain.genesisId, ctx.account.accountId, order.checkout].join('/');
+  if (!navigator.locks) throw new Error('checkout needs a secure browser with Web Locks');
+  return navigator.locks.request(key, () => signAndSubmit(ctx, action, bodyJson, fields, session, key, order));
+}
+
+async function signAndSubmit(ctx: FlowContext, action: Action, bodyJson: Record<string, unknown>, fields: Field[],
+                             session?: StoredSession, key?: string, order?: Checkout): Promise<Submitted> {
   const { api, info, wallet, account } = ctx;
   if (!ownsAccount(ctx.view, ctx.credential)) throw new Error('this wallet does not own the account');
   const body = bodyFromJson(action, bodyJson);
-  const notAfterMs = Date.now() + intentTtlMs(info);
-  const nonce = toHex(randomBytes(16));
+  // Persist no signature or key. A lost submit response can be retried by signing the *same* envelope.
+  const prior: { id: string; expires?: number; notAfterMs: number; sent?: boolean } | null =
+    key ? JSON.parse(localStorage.getItem(key) ?? 'null') : null;
+  const notAfterMs = prior?.notAfterMs ?? Math.min(order?.expires ?? Infinity, Date.now() + intentTtlMs(info));
+  const nonce = order?.checkout ?? toHex(randomBytes(16));
   const authorizer: Authorizer = session ? { kind: 'SESSION', grantId: session.grantId } : { kind: 'OWNER' };
   const envelope = encodeEnvelope({ domain: info.intentDomain, action, accountId: account.accountId, authorizer,
     nonce, notAfterMs, body });
   const id = intentId(envelope);
+  if (prior && (prior.id !== id || prior.expires !== order?.expires)) throw new Error('checkout reference conflict');
+  if (prior && (prior.sent || (await api.receipt(id)).found)) {
+    return { intentId: id, action, title: actionTitle(action), fields, notAfterMs };
+  }
+  if (key && notAfterMs <= Date.now()) throw new Error('checkout expired, check the original receipt before paying');
   const remote = await api.encodeIntent({ action, accountId: account.accountId, authorizer, nonce, notAfterMs,
     body: bodyJson });
   if (remote.envelopeHex !== toHex(envelope) || remote.intentId !== id) {
@@ -227,7 +249,10 @@ export async function runIntent(ctx: FlowContext, action: Action, bodyJson: Reco
   if (prepared.bodyHex !== toHex(wrapped) || prepared.intentId !== id) {
     throw new Error('the prepared message differs from the signed intent; refusing to submit');
   }
+  const saved = { id, notAfterMs, expires: order?.expires };
+  if (key) localStorage.setItem(key, JSON.stringify(saved));
   await api.submit(ingressTopic(prepared.topic), prepared.bodyHex);
+  if (key) localStorage.setItem(key, JSON.stringify({ ...saved, sent: true }));
   return { intentId: id, action, title: actionTitle(action), fields, notAfterMs };
 }
 
@@ -262,14 +287,14 @@ export async function transfer(ctx: FlowContext, input: TransferInput): Promise<
 
 /** A transfer of an exact base-unit amount (a payment request) to a recipient as typed or linked. */
 export async function transferBase(ctx: FlowContext, vaultId: string, toText: string, amount: bigint,
-                                   extra: Field[] = []): Promise<Submitted> {
+                                   extra: Field[] = [], order?: Checkout): Promise<Submitted> {
   const vault = vaultById(ctx.info, vaultId);
   refuseStatus(vault, 'transfer');
   const to = await checkedRecipient(ctx, toText);
   await checkControls(ctx, vault.vaultId, to.accountId);
   return runIntent(ctx, 'TRANSFER', { asset: { policyId: vault.asset.policyId, assetName: vault.asset.assetName },
     toAccount: to.accountId, amount: amount.toString() },
-  [...transferFields(vault, amount, to, networkOf(ctx.info)), ...extra]);
+  [...transferFields(vault, amount, to, networkOf(ctx.info)), ...extra], undefined, order);
 }
 
 export interface SessionInput {
@@ -320,7 +345,7 @@ export async function authorizeSession(ctx: FlowContext, input: SessionInput): P
 
 /** A transfer signed by the browser's session key: no wallet prompt and no review (the grant bounds it). */
 export async function sessionPay(ctx: FlowContext, session: StoredSession, vaultId: string, toText: string,
-                                 amountText: string): Promise<Submitted> {
+                                 amountText: string, order?: Checkout): Promise<Submitted> {
   const vault = vaultById(ctx.info, vaultId);
   const amount = toBaseUnits(amountText, vault.decimals);
   refuseStatus(vault, 'transfer');
@@ -330,7 +355,7 @@ export async function sessionPay(ctx: FlowContext, session: StoredSession, vault
     toAccount: to.accountId, amount: amount.toString() }, [['Send', `${formatUnits(amount, vault.decimals)} ${vaultLabel(vault)}`],
     ['Amount (base units)', amount.toString()], ['To account', accountIdBech32(to.accountId, networkOf(ctx.info))],
     ['To account (hex)', to.accountId], ['Signed by', `session ${short(session.grantId)}`]],
-  session);
+  session, order);
 }
 
 export async function revokeSession(ctx: FlowContext, grantId: string): Promise<Submitted> {
