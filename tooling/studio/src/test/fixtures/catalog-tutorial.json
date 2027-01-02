@@ -4,17 +4,17 @@
   "producer" : {
     "tool" : "yano-x-devtools",
     "version" : "0.1.0-pre6",
-    "jarSha256" : "8d2330b99818556e71322164c2a12c3d1fb31e3c0785b463425761381703bff0",
+    "jarSha256" : "685ab87eaf2a3ba44ba402cbe8ff48d230e7eed69cd9ca2aabaf1c142815678b",
     "linkedCompositeJarSha256" : "1d8d695bb32fac88a7eb26ab19ce4c9a9415b778afff44fdebcc7af639cbfa4a"
   },
   "host" : {
-    "version" : "0.1.0-pre23-a865ade-SNAPSHOT",
-    "coreApiJarSha256" : "5bb1d20d8474a4408c29d647a4536f60713276694168666950aa2aab9d6d92f1",
-    "runtimeJarSha256" : "af66d85f3554f07a5d4aae416b01bc63fe2fa56672f115eabdefec9647604b54"
+    "version" : "0.1.0-pre23",
+    "coreApiJarSha256" : "439842ef4edb824cdbf9eb19307e96c650f38e9486fdeedfcf44f83993ea782f",
+    "runtimeJarSha256" : "54024cab480b73316624e01294f2f471b115e02b37593053bb647019988cd0bf"
   },
   "authoringEnvironment" : "yano-x-binding-authoring-environment-v1",
   "catalog" : {
-    "fingerprint" : "sha256:f7f7a26a1f01e426bf7f431bef649974cf2157f4d458a9d92dcda00783edcfaa",
+    "fingerprint" : "sha256:c46ea3bb5feee4bf47e790b6a3e4b20e3b4b41ff56ff7fe6c723cca9fff939e0",
     "pluginApi" : {
       "major" : 3,
       "level" : 14
@@ -22,19 +22,19 @@
     "bundles" : [ {
       "id" : "org.yanoproject.x.composite",
       "version" : "0.1.0-pre6",
-      "digest" : "sha256:2f508b6e6c42b4ca0f27c26734c8a2a0d60b5d0aa102250235719f8b1ac2db4d",
+      "digest" : "sha256:dcec9522023144b8b22253a648dcfbbfeadfadb617de5bb8bd071ad97575a6c2",
       "digestMode" : "ARTIFACT_CLOSURE",
       "selected" : true
     }, {
       "id" : "org.yanoproject.x.role-workflow",
       "version" : "0.1.0-pre6",
-      "digest" : "sha256:582ef88c4f0edffe18cb46e70d5f7fda9c92fea3935938d2abcd0921e72f3b0c",
+      "digest" : "sha256:1fc6086866eb00f9345761432b971a52822d8a7987079bdc90975e041d861aa3",
       "digestMode" : "ARTIFACT_CLOSURE",
       "selected" : true
     }, {
       "id" : "org.yanoproject.x.stdlib",
       "version" : "0.1.0-pre6",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE",
       "selected" : true
     } ]
@@ -833,7 +833,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -842,7 +842,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -851,7 +851,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -860,7 +860,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -869,7 +869,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -878,7 +878,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.composite",
-      "digest" : "sha256:2f508b6e6c42b4ca0f27c26734c8a2a0d60b5d0aa102250235719f8b1ac2db4d",
+      "digest" : "sha256:dcec9522023144b8b22253a648dcfbbfeadfadb617de5bb8bd071ad97575a6c2",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : false
@@ -887,7 +887,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -896,7 +896,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.role-workflow",
-      "digest" : "sha256:582ef88c4f0edffe18cb46e70d5f7fda9c92fea3935938d2abcd0921e72f3b0c",
+      "digest" : "sha256:1fc6086866eb00f9345761432b971a52822d8a7987079bdc90975e041d861aa3",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -905,7 +905,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -914,7 +914,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -923,7 +923,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -932,7 +932,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.role-workflow",
-      "digest" : "sha256:582ef88c4f0edffe18cb46e70d5f7fda9c92fea3935938d2abcd0921e72f3b0c",
+      "digest" : "sha256:1fc6086866eb00f9345761432b971a52822d8a7987079bdc90975e041d861aa3",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -941,7 +941,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -956,7 +956,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.role-workflow",
-      "digest" : "sha256:582ef88c4f0edffe18cb46e70d5f7fda9c92fea3935938d2abcd0921e72f3b0c",
+      "digest" : "sha256:1fc6086866eb00f9345761432b971a52822d8a7987079bdc90975e041d861aa3",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
@@ -965,7 +965,7 @@
     "origin" : {
       "kind" : "bundle",
       "bundleId" : "org.yanoproject.x.stdlib",
-      "digest" : "sha256:d0f41490be8919178bda716e8c8801ccb2601f253845bb8f00249b7d2a4299c8",
+      "digest" : "sha256:29db1727d8397a5ad80784ec3a2998fa195f77efd09c0cc8f355c6fe3ef267a1",
       "digestMode" : "ARTIFACT_CLOSURE"
     },
     "composable" : null
