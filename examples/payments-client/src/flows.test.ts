@@ -1,3 +1,5 @@
+import { renew } from '../merchant/recurring';
+import { payRequestLink } from './lib/payrequest';
 import { describe, expect, it, vi } from 'vitest';
 import {
   builtNotes, builtOutcome, checkVerdict, chooseAccount, claimDeposit, deposit, findDeposit, readDeposit,
@@ -90,6 +92,48 @@ async function session(): Promise<StoredSession> {
 const body = { asset: { policyId: '', assetName: '' }, toAccount: 'ab'.repeat(28), amount: '1000000' };
 
 describe('the intent pipeline', () => {
+  it('refuses recurring charges on missing, expired, unrestricted or exhausted grants', async () => {
+    const { api, calls } = fakeApi();
+    const key = await session();
+    const grant = { ...key, sessionKey: key.publicKeyHex, actions: ['TRANSFER'], recipients: [RECIPIENT],
+      limits: [{ vaultId: ADA.vaultId, perPayment: '500', remaining: '400' }] };
+    const link = payRequestLink('/', { chainId: INFO.chainId, to: RECIPIENT, asset: 'lovelace', amount: 300n,
+      checkout: '55'.repeat(16), expires: Date.now() + 60000, memo: '' });
+    for (const grants of [[], [{ ...grant, notAfterMs: 1 }], [{ ...grant, recipients: [] }],
+      [{ ...grant, limits: [{ ...grant.limits[0], remaining: '299' }] }],
+      [{ ...grant, limits: [{ ...grant.limits[0], perPayment: '299' }] }]]) {
+      const ctx = context({ ...api, sessions: async () => ({ grants }) });
+      await expect(renew(ctx, key, link)).rejects.toThrow(/revoked/);
+    }
+    expect(calls.submit).not.toHaveBeenCalled();
+    vi.stubGlobal('navigator', { locks: { request: (_: string, task: () => unknown) => task() } });
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    try {
+      await renew(context({ ...api, sessions: async () => ({ grants: [grant] }) }), key, link);
+      expect(calls.submit).toHaveBeenCalledOnce();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('reuses the exact checkout envelope after submit timeout and rejects conflicting reuse', async () => {
+    const { api, calls } = fakeApi();
+    const ctx = context({ ...api, receipt: async () => ({ found: false }) });
+    const grant = await session();
+    const order = { checkout: '56'.repeat(16), expires: Date.now() + 60000 };
+    const saved = new Map();
+    vi.stubGlobal('navigator', { locks: { request: (_: string, task: () => unknown) => task() } });
+    vi.stubGlobal('localStorage', { getItem: (k: string) => saved.get(k), setItem: (k: string, v: string) => saved.set(k, v) });
+    try {
+      calls.submit.mockRejectedValueOnce(new Error('timeout'));
+      const pay = () => runIntent(ctx, 'TRANSFER', body, [], grant, order);
+      await expect(pay()).rejects.toThrow('timeout');
+      const original = await pay();
+      expect(await pay()).toEqual(original);
+      expect(calls.submit).toHaveBeenCalledTimes(2);
+      expect(calls.submit.mock.calls[0]).toEqual(calls.submit.mock.calls[1]);
+      await expect(runIntent(ctx, 'TRANSFER', { ...body, amount: '8' }, [], grant, order)).rejects.toThrow(/conflict/);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('refuses to show or sign an intent the node encodes differently', async () => {
     const { api, calls } = fakeApi({ encode: 'wrong' });
     const ctx = context(api);

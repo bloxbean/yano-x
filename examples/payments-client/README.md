@@ -7,6 +7,9 @@ session key, pay with that session key without a wallet prompt, and request
 withdrawals. You don't need a Yano X wallet, and your Cardano keys stay in your
 wallet.
 
+The [merchant checkout example](merchant/README.md) adds hosted invoices, QR requests,
+receipt reconciliation, signed notifications, refunds and accounting reports.
+
 | Operation | What the wallet does | How it reaches the ledger |
 |---|---|---|
 | Register | CIP-30 `signData` (CIP-8) | message on `asset-payments.intents` |

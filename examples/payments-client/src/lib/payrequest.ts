@@ -21,6 +21,9 @@ export interface PayRequestInput {
   asset: string;
   amount: bigint;
   memo: string;
+  /** Merchant-generated single-attempt reference carried in the signed envelope nonce. */
+  checkout?: string;
+  expires?: number;
 }
 
 export interface PayRequest extends PayRequestInput {
@@ -39,6 +42,8 @@ export function requestAsset(asset: { ada: boolean; policyId: string; assetName:
 export function payRequestLink(base: string, request: PayRequestInput): string {
   const params = new URLSearchParams({ v: '1', chain: request.chainId, to: request.to, asset: request.asset,
     amount: request.amount.toString() });
+  if (request.checkout) params.set('checkout', request.checkout);
+  if (request.expires) params.set('expires', String(request.expires));
   if (request.memo) params.set('memo', request.memo.slice(0, MAX_MEMO));
   return `${base.replace(/#.*$/, '')}#/pay?${params}`;
 }
@@ -80,5 +85,14 @@ export function parsePayRequest(text: string, networkId: number): PayRequest {
   const amount = BigInt(amountText);
   if (amount > MAX_U64) throw new Error('the request\'s amount is too large');
   const memo = (params.get('memo') ?? '').slice(0, MAX_MEMO);
-  return { chainId, to, recipient, asset, amount, memo };
+  const checkout = params.get('checkout');
+  const expires = Number(params.get('expires'));
+  if (checkout !== null && (!/^[0-9a-f]{32}$/.test(checkout) || params.getAll('checkout').length !== 1)) {
+    throw new Error('invalid checkout reference');
+  }
+  if (params.has('expires') && (!checkout || !Number.isSafeInteger(expires) || expires <= 0 || expires > 8.64e15)) {
+    throw new Error('invalid checkout expiry');
+  }
+  return { chainId, to, recipient, asset, amount, memo, ...(checkout ? { checkout } : {}),
+    ...(expires ? { expires } : {}) };
 }

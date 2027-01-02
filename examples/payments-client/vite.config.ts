@@ -12,5 +12,5 @@ export default defineConfig({
   server: { port, strictPort: true, proxy: { '/api': node } },
   preview: { port, strictPort: true, proxy: { '/api': node } },
   // Unit tests run in node; component tests (*.test.tsx) opt into jsdom with a @vitest-environment docblock.
-  test: { include: ['src/**/*.test.{ts,tsx}'], environment: 'node' }
+  test: { include: ['src/**/*.test.{ts,tsx}', 'merchant/**/*.test.ts'], environment: 'node' }
 });

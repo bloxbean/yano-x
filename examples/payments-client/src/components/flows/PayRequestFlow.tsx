@@ -66,8 +66,10 @@ function PayRequestPay({ onClose, initialLink }: { onClose: () => void; initialL
   const pay = () => action.run(async () => {
     if (!request || !vault || problem || recipient.problem) return;
     const extra: [string, string][] = request.memo ? [['Memo (from the request, unverified)', request.memo]] : [];
+    if (request.checkout) extra.push(['Checkout reference (signed)', request.checkout]);
+    if (request.expires) extra.push(['Invoice expires', new Date(request.expires).toISOString()]);
     // The recipient is resolved and checked again by the transfer flow before the review.
-    const submitted = await transferBase(flow(), vault.vaultId, request.to, request.amount, extra);
+    const submitted = await transferBase(flow(), vault.vaultId, request.to, request.amount, extra, request);
     track(submitted);
     toast({ tone: 'default', title: 'Payment submitted', detail: 'Waiting for its receipt.' });
     onClose();
