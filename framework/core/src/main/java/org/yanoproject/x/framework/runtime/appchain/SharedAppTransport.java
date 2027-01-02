@@ -83,19 +83,25 @@ class SharedAppTransport {
             PeerClient client = delegate.create(endpoint, startPoint);
             String endpointKey = key(endpoint.host(), endpoint.port());
             if (appPeerEndpoints.contains(endpointKey)) {
-                arm(endpointKey, client);
+                var shared = new SharedSessionClient(endpoint, startPoint, client);
+                if (arm(endpointKey, shared)) return shared;
             }
             return client;
         };
     }
 
-    private void arm(String endpointKey, PeerClient client) {
+    private boolean arm(String endpointKey, SharedSessionClient client) {
         try {
             client.enableAppMsg(unionConfig);
             client.enableAppChainSync();
             AppProtocolManager manager = client.getAppProtocolManager();
             AppChainSyncClientAgent syncAgent = manager.getAppChainSyncAgent();
             syncAgent.addListener(new AppChainSyncListener() {
+                @Override
+                public void onDisconnect() {
+                    client.onAgentDisconnect();
+                }
+
                 @Override
                 public void blocksReceived(List<byte[]> blocks, long serverTipHeight) {
                     deliverCatchUp(endpointKey, blocks, serverTipHeight);
@@ -106,11 +112,13 @@ class SharedAppTransport {
             catchUpOwners.remove(endpointKey);
             log.info("App-layer protocols (100/103) armed on the L1 peer session to {} "
                     + "(shared transport)", endpointKey);
+            return true;
         } catch (Exception e) {
             // Fail open: the L1 session must come up even if app arming fails —
             // the shared links then fall back to dedicated dials.
             log.warn("Failed to arm app-layer protocols on the L1 session to {}: {}",
                     endpointKey, e.toString());
+            return false;
         }
     }
 
