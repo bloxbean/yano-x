@@ -374,8 +374,32 @@ preprod copy of the application), and rely on it only after that.
 | Remove a member | each other operator runs `approve --remove <name>` (on a node with more than one application, name it: `approve --remove <name> --app paydemo`). If the member led anchoring or held the owner role, move that role first (below). The lead (alice) cannot be removed: with fixed sequencing she is the chain's fixed proposer, and `approve --remove alice` is refused |
 | Replace a member (lost key, new host) | for any member but the lead, remove it and add it under a new name, as in [recover from a lost key](/deployment/add-chain/#recover-from-a-lost-key). The lead's lost key means a new application (section 6) |
 | Move the anchor leader | the current leader runs `anchor paydemo --chain pay --stop` (the application is named, as a node may run more than one); the new leader runs `anchor paydemo --chain pay`, which creates and asks you to fund its own anchor wallet. If the old leader is gone for good, the new one adds `--take-over`. Check before and after as the [anchor leader handover runbook](/payments/anchor-leader-handover/) lists; a slow leader is not a gone one. Moving the anchor leader away from alice does not make her removable: she stays the fixed proposer |
-| Move the settlement owner | stop the current owner's node; wait until anything it submitted has landed or expired on L1: the old owner's `data/settlement-pending-ttl.pay.*` file holds the last slot of its latest submission's validity window, so wait until the L1 tip slot is past it (elapsed time alone is not the check); when that file cannot be read, wait 12 minutes instead. Make sure the new owner's node shows `up to date`; then, on the new owner, `gateway role owner paydemo --chain pay`, fund the fee wallet, restart. Exactly one member may run as owner: `status` reports `… all run as the gateway's owner; exactly one may` otherwise. This release has no command that takes the owner role back from a node: move it when the old owner leaves for good, and ask the maintainers before moving it between two members that both stay |
+| Move the settlement owner | Use the stopped-owner handover below, then verify exactly one owner with `status`. |
 | Add a relayer | `gateway role relayer paydemo --chain pay` on that member, fund, restart |
+
+### Move the settlement owner
+
+These commands change local operator configuration. The file is an unsigned operator acknowledgement.
+Use a fresh path and an authenticated channel, confirm the identities of both operators, and never reuse an
+old file. Keep the original owner stopped until its configuration has been rewritten. Disable automatic
+restarts and fence a failed machine before any manual recovery. A network partition alone cannot prove it stopped.
+
+1. Compare the manifest digests, check that the next member is up to date, and record any pending L1 transaction
+   IDs. Stop the old owner's node. On that host run
+   `./yano.sh appchain gateway role relinquish paydemo --chain pay --l1 <independent-api> --handover move.json`.
+   This removes settlement authority from the local configuration, preserves a separately enabled relayer and
+   leaves the fee key and pending record in place. Check that the command succeeded before transferring the file.
+2. Check submissions against L1. A recorded maximum validity slot must have passed even if a transaction landed.
+   For a missing or unreadable record the file requires both 12 minutes and a 12-minute advance past the later
+   of the observed tip and the local slot. A stale restored record is unsafe. Follow section 6 before relinquishing.
+3. On the new member run
+   `./yano.sh appchain gateway role takeover paydemo --chain pay --l1 <independent-api> --handover move.json`.
+   It checks network, application, chain, genesis and expiry before funding or configuring the role. Retry after
+   expiry if refused. Restart the new owner and then the former owner. Confirm one owner with `status`, check a
+   subsequent withdrawal against L1 and reconcile every earlier claim to a single payout.
+4. If the old machine is unavailable, restore it offline and relinquish before using this procedure. If it cannot
+   be fenced or its configuration cannot be recovered, pause the transfer. The initial `role owner` command
+   has no distributed lock and must never be used to bypass this check.
 
 ### Turn on a new ledger rule
 
